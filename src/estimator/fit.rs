@@ -931,14 +931,13 @@ impl Refinement {
         fit.decode(self.best.as_ref().map_or(&self.lm.x, |(_, u)| u))
     }
 
-    /// The rows changed and the planets were reordered so that planet `j` is the old planet
-    /// `order[j]` (every planet kept): the refinement continues from its point on the new rows
-    /// (`lm::State::problem_changed`), with its evaluation count.
-    pub fn rows_changed(&mut self, order: &[usize]) {
-        if let Some((_, u)) = self.best.take() {
-            self.lm.x = u;
-        }
+    /// The rows changed: the refinement continues from `start` (its planet `j` the old planet
+    /// `order[j]`, possibly moved; every planet kept) on the new rows
+    /// (`lm::State::problem_changed`), with its scaling and evaluation count.
+    pub fn rows_changed(&mut self, fit: &Fit, start: &[[f64; 3]], order: &[usize]) {
+        self.best = None;
         self.lm.problem_changed(order, 3);
+        self.lm.x = fit.encode(start);
     }
 }
 
@@ -1007,7 +1006,8 @@ impl lm::Problem for Lm<'_> {
     }
 
     fn interrupted(&self) -> bool {
-        self.cut
+        // Cancellation can also come during an evaluation (which then returns `None`).
+        self.cut || self.fit.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -1360,7 +1360,8 @@ mod tests {
         assert!(!cut.finished() && cut.used == 8);
         // Planet 0 of the new order is the old planet 2, and so on.
         let order = [2, 0, 1];
-        cut.rows_changed(&order);
+        let reordered: Vec<_> = order.iter().map(|&i| cut.theta(&early)[i]).collect();
+        cut.rows_changed(&all, &reordered, &order);
         all.advance(&mut cut, &Budget::UNLIMITED);
         assert!(cut.finished());
         let (theta, expected) = (cut.theta(&all), whole.theta(&all));

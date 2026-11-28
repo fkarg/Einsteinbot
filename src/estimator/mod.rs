@@ -324,7 +324,7 @@ pub struct Estimator {
 }
 
 /// What the rows and noise of a full-row refit depend on besides the model-error scalars (which
-/// change only with the paths): the paths given to the search, the planet count of the noise
+/// change only with the paths): the paths, the planet count of the noise
 /// and the maintained map (which shapes the noise and is the refit's start).
 #[derive(Clone, Debug, PartialEq)]
 struct PolishKey {
@@ -348,8 +348,6 @@ pub struct PolishWork {
     pub evaluations: u64,
     /// Evaluations of refit work that was dropped and is not continued by a later attempt.
     pub wasted_evaluations: u64,
-    /// Completed evidence (Laplace) computations that were dropped unpublished.
-    pub wasted_evidence: u64,
     /// The most paths given to the search between two completed refits (or since the first
     /// path before the first one).
     pub longest_gap_paths: usize,
@@ -673,35 +671,37 @@ impl Estimator {
             .with_stats(&self.stats);
             let map = self.search.theta.clone();
             let key = PolishKey {
-                paths: self.searched,
+                paths: self.shots.len(),
                 planets: self.settings.planets,
                 map: map.clone(),
             };
             let (theta, evidence) = if map.is_empty() {
-                self.polish = None;
+                if let Some(polish) = self.polish.take().filter(|p| !p.refinement.finished()) {
+                    self.polish_work.wasted_evaluations += polish.refinement.used;
+                }
                 (map, None)
             } else {
                 let mut refinement = resume_polish(
                     self.polish.take(),
                     &full,
                     &key,
+                    self.settings.threads,
                     &mut self.polish_work.wasted_evaluations,
                 );
-                let used = refinement.used;
                 let budget = fit::Budget {
                     evaluations: POLISH_EVALUATIONS,
                     deadline,
                     threads: self.settings.threads,
                 };
                 full.advance(&mut refinement, &budget);
-                let progressed = refinement.used > used;
-                let past = deadline.is_some_and(|d| Instant::now() >= d);
-                if !refinement.finished() || full.preempted() || (past && progressed) {
+                if !refinement.finished() || full.preempted() {
                     // Cut by a waiting path or by the wall ceiling: nothing is published, the
                     // refinement is kept and continues at the next refit, on the rows known
                     // then (the starvation count keeps running). Every refit makes at least
                     // one evaluation (`with_progress`) or reaches its evidence, so `settle`
-                    // cannot spin.
+                    // cannot spin. The ceiling cuts only the solver: deferring a finished
+                    // refit's evidence past the ceiling starved it under load (each new path
+                    // reopened the refit, which then ran past the ceiling again).
                     self.polish = Some(Polish { refinement, key });
                     self.stats.add(Part::Polish, started.elapsed());
                     self.polish_work.evaluations += self.stats.evaluations() - first;
@@ -924,17 +924,19 @@ impl Estimator {
 
 /// The refinement the full-row refit of the maintained map `key.map` continues. On the rows
 /// it was last advanced on, the kept one as it is. Otherwise (new paths, a changed map or
-/// count) it is warm-started: each maintained planet takes the refined value of the kept
-/// planet it descends from (the same planet, `search::same_planet`), the others their
-/// maintained value. A refinement that has not finished keeps its solver state and
-/// evaluation count when every planet is matched; a finished one starts a new refinement
-/// from the warm point. The warm point is used only if it is feasible and fits all rows at
-/// least as well as the maintained map; else the refit starts afresh from the map, and an
-/// unfinished refinement's evaluations are counted as wasted.
+/// count) it is warm-started: each maintained planet that descends from a planet of the kept
+/// refinement's map (the same planet, `search::same_planet`) takes that planet's refined value
+/// moved as the search moved it since (a new path's local refit), the others their maintained
+/// value. A refinement that has not finished keeps its solver state and evaluation count when
+/// every planet is matched; a finished one starts a new refinement from the warm point. The
+/// warm point is used only if it is feasible and fits all rows at least as well as the
+/// maintained map; else the refit starts afresh from the map, and an unfinished refinement's
+/// evaluations are counted as wasted.
 fn resume_polish(
     polish: Option<Polish>,
     full: &Fit,
     key: &PolishKey,
+    threads: usize,
     wasted: &mut u64,
 ) -> fit::Refinement {
     let fresh = || fit::Refinement::new(full, &key.map);
@@ -948,16 +950,17 @@ fn resume_polish(
     if kept_key == *key {
         return refinement;
     }
-    let kept = refinement.theta(full);
-    let mut taken = vec![false; kept.len()];
+    // Planet `i` of the refinement is the refined planet `i` of its key's map.
+    let (kept, old) = (refinement.theta(full), &kept_key.map);
+    let mut taken = vec![false; old.len()];
     let order: Vec<Option<usize>> = key
         .map
         .iter()
         .map(|t| {
-            let nearest = (0..kept.len())
-                .filter(|&i| !taken[i] && search::same_planet(&planet_at(*t), &planet_at(kept[i])))
+            let nearest = (0..old.len())
+                .filter(|&i| !taken[i] && search::same_planet(&planet_at(*t), &planet_at(old[i])))
                 .min_by(|&a, &b| {
-                    search::distance(t, &kept[a]).total_cmp(&search::distance(t, &kept[b]))
+                    search::distance(t, &old[a]).total_cmp(&search::distance(t, &old[b]))
                 });
             if let Some(i) = nearest {
                 taken[i] = true;
@@ -969,12 +972,20 @@ fn resume_polish(
         .map
         .iter()
         .zip(&order)
-        .map(|(t, i)| i.map_or(*t, |i| kept[i]))
+        .map(|(t, i)| {
+            i.map_or(*t, |i| {
+                std::array::from_fn(|p| kept[i][p] + t[p] - old[i][p])
+            })
+        })
         .collect();
     let unfinished = !refinement.finished();
+    let chi2 = |theta: &[[f64; 3]]| {
+        full.evaluate(theta, false, threads)
+            .map(|(residuals, _)| residuals.norm_squared())
+    };
     let better = order.iter().any(Option::is_some)
         && full.feasible(&warm)
-        && match (full.chi2(&warm), full.chi2(&key.map)) {
+        && match (chi2(&warm), chi2(&key.map)) {
             (Some(warm), Some(map)) => warm <= map,
             (Some(_), None) => true,
             _ => false,
@@ -987,7 +998,7 @@ fn resume_polish(
     }
     if unfinished && kept.len() == key.map.len() && order.iter().all(Option::is_some) {
         let order: Vec<usize> = order.into_iter().flatten().collect();
-        refinement.rows_changed(&order);
+        refinement.rows_changed(full, &warm, &order);
         return refinement;
     }
     let mut warm_started = fit::Refinement::new(full, &warm);

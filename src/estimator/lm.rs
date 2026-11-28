@@ -172,7 +172,6 @@ fn fold(acc: Option<&Triangle>, block: &[f64], rhs: &[f64], n: usize) -> Triangl
 
 /// The pivoted QR of a Jacobian with `n` columns and `rows` rows, from triangles of its row blocks
 /// (in any order) and extra rows, with the trust-region subproblem on it.
-#[derive(Clone)]
 pub(super) struct Reduced {
     /// `R` in pivoted column order; its strict lower triangle is workspace.
     r: DMatrix<f64>,
@@ -531,7 +530,6 @@ struct Trial {
 /// Where a minimization stands, so that an interrupted one continues exactly where it stopped:
 /// on the same problem, `resume` after any number of interruptions reaches the same point as one
 /// uninterrupted run.
-#[derive(Clone)]
 pub(super) struct State {
     /// The last accepted point.
     pub x: DVector<f64>,
