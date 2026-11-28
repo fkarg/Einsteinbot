@@ -5,7 +5,7 @@ use crate::protocol::{Planet, ServerEvent};
 use crate::strategy::MapBelief;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -74,10 +74,57 @@ impl Published {
     }
 }
 
+const BOOST_AFTER: Duration = Duration::from_secs(15);
+const BOOST_MIN_FITTED_PATHS: usize = 48;
+const BOOST_MAX_PENDING_PATHS: usize = 4;
+
+/// A decision holds a read lease until its search finishes. Only the estimator changes
+/// the split, between work calls, and it keeps working if a decision holds a lease.
+pub(crate) struct TargetBoost {
+    pub(crate) pool: Arc<rayon::ThreadPool>,
+    mode: RwLock<bool>,
+}
+
+impl TargetBoost {
+    pub(crate) fn new(pool: Arc<rayon::ThreadPool>) -> Self {
+        Self {
+            pool,
+            mode: RwLock::new(false),
+        }
+    }
+
+    pub(crate) fn lease(&self) -> std::sync::RwLockReadGuard<'_, bool> {
+        self.mode.read().unwrap()
+    }
+
+    fn update(&self, active_epoch: &mut Option<u64>, state: &Published) -> bool {
+        let ready = state.pending_paths <= BOOST_MAX_PENDING_PATHS
+            && state
+                .maps
+                .back()
+                .and_then(|map| map.started)
+                .is_some_and(|start| start.elapsed() >= BOOST_AFTER)
+            && state
+                .belief
+                .as_ref()
+                .and_then(|belief| belief.paths_fitted)
+                .is_some_and(|paths| paths >= BOOST_MIN_FITTED_PATHS);
+        let desired = (*active_epoch == Some(state.epoch) || ready).then_some(state.epoch);
+        if desired != *active_epoch
+            && let Ok(mut mode) = self.mode.try_write()
+        {
+            *mode = desired.is_some();
+            *active_epoch = desired;
+        }
+        active_epoch.is_some()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LiveMap {
     published: Arc<Mutex<Published>>,
     sender: mpsc::Sender<WorkItem>,
+    pub(crate) target_boost: Option<Arc<TargetBoost>>,
     /// Set (under the `published` lock, after the send) when a path or a settle request is
     /// queued: the worker's search slice or polish stops early so the path is published sooner.
     preempt: Arc<AtomicBool>,
@@ -129,7 +176,11 @@ fn settle(estimator: &mut Estimator, epoch: u64, per_map: Duration) -> Settled {
 }
 
 impl LiveMap {
-    pub(crate) fn spawn(enabled: bool, settings: Settings) -> (Self, Option<JoinHandle<()>>) {
+    pub(crate) fn spawn(
+        enabled: bool,
+        settings: Settings,
+        target_boost: Option<Arc<TargetBoost>>,
+    ) -> (Self, Option<JoinHandle<()>>) {
         if !enabled {
             let (sender, _) = mpsc::channel();
             return (
@@ -137,18 +188,29 @@ impl LiveMap {
                     published: Arc::new(Mutex::new(Published::default())),
                     sender,
                     preempt: Arc::default(),
+                    target_boost: None,
                 },
                 None,
             );
         }
-        let (feed, worker) = Self::spawn_with(settings, |estimator, event, cancelled| {
-            estimator.observe(event, cancelled)
-        });
+        let (feed, worker) =
+            Self::spawn_with_boost(settings, target_boost, |estimator, event, cancelled| {
+                estimator.observe(event, cancelled)
+            });
         (feed, Some(worker))
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with(
         settings: Settings,
+        fit: impl FnMut(&mut Estimator, &ServerEvent, &AtomicBool) -> Option<MapBelief> + Send + 'static,
+    ) -> (Self, JoinHandle<()>) {
+        Self::spawn_with_boost(settings, None, fit)
+    }
+
+    fn spawn_with_boost(
+        settings: Settings,
+        target_boost: Option<Arc<TargetBoost>>,
         mut fit: impl FnMut(&mut Estimator, &ServerEvent, &AtomicBool) -> Option<MapBelief>
         + Send
         + 'static,
@@ -158,10 +220,26 @@ impl LiveMap {
         let worker_state = Arc::clone(&published);
         let preempt = Arc::new(AtomicBool::new(false));
         let worker_preempt = Arc::clone(&preempt);
+        let boost = target_boost.clone();
         let worker = thread::spawn(move || {
             // Without the background audit (`Settings::audit_enabled`, off since P13).
             let mut estimator = Estimator::new(settings.clone());
             let mut estimator_epoch = 0;
+            let mut boosted_epoch = None;
+            let mut update_threads = |estimator: &mut Estimator| {
+                if let Some(boost) = &boost {
+                    let was_boosted = boosted_epoch.is_some();
+                    let boosted = boost.update(&mut boosted_epoch, &worker_state.lock().unwrap());
+                    let threads = settings.threads - usize::from(boosted);
+                    if was_boosted != boosted {
+                        eprintln!(
+                            "Live CPU allocation: estimator {threads}, targeting {}",
+                            boost.pool.current_num_threads() - usize::from(!boosted)
+                        );
+                    }
+                    estimator.settings.threads = threads;
+                }
+            };
             // Estimators of the previous epochs, newest last, kept for the stop-time settle.
             let mut retired: VecDeque<(u64, Estimator)> = VecDeque::new();
             let new_epoch = |estimator: &mut Estimator,
@@ -202,6 +280,7 @@ impl LiveMap {
                                 );
                                 continue;
                             }
+                            update_threads(&mut estimator);
                             let belief = estimator.step_until(&cancelled, &worker_preempt);
                             let mut state = worker_state.lock().unwrap();
                             if let (true, Some(belief)) = (state.epoch == epoch, belief) {
@@ -256,6 +335,7 @@ impl LiveMap {
                     // after reset; old queued leave events may have been discarded.
                     new_epoch(&mut estimator, &mut estimator_epoch, &mut retired, epoch);
                 }
+                update_threads(&mut estimator);
                 let belief = fit(&mut estimator, &event, &cancelled);
                 let mut state = worker_state.lock().unwrap();
                 if state.epoch == epoch {
@@ -279,6 +359,7 @@ impl LiveMap {
                 published,
                 sender,
                 preempt,
+                target_boost,
             },
             worker,
         )
@@ -408,6 +489,48 @@ impl Published {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn targeting_boost_waits_for_readiness_and_never_changes_during_a_search() {
+        use crate::map::PlanetMap;
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let boost = TargetBoost::new(Arc::new(pool));
+        let mut state = Published::default();
+        state.current().started = Some(Instant::now() - BOOST_AFTER);
+        let mut epoch = None;
+        assert!(!boost.update(&mut epoch, &state));
+
+        let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        belief.paths_fitted = Some(BOOST_MIN_FITTED_PATHS);
+        state.belief = Some(belief);
+        state.pending_paths = BOOST_MAX_PENDING_PATHS + 1;
+        assert!(!boost.update(&mut epoch, &state));
+        state.pending_paths = BOOST_MAX_PENDING_PATHS;
+        let opening = boost.lease();
+        assert!(!boost.update(&mut epoch, &state));
+        assert!(!*opening);
+        drop(opening);
+        assert!(boost.update(&mut epoch, &state));
+
+        state.pending_paths += 1;
+        assert!(
+            boost.update(&mut epoch, &state),
+            "hold the split on the same map"
+        );
+        let late = boost.lease();
+        state.epoch += 1;
+        state.belief = None;
+        state.current();
+        assert!(boost.update(&mut epoch, &state));
+        assert!(*late);
+        drop(late);
+        assert!(!boost.update(&mut epoch, &state));
+        assert!(!*boost.lease());
+    }
+
     use super::*;
     use crate::map::PlanetMap;
     use std::time::Duration;
@@ -642,7 +765,7 @@ mod tests {
 
     #[test]
     fn settle_reports_the_recent_maps_newest_first_and_stops_the_worker() {
-        let (feed, worker) = LiveMap::spawn(true, Settings::default());
+        let (feed, worker) = LiveMap::spawn(true, Settings::default(), None);
         let worker = worker.unwrap();
         let shot = |y: f32| ServerEvent::ShotFin {
             player_id: 1,

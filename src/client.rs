@@ -3,7 +3,7 @@ use crate::dummy::commands_for_energy;
 use crate::estimator::{Settings, UpdateReport};
 use crate::event_store::{CaptureMetadata, ClosedCapture, EventLog};
 use crate::game_stats::{self, Activity, SessionTally};
-use crate::live_map::{LiveMap, MapProgress};
+use crate::live_map::{LiveMap, MapProgress, TargetBoost};
 use crate::map::PlanetMap;
 use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChangeDetector};
 use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
@@ -82,6 +82,16 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     } else {
         None
     };
+    let target_boost = if estimating && estimator_workers >= 3 && target_workers >= 2 {
+        Some(Arc::new(TargetBoost::new(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(target_workers + 1)
+                .thread_name(|index| format!("target-boost-cpu-{index}"))
+                .build()?,
+        ))))
+    } else {
+        None
+    };
     let (map_feed, map_worker) = LiveMap::spawn(
         estimating,
         Settings {
@@ -91,6 +101,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
             threads: estimator_workers,
             ..Settings::default()
         },
+        target_boost,
     );
     let live_map = map_worker.is_some();
     if let Some(log) = &event_log {
@@ -380,7 +391,11 @@ fn run_session(
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
         }
-        Some(TargetWorker::spawn(policy)?)
+        Some(TargetWorker::spawn(
+            policy,
+            targeting_settings,
+            map_feed.target_boost.clone(),
+        )?)
     } else {
         None
     };
@@ -800,7 +815,14 @@ struct TargetWorker {
 }
 
 impl TargetWorker {
-    fn spawn(policy: TargetingPolicy) -> io::Result<Self> {
+    fn spawn(
+        policy: TargetingPolicy,
+        settings: TargetingSettings,
+        boost: Option<Arc<TargetBoost>>,
+    ) -> io::Result<Self> {
+        let boosted_policy = boost
+            .as_ref()
+            .map(|boost| TargetingPolicy::new(settings).with_pool(Arc::clone(&boost.pool)));
         let (requests, jobs) = mpsc::sync_channel::<(TargetJob, Arc<AtomicBool>)>(1);
         let (completed, results) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -808,7 +830,17 @@ impl TargetWorker {
             .spawn(move || {
                 while let Ok((job, running)) = jobs.recv() {
                     let started = Instant::now();
-                    let outcome = policy.decide_while_running(&job.state, job.energy, &running);
+                    let outcome = {
+                        let lease = boost.as_ref().map(|boost| boost.lease());
+                        let policy = if lease.as_deref() == Some(&true) {
+                            boosted_policy
+                                .as_ref()
+                                .expect("boosted policy accompanies lease")
+                        } else {
+                            &policy
+                        };
+                        policy.decide_while_running(&job.state, job.energy, &running)
+                    };
                     let search_duration_ms = started.elapsed().as_millis();
                     if completed
                         .send(TargetResult {
@@ -1401,7 +1433,7 @@ mod tests {
         let client_tally = Arc::clone(&tally);
         let client = std::thread::spawn(move || {
             let mut socket = TcpStream::connect(address).unwrap();
-            let (feed, _) = LiveMap::spawn(false, Settings::default());
+            let (feed, _) = LiveMap::spawn(false, Settings::default(), None);
             run_session(
                 &mut socket,
                 "Einstein",
@@ -1549,7 +1581,7 @@ mod tests {
         });
         let (done_tx, done_rx) = mpsc::channel();
         let client = std::thread::spawn(move || {
-            let (feed, fitter) = LiveMap::spawn(false, Settings::default());
+            let (feed, fitter) = LiveMap::spawn(false, Settings::default(), None);
             let mut socket = TcpStream::connect(address).unwrap();
             let result = run_session(
                 &mut socket,
@@ -1668,7 +1700,7 @@ mod tests {
         let worker_running = Arc::clone(&running);
         let worker_log = Arc::clone(&log);
         let client = std::thread::spawn(move || {
-            let (feed, _) = LiveMap::spawn(false, Settings::default());
+            let (feed, _) = LiveMap::spawn(false, Settings::default(), None);
             let mut socket = TcpStream::connect(address).unwrap();
             run_session(
                 &mut socket,
