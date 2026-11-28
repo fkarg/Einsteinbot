@@ -111,11 +111,11 @@ impl Run<'_> {
     }
 }
 
-fn same_planet(a: &Planet, b: &Planet) -> bool {
+pub(super) fn same_planet(a: &Planet, b: &Planet) -> bool {
     (a.x - b.x).hypot(a.y - b.y) < SAME_PLANET.0 && (a.radius - b.radius).abs() < SAME_PLANET.1
 }
 
-fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+pub(super) fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
@@ -580,17 +580,17 @@ impl Search {
                 let alone = alone();
                 let fitted = stats.time(Part::BirthAlone, || {
                     par_map(&todo, slice.threads, |&i| {
-                        alone.refine(&[self.candidates[i].theta], &budget)
+                        alone.refine_once(&[self.candidates[i].theta], &budget)
                     })
                 });
                 // An alone fit cut by the deadline or a pre-emption has not settled: it keeps its
-                // point and resumes from there in the next slice.
-                let settled = !slice.cut();
+                // point and resumes from there in the next slice. One that ended before the cut
+                // has settled (only re-scored later).
                 for (&i, fit) in todo.iter().zip(fitted) {
                     self.candidates[i] = match fit {
-                        Some((t, chi2)) => Candidate {
-                            theta: t[0],
-                            chi2: settled.then_some(chi2),
+                        Some(fit) => Candidate {
+                            theta: fit.theta[0],
+                            chi2: (!fit.cut).then_some(fit.chi2),
                         },
                         None => Candidate {
                             theta: self.candidates[i].theta,
@@ -667,7 +667,7 @@ impl Search {
                         let out = Fit::new(&shots, world, cancelled, true, vec![])
                             .with_cut(slice.deadline, slice.preempt)
                             .with_stats(&counter)
-                            .refine(&self.partials[i].theta, &budget);
+                            .refine_once(&self.partials[i].theta, &budget);
                         (out, counter)
                     })
                 });
@@ -677,12 +677,13 @@ impl Search {
                 for (&i, (out, counter)) in todo.iter().zip(fits) {
                     let p = &mut self.partials[i];
                     p.rounds += usize::from(!preempted);
-                    if let Some((t, _)) = out {
-                        p.theta = t;
-                    }
                     // A refit cut by the slice deadline or a pre-emption has not settled: it
-                    // resumes in the next slice.
-                    p.done = (counter.evaluations() < each && !slice.cut())
+                    // resumes in the next slice. One that converged before the cut has.
+                    let cut = out.as_ref().map_or(slice.cut(), |fit| fit.cut);
+                    if let Some(fit) = out {
+                        p.theta = fit.theta;
+                    }
+                    p.done = (counter.evaluations() < each && !cut)
                         || p.rounds >= slice.tuning.max_rounds;
                     stats.absorb(&counter);
                 }

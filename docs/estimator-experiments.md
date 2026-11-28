@@ -1668,3 +1668,28 @@ Reading (inferred from the table): (1) **Mass (radius) errors cost far more hits
 **Cost.** Study 12.2 CPU-h (plus about 0.3 CPU-h of evaluations cut when it was stopped), held-out 1.5, ladders 0.9, W1 0.15, a full-map refit timing (capture 60, 801 paths: 1330 CPU-s) 0.4: about 15.5 CPU-h on jolly, inside the announced 25. Full-map refit replays of every held-out game would have cost about 10 CPU-h, hence the 200-path limit.
 
 Reproduction: on jolly, `p14_study.py study --devtool <devtool> --db <capture db snapshot> --out DIR`, then `p14_study.py best` (or let the budget end it), `p14_study.py holdout --config DIR/best.json`, and `p14_holdout_report.py DIR/holdout.jsonl`; ladders `devtool degrade --worlds synth:1001:24,...,capture:53:0,... --situations 16 --paths 32`; W1 `devtool eval --world w1:SEED:DIST --paths 60 --mode estimator --checkpoints 16,32`.
+
+### P29 results (2026-11-28, branch `p29` from main 72af23e; `lm.rs` (`State`, `resume`), `fit.rs` (`Refinement`, `advance`, `refine_once`, `with_progress`), `mod.rs` (`Polish`, `PolishKey`, `resume_polish`, `PolishWork`), `search.rs`; harness `devtool schedule`, which now sets the pre-emption flag at each arrival like the live map and reports CPU per path and the refit's work)
+
+Goal: no refit work lost to pre-emption or wall-ceiling cuts. Before, a cut full-row refit was dropped and redone from the maintained map, and an evidence step that finished while a path waited was dropped too.
+
+**Changes.**
+- The LM loop is a resumable state machine. Uninterrupted runs do the same arithmetic as before (the crate comparison test passes, and the dev-set replays are identical, see below). A run interrupted at any evaluation and resumed on the same rows ends at the same point with the same evaluation count. A unit test interrupts every 2nd, 3rd, 5th or 7th evaluation.
+- On new rows the refit continues from its point. Each maintained planet matched to a planet of the kept refit (`same_planet`) takes the refined value moved by the search's move since. Scaling and evaluation count are kept; the trust region is set anew. Keeping it was slower: in `a_refinement_cut_before_new_rows_continues_on_them`, after 8 evaluations on 3 of 5 paths, the continuation took 17 evaluations with the kept radius, 11 with a new one, and 13 for a fresh start. That is one toy case.
+- The warm point is used only if it is feasible and its chi2 on all rows is at most the maintained map's; otherwise the refit restarts and its evaluations count as wasted. A completed refit warm-starts the next one. The 600-evaluation budget spans all cuts of one refit. `with_progress` makes every refit call do at least one evaluation, so `polish_waits` is gone.
+- A finished evidence step is published even past the ceiling or with a path waiting. An intermediate build deferred the evidence past the ceiling. Under load each new path then reopened the refit, which ran past the ceiling again: up to 79 paths between completed refits, against at most 33 before (three runs at load 46-70).
+- Search slices: alone fits and joint partials that ended before a slice cut now count as settled (`Refined::cut`). Before, a cut slice marked every fit of its batch as unsettled. Their partial state was already kept. Rescoring and evidence are not cut by pre-emption, so nothing is lost there.
+
+**Live schedule (observed; capture 55 epoch 0, all 545 paths at 110 ms, `--threads 10`, jolly; before = 569ecd4 (main 72af23e plus the counters), after = 25e815f).** Three alternating runs each, while the P27 tournament kept the load average at 57-70:
+
+| | median lag | p90 | worst | CPU per path | refits completed | refit evaluations | wasted | most paths between refits | final k / rec2 |
+|---|---|---|---|---|---|---|---|---|---|
+| before | 91 / 66 / 77 ms | 261 / 233 / 293 ms | 359 / 428 / 712 ms | 247 / 231 / 216 ms | 52 / 96 / 68 | 2060 / 1651 / 1723 | 59.9 / 13.9 / 29.2% | 23 / 16 / 30 | 21/21, 24/24, 24/24 |
+| after | 70 / 61 / 76 ms | 262 / 244 / 281 ms | 488 / 402 / 862 ms | 203 / 220 / 180 ms | 96 / 93 / 71 | 1616 / 1695 / 1306 | 0.0 / 1.2 / 0.2% | 23 / 30 / 34 | 24/24, 24/24, 24/24 |
+
+At load 4-11, with the first resumable build 585e990 (without the last two fixes above): wasted 31.7 / 28.7 / 34.8% before against 0.04 / 0.12 / 0.10% after; CPU per path 353 / 357 / 365 against 307 / 301 / 312 ms; 291 / 280 / 277 against 293 / 298 / 116 refits (the last run at load 11). There are no quiet-machine numbers for the final build, because the tournament occupied jolly. Lag differences are within run-to-run noise at both loads. The wasted remainder after is refits whose warm point lost to the maintained map. CPU per path is process CPU over the run, slices included.
+
+**Dev set (deterministic; `devtool eval`, synthetic 7001-7003 K = 24 and captures 33, 36, 40, checkpoints 8/16/32/60).** Recall within 2 and 15 units and spurious planets are identical before and after at every checkpoint. Explored field RMSE is within 1e-4 (capture 33 at 16 paths 0.1504 / 0.1505). CPU summed over the six worlds is 140.3 s before and 137.3 s after (runs concurrent, load about 60). Evaluations are within 3%.
+
+Review: one fresh-context reviewer and Codex. Codex found no defect; its only should was a counter that was never incremented, now removed; the OpenCode peer failed to run. The reviewer found one real issue: a cancellation during an evaluation marked the refinement finished, so an unrefined map could be published as polished and seen by `learn()`. It is fixed (cancellation counts as an interruption). Its nits were applied.
+
