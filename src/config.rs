@@ -2,6 +2,8 @@ use rand::seq::IndexedRandom;
 use serde::Deserialize;
 use std::path::PathBuf;
 
+use crate::strategy::TargetingSettings;
+
 const SCIENTIST_NAMES: &[&str] = &[
     "Einstein", "Curie", "Galilei", "Feynman", "Noether", "Faraday", "Maxwell", "Hawking",
     "Turing", "Herschel", "Hubble",
@@ -30,6 +32,10 @@ pub struct AppConfig {
     pub carry_planets: bool,
     /// Show the live terminal view when stdout is a terminal (`--no-tui`: plain logging).
     pub tui: bool,
+    /// Targeting constants (`--targeting-settings`, a JSON file of `TargetingSettings`; missing
+    /// keys take the defaults). `angle_step_degrees` is ignored: each session's angle step
+    /// comes from its index (8, 10, 12 degrees). For ablation runs (tournament variants).
+    pub targeting_settings: TargetingSettings,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +54,7 @@ struct CliOptions {
     learn_planets: Option<bool>,
     carry_planets: Option<bool>,
     tui: Option<bool>,
+    targeting_settings: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,6 +73,7 @@ struct FileOptions {
     learn_planets: Option<bool>,
     carry_planets: Option<bool>,
     tui: Option<bool>,
+    targeting_settings: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -83,6 +91,7 @@ struct EnvOptions {
     learn_planets: Option<String>,
     carry_planets: Option<String>,
     tui: Option<String>,
+    targeting_settings: Option<PathBuf>,
 }
 
 enum ParsedCli {
@@ -133,6 +142,7 @@ impl EnvOptions {
             learn_planets: get("EINSTEINBOT_LEARN_PLANETS"),
             carry_planets: get("EINSTEINBOT_CARRY_PLANETS"),
             tui: get("EINSTEINBOT_TUI"),
+            targeting_settings: get("EINSTEINBOT_TARGETING_SETTINGS").map(PathBuf::from),
         })
     }
 }
@@ -196,6 +206,25 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         return Err("planets must be between 1 and 64 (the server's range)".to_owned());
     }
 
+    let targeting_settings = match cli
+        .targeting_settings
+        .or(env.targeting_settings)
+        .or(file.targeting_settings)
+    {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
+                format!("cannot read targeting settings {}: {error}", path.display())
+            })?;
+            serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "cannot parse targeting settings {}: {error}",
+                    path.display()
+                )
+            })?
+        }
+        None => TargetingSettings::default(),
+    };
+
     Ok(AppConfig {
         host,
         port,
@@ -256,6 +285,7 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         } else {
             file.tui.unwrap_or(true)
         },
+        targeting_settings,
     })
 }
 
@@ -293,6 +323,9 @@ where
             "--no-carry-planets" => options.carry_planets = Some(false),
             "--tui" => options.tui = Some(true),
             "--no-tui" => options.tui = Some(false),
+            "--targeting-settings" => {
+                options.targeting_settings = Some(PathBuf::from(value(&mut args, &arg)?))
+            }
             _ => return Err(format!("unknown argument: {arg}\n\n{}", help_text())),
         }
     }
@@ -361,10 +394,11 @@ fn help_text() -> &'static str {
        --learn-planets     Learn the planet count over the session from 24 (or from --planets N)\n\
        --no-carry-planets  With --learn-planets, start every map afresh (servers whose count varies)\n\
        --no-tui            Plain logging instead of the live terminal view\n\
+       --targeting-settings PATH  JSON file of targeting constants (ablation runs)\n\
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI.\n"
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
 }
 
 #[cfg(test)]
@@ -405,6 +439,33 @@ mod tests {
                 .any(|name| name.to_ascii_lowercase().contains("newton"))
         );
         assert!(SCIENTIST_NAMES.contains(&random_scientist_name().as_str()));
+    }
+
+    #[test]
+    fn targeting_settings_file_overrides_named_keys_and_rejects_unknown_ones() {
+        let dir = std::env::temp_dir().join(format!("einsteinbot-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |json: &str| {
+            let path = dir.join("settings.json");
+            std::fs::write(&path, json).unwrap();
+            resolve(
+                CliOptions {
+                    targeting_settings: Some(path),
+                    ..CliOptions::default()
+                },
+                EnvOptions::default(),
+                FileOptions::default(),
+            )
+        };
+        let config = load(r#"{"doom_threshold": 2.0, "residual_correction": false}"#).unwrap();
+        assert_eq!(config.targeting_settings.doom_threshold, 2.0);
+        assert!(!config.targeting_settings.residual_correction);
+        assert_eq!(
+            config.targeting_settings.bounty_value,
+            TargetingSettings::default().bounty_value
+        );
+        assert!(load(r#"{"doom": 2.0}"#).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

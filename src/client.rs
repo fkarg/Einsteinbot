@@ -280,6 +280,7 @@ fn run_worker(
         config.dummy,
         config.targeting,
         config.oracle_map_for_policy,
+        config.targeting_settings,
         running,
         event_log,
         map_feed,
@@ -294,6 +295,7 @@ fn run_session(
     dummy: bool,
     targeting: bool,
     oracle_map_for_policy: bool,
+    mut targeting_settings: TargetingSettings,
     running: &AtomicBool,
     event_log: Option<Arc<Mutex<EventLog>>>,
     map_feed: &LiveMap,
@@ -334,7 +336,6 @@ fn run_session(
     let mut parser = EventParser::new();
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
-    let mut targeting_settings = TargetingSettings::default();
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let target_policy = TargetingPolicy::new(targeting_settings);
     send_command(
@@ -1012,6 +1013,7 @@ mod tests {
                 false,
                 true,
                 false,
+                TargetingSettings::default(),
                 &worker_running,
                 Some(worker_log),
                 &worker_feed,
@@ -1113,6 +1115,7 @@ mod tests {
                 true,
                 false,
                 false,
+                TargetingSettings::default(),
                 &worker_running,
                 None,
                 &feed,
@@ -1230,6 +1233,7 @@ mod tests {
                 true,
                 false,
                 false,
+                TargetingSettings::default(),
                 &worker_running,
                 Some(worker_log),
                 &feed,
@@ -1374,6 +1378,7 @@ mod tests {
             learn_planets: false,
             carry_planets: true,
             tui: false,
+            targeting_settings: TargetingSettings::default(),
         };
         let names = (0..config.clients)
             .map(|index| client_name(&config, index))

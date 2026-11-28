@@ -479,6 +479,9 @@ pub struct TargetingSettings {
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
     pub bounty_value: f64,
+    /// Aim and predict in-flight kills with the belief's residual correction; off simulates
+    /// against the planet map alone (ablation).
+    pub residual_correction: bool,
 }
 
 impl Default for TargetingSettings {
@@ -492,6 +495,7 @@ impl Default for TargetingSettings {
             doom_threshold: 0.04,
             energy_value: 0.0,
             bounty_value: 1.0,
+            residual_correction: true,
         }
     }
 }
@@ -678,6 +682,7 @@ impl TargetingPolicy {
         let correction = state
             .map_belief
             .as_ref()
+            .filter(|_| self.settings.residual_correction)
             .and_then(|belief| belief.residual_correction.as_ref());
         let covariance_available = state.map_belief.as_ref().is_some_and(|belief| {
             belief
