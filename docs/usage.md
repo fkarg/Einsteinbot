@@ -355,6 +355,8 @@ Measured and left out (P24 replays; game state held still while the bot waits):
 
 **Timing.**
 
+- Each targeting connection has a socket thread and a targeting worker. The worker searches a snapshot while the socket thread processes new events. The socket thread checks the result against live state and owns all command writes. A map reset, board transition, or own respawn invalidates outstanding work.
+- Targeting workers share a bounded CPU pool across the invocation. When fitting a live map, the shared estimator gets most of the compute budget. For example, with ten available logical CPUs the first-pass split is three targeting compute workers and six estimator workers, with capacity left for I/O. The split is fixed for the run. Adaptive allocation and dedicated processes are follow-up experiments.
 - Before each decision a bot waits for submitted map work to finish and the map to be quiet for 300 ms, but at most 500 ms. Then it aims with the latest published belief (`map_wait_fallback=true` in the decision diagnostics when the wait timed out).
 - The bot keeps firing with the latest published belief while fitting proceeds, using a flat field before the first fit. A map reset clears the old belief.
 - `map_updating=true` in `TargetChoice` means the shot used a belief that may lag behind the most recent observations.

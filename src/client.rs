@@ -9,19 +9,22 @@ use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChang
 use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority};
 use crate::strategy::{
-    BotState, MapBelief, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings,
+    BotState, Decision, MapBelief, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings,
+    live_compute_workers,
 };
 use crate::tui;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROTOCOL_VERSION: u32 = 8;
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const AIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAP_QUIET_PERIOD: Duration = Duration::from_millis(300);
 // A busy game queues paths faster than they are fitted; a 5 s wait stalled every bot for
 // seconds (capture 55). Wait briefly, then aim with the latest published belief.
@@ -65,12 +68,27 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     } else {
         None
     };
+    let aiming = config.targeting && !config.dummy;
+    let estimating = aiming && !config.oracle_map_for_policy;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let (target_workers, estimator_workers) = live_compute_workers(cores, estimating);
+    let target_pool = if aiming {
+        Some(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(target_workers)
+                .thread_name(|index| format!("target-cpu-{index}"))
+                .build()?,
+        ))
+    } else {
+        None
+    };
     let (map_feed, map_worker) = LiveMap::spawn(
-        config.targeting && !config.dummy && !config.oracle_map_for_policy,
+        estimating,
         Settings {
             planets: config.planets,
             learn_planets: config.learn_planets,
             carry_planets: config.carry_planets,
+            threads: estimator_workers,
             ..Settings::default()
         },
     );
@@ -155,6 +173,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     let mut workers = Vec::new();
     for (index, name) in names.into_iter().enumerate() {
         let config = config.clone();
+        let target_pool = target_pool.clone();
         let running = Arc::clone(&running);
         let event_log = event_log.clone();
         let map_feed = map_feed.clone();
@@ -162,7 +181,14 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         let stops = Arc::clone(&stops);
         workers.push(std::thread::spawn(move || {
             let result = run_worker(
-                &config, index, &name, &running, event_log, &map_feed, &tally,
+                &config,
+                index,
+                &name,
+                &running,
+                event_log,
+                &map_feed,
+                &tally,
+                target_pool,
             );
             // A game that goes away (the server closed or dropped the connection while the run
             // was going) ends the run like a first Ctrl+C: statistics, settle, exit.
@@ -272,6 +298,7 @@ fn run_worker(
     event_log: Option<Arc<Mutex<EventLog>>>,
     map_feed: &LiveMap,
     tally: &Mutex<SessionTally>,
+    target_pool: Option<Arc<rayon::ThreadPool>>,
 ) -> ClientResult<()> {
     let mut stream = TcpStream::connect((config.host.as_str(), config.port))?;
     run_session(
@@ -286,6 +313,7 @@ fn run_worker(
         event_log,
         map_feed,
         tally,
+        target_pool,
     )
 }
 
@@ -301,6 +329,7 @@ fn run_session(
     event_log: Option<Arc<Mutex<EventLog>>>,
     map_feed: &LiveMap,
     tally: &Mutex<SessionTally>,
+    target_pool: Option<Arc<rayon::ThreadPool>>,
 ) -> ClientResult<()> {
     let mut planner = CommandPlanner::new(Instant::now());
     stream.set_write_timeout(Some(SOCKET_POLL_INTERVAL))?;
@@ -335,18 +364,32 @@ fn run_session(
         )?,
     )?;
 
-    stream.set_read_timeout(Some(SOCKET_POLL_INTERVAL))?;
+    let aiming = targeting && !dummy;
+    stream.set_read_timeout(Some(if aiming {
+        AIM_POLL_INTERVAL
+    } else {
+        SOCKET_POLL_INTERVAL
+    }))?;
     let mut parser = EventParser::new();
     let mut binary_started = false;
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
-    let target_policy = TargetingPolicy::new(targeting_settings);
+    let mut aim = if aiming {
+        let mut policy = TargetingPolicy::new(targeting_settings);
+        if let Some(pool) = target_pool {
+            policy = policy.with_pool(pool);
+        }
+        Some(TargetWorker::spawn(policy)?)
+    } else {
+        None
+    };
     if let Some(poll) = planner.energy_poll(Instant::now()) {
         send_command(stream, &event_log, name, poll)?;
     }
     let mut buffer = [0u8; 4096];
     let mut pending_energy: Option<PendingEnergy> = None;
+    let mut latest_energy = None;
     let mut map_change = MapChangeDetector::default();
     let mut board = BoardModeDetector::default();
     // The first session records shared world events and owns the map fit and capture rollover;
@@ -386,10 +429,31 @@ fn run_session(
                         bot_state.player_positions(),
                     );
                     bot_state.observe_at(&event, now_ms);
-                    if let ServerEvent::PlayerPosition { player_id, .. } = &event {
-                        if Some(*player_id) == bot_state.own_id() {
-                            planner.own_player_placed();
+                    let mut own_placement_changed = false;
+                    match event {
+                        ServerEvent::PlayerPosition { player_id, .. }
+                        | ServerEvent::PlayerLeave { player_id } => {
+                            if let Some(aim) = &mut aim {
+                                aim.player_changed(player_id);
+                            }
+                            own_placement_changed = Some(player_id) == bot_state.own_id();
+                            if own_placement_changed
+                                && matches!(event, ServerEvent::PlayerPosition { .. })
+                            {
+                                planner.own_player_placed();
+                            }
                         }
+                        _ => {}
+                    }
+                    if boundary.is_some()
+                        || own_placement_changed
+                        || matches!(event, ServerEvent::OwnId { .. })
+                    {
+                        if let Some(aim) = &aim {
+                            aim.cancel();
+                        }
+                        latest_energy = None;
+                        pending_energy = None;
                     }
                     if let Some(source) = boundary {
                         // Shots, coverage and the belief of the old map no longer apply.
@@ -413,9 +477,6 @@ fn run_session(
                                 source,
                                 map_change.boundary_positions(),
                             )?;
-                            if let Some(pending) = &mut pending_energy {
-                                pending.last_map_event = Instant::now();
-                            }
                         }
                     }
                     if oracle_map_for_policy {
@@ -460,6 +521,7 @@ fn run_session(
                     }
                     if let ServerEvent::OwnEnergy { energy, .. } = event {
                         tally.lock().unwrap().energy = Some(energy);
+                        latest_energy = Some(energy);
                         // On the end card the server simulates nothing: send no commands.
                         let shot = if board.active() {
                             None
@@ -474,7 +536,7 @@ fn run_session(
                                 };
                                 (velocity, angle, Priority::Routine)
                             })
-                        } else if targeting && !oracle_map_for_policy {
+                        } else if aiming {
                             let now = Instant::now();
                             let pending = pending_energy.get_or_insert(PendingEnergy {
                                 energy,
@@ -483,34 +545,6 @@ fn run_session(
                             });
                             pending.energy = energy;
                             None
-                        } else if targeting {
-                            tally.lock().unwrap().activity = Activity::Aiming;
-                            let (progress, belief, report) = if oracle_map_for_policy {
-                                (map_feed.progress(), oracle_belief.clone(), None)
-                            } else {
-                                map_feed.snapshot_with_progress()
-                            };
-                            target_commands(
-                                energy,
-                                &bot_state,
-                                belief.as_ref(),
-                                report.as_ref(),
-                                progress,
-                                false,
-                                0,
-                                &target_policy,
-                                targeting_settings.angle_step_degrees,
-                                &event_log,
-                                name,
-                                running,
-                                if oracle_map_for_policy {
-                                    "oracle"
-                                } else {
-                                    "online"
-                                },
-                                &mut planner,
-                            )?
-                            .map(shot_of_choice)
                         } else {
                             None
                         };
@@ -520,7 +554,7 @@ fn run_session(
                         if let Some((velocity, angle, priority)) = shot {
                             send_shot(
                                 stream,
-                                &event_log,
+                                lock_event_log(&event_log)?.as_deref_mut(),
                                 name,
                                 &mut planner,
                                 velocity,
@@ -542,46 +576,77 @@ fn run_session(
         if let Some(change) = board.poll(now_ms) {
             report_board_change(&event_log, name, now_ms, change, "no_shot_finished")?;
             pending_energy = None;
+            if let Some(aim) = &aim {
+                aim.cancel();
+            }
         }
 
-        if let Some(pending) = &pending_energy {
-            let now = Instant::now();
-            let progress = map_feed.progress();
-            let (ready, fallback) = pending.map_wait_status(progress, now);
-            if ready || fallback {
-                let pending = pending_energy.take().unwrap();
-                let (progress, belief, report) = map_feed.snapshot_with_progress();
-                let wait_ms = pending.started.elapsed().as_millis() as u64;
-                tally.lock().unwrap().activity = Activity::Aiming;
-                let choice = target_commands(
-                    pending.energy,
-                    &bot_state,
-                    belief.as_ref(),
-                    report.as_ref(),
-                    progress,
-                    fallback,
-                    wait_ms,
-                    &target_policy,
-                    targeting_settings.angle_step_degrees,
-                    &event_log,
-                    name,
-                    running,
-                    "online",
-                    &mut planner,
-                )?;
+        if let Some(aim) = &mut aim {
+            if let Some(result) = aim.try_result()? {
+                let choice = result.outcome.choice;
                 if !running.load(Ordering::SeqCst) {
                     break 'session;
                 }
-                if let Some((velocity, angle, priority)) = choice.map(shot_of_choice) {
-                    send_shot(
+                if !board.active()
+                    && !result.cancelled
+                    && choice.is_none_or(|shot| {
+                        latest_energy.is_some_and(|energy| energy >= f64::from(shot.velocity))
+                            && shot.predicted_victim.is_none_or(|victim| {
+                                !aim.changed_players.contains(&victim)
+                                    && bot_state.player_positions().contains_key(&victim)
+                            })
+                            && !became_known(&result.job.state, &bot_state, shot)
+                    })
+                    && commit_target_result(
+                        &result,
+                        targeting_settings.angle_step_degrees,
                         stream,
+                        map_feed,
                         &event_log,
                         name,
+                        running,
                         &mut planner,
-                        velocity,
-                        angle,
-                        priority,
-                    )?;
+                    )?
+                {
+                    // Energy captured before this command cannot fund a second decision.
+                    latest_energy = None;
+                    pending_energy = None;
+                }
+            }
+
+            if !aim.busy() && !board.active() {
+                if let Some(pending) = &pending_energy {
+                    let now = Instant::now();
+                    let progress = map_feed.progress();
+                    let (ready, fallback) = pending.map_wait_status(progress, now);
+                    if oracle_map_for_policy || ready || fallback {
+                        let pending = pending_energy.take().unwrap();
+                        let (progress, belief, report, map_source, wait_ms, fallback) =
+                            if oracle_map_for_policy {
+                                (progress, oracle_belief.clone(), None, "oracle", 0, false)
+                            } else {
+                                let (progress, belief, report) = map_feed.snapshot_with_progress();
+                                let wait_ms = pending.started.elapsed().as_millis() as u64;
+                                (progress, belief, report, "online", wait_ms, fallback)
+                            };
+                        let mut state = bot_state.clone();
+                        state.set_map_belief(belief.clone());
+                        state.set_clock_ms(now_ms);
+                        let capture_id = lock_event_log(&event_log)?
+                            .as_deref()
+                            .map(EventLog::capture_id);
+                        aim.start(TargetJob {
+                            state,
+                            belief,
+                            report,
+                            progress,
+                            energy: pending.energy,
+                            fallback,
+                            wait_ms,
+                            map_source,
+                            capture_id,
+                        })?;
+                    }
                 }
             }
         }
@@ -589,13 +654,15 @@ fn run_session(
         planner
             .budget()
             .set_step_rate(bot_state.step_rate(), Instant::now());
-        if pending_energy.is_none() {
+        if pending_energy.is_none() && !aim.as_ref().is_some_and(TargetWorker::busy) {
             if let Some(poll) = planner.energy_poll(Instant::now()) {
                 send_command(stream, &event_log, name, poll)?;
             }
         }
         tally.lock().unwrap().activity = if board.active() {
             Activity::BoardMode
+        } else if aim.as_ref().is_some_and(TargetWorker::busy) {
+            Activity::Aiming
         } else if pending_energy.is_some() {
             Activity::MapWait
         } else {
@@ -622,6 +689,8 @@ fn start_next_map(
     source: BoundarySource,
     new_map_positions: &[(u32, f32, f32)],
 ) -> ClientResult<()> {
+    // A target commit holds this same lock across its epoch check and outbound records.
+    let mut log = lock_event_log(event_log)?;
     if feeds_map {
         map_feed.reset();
         for (player_id, position) in bot_state.player_positions() {
@@ -633,8 +702,7 @@ fn start_next_map(
         }
         eprintln!("LiveMap reset: new map epoch");
     }
-    if let Some(log) = event_log {
-        let mut log = log.lock().map_err(|_| "event log mutex poisoned")?;
+    if let Some(log) = &mut log {
         let closed = log.start_next_map(now_ms, source.as_str(), new_map_positions)?;
         report_closed_capture(&closed);
         tui::note(format!("Recording map in capture {}", log.capture_id()));
@@ -703,34 +771,161 @@ impl PendingEnergy {
     }
 }
 
-fn target_commands(
-    energy: f64,
-    bot_state: &BotState,
-    map_belief: Option<&MapBelief>,
-    update_report: Option<&UpdateReport>,
+struct TargetJob {
+    state: BotState,
+    belief: Option<MapBelief>,
+    report: Option<UpdateReport>,
     progress: MapProgress,
+    energy: f64,
     fallback: bool,
     wait_ms: u64,
-    policy: &TargetingPolicy,
+    map_source: &'static str,
+    capture_id: Option<i64>,
+}
+
+struct TargetResult {
+    job: TargetJob,
+    outcome: Decision,
+    search_duration_ms: u128,
+    cancelled: bool,
+}
+
+/// One dedicated worker per connection. The receive loop retains exclusive command ownership.
+struct TargetWorker {
+    requests: Option<mpsc::SyncSender<(TargetJob, Arc<AtomicBool>)>>,
+    results: mpsc::Receiver<TargetResult>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    active: Option<Arc<AtomicBool>>,
+    changed_players: BTreeSet<u32>,
+}
+
+impl TargetWorker {
+    fn spawn(policy: TargetingPolicy) -> io::Result<Self> {
+        let (requests, jobs) = mpsc::sync_channel::<(TargetJob, Arc<AtomicBool>)>(1);
+        let (completed, results) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("target-session".into())
+            .spawn(move || {
+                while let Ok((job, running)) = jobs.recv() {
+                    let started = Instant::now();
+                    let outcome = policy.decide_while_running(&job.state, job.energy, &running);
+                    let search_duration_ms = started.elapsed().as_millis();
+                    if completed
+                        .send(TargetResult {
+                            job,
+                            outcome,
+                            search_duration_ms,
+                            cancelled: !running.load(Ordering::Relaxed),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            results,
+            thread: Some(thread),
+            active: None,
+            changed_players: BTreeSet::new(),
+        })
+    }
+
+    fn start(&mut self, job: TargetJob) -> ClientResult<()> {
+        debug_assert!(!self.busy());
+        let running = Arc::new(AtomicBool::new(true));
+        self.requests
+            .as_ref()
+            .unwrap()
+            .try_send((job, Arc::clone(&running)))
+            .map_err(|_| "targeting worker could not accept decision")?;
+        self.changed_players.clear();
+        self.active = Some(running);
+        Ok(())
+    }
+
+    fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn player_changed(&mut self, id: u32) {
+        if self.busy() {
+            self.changed_players.insert(id);
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(running) = &self.active {
+            running.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn try_result(&mut self) -> ClientResult<Option<TargetResult>> {
+        match self.results.try_recv() {
+            Ok(mut result) => {
+                // The session may have invalidated the result after the worker published it.
+                let running = self.active.take().expect("result has an active request");
+                result.cancelled |= !running.load(Ordering::Relaxed);
+                Ok(Some(result))
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("targeting worker stopped".into()),
+        }
+    }
+}
+
+impl Drop for TargetWorker {
+    fn drop(&mut self) {
+        self.cancel();
+        self.requests.take();
+        // At most one request exists, so the worker can publish into the empty reply slot
+        // while the session waits for it to leave.
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn became_known(snapshot: &BotState, current: &BotState, shot: ShotChoice) -> bool {
+    current
+        .own_id()
+        .and_then(|id| current.player_positions().get(&id))
+        .is_some_and(|launch| {
+            current.is_known_shot(launch, shot.velocity, shot.angle_degrees)
+                && !snapshot.is_known_shot(launch, shot.velocity, shot.angle_degrees)
+        })
+}
+
+/// The capture mutex serializes the validation, decision and shot with map rollover.
+fn commit_target_result(
+    result: &TargetResult,
     angle_step_degrees: u16,
+    stream: &mut TcpStream,
+    map_feed: &LiveMap,
     event_log: &Option<Arc<Mutex<EventLog>>>,
     name: &str,
     running: &AtomicBool,
-    map_source: &str,
     planner: &mut CommandPlanner,
-) -> ClientResult<Option<ShotChoice>> {
-    let mut state = bot_state.clone();
-    state.set_map_belief(map_belief.cloned());
-    state.set_clock_ms(now_unix_ms()?);
-    let started = Instant::now();
-    let outcome = policy.decide_while_running(&state, energy, running);
+) -> ClientResult<bool> {
+    let TargetResult {
+        job,
+        outcome,
+        search_duration_ms,
+        ..
+    } = result;
+    let TargetJob {
+        state: bot_state,
+        belief: map_belief,
+        report: update_report,
+        progress,
+        energy,
+        fallback,
+        wait_ms,
+        map_source,
+        capture_id,
+    } = job;
     let choice = outcome.choice;
-    if !running.load(Ordering::SeqCst) {
-        return Ok(None);
-    }
-    let search_duration_ms = started.elapsed().as_millis();
-    if let Some(log) = event_log {
-        let belief = map_belief.map(MapBelief::diagnostic_json);
+    let diagnostic = event_log.as_ref().map(|_| {
+        let belief = map_belief.as_ref().map(MapBelief::diagnostic_json);
         let decision = choice.map(|choice| {
             serde_json::json!({
                 "reason": format!("{:?}", choice.reason),
@@ -750,33 +945,50 @@ fn target_commands(
                 "flight_ticks": choice.flight_ticks,
             })
         });
-        log.lock()
-            .map_err(|_| "event log mutex poisoned")?
-            .append_diagnostic(
-                now_unix_ms()?,
-                name,
-                "target_decision",
-                &serde_json::json!({
-                    "energy": energy,
-                    "map_epoch": progress.epoch,
-                    "map_submitted_watermark": progress.submitted,
-                    "map_processed_watermark": progress.processed,
-                    "map_pending_events": progress.pending,
-                    "map_pending_paths": progress.pending_paths,
-                    "map_source": map_source,
-                    "byte_budget": byte_budget_json(planner),
-                    "map_belief": belief,
-                    "map_update_report": update_report,
-                    "bot_state": bot_state.diagnostic_snapshot(),
-                    "angle_step_degrees": angle_step_degrees,
-                    "search_duration_ms": search_duration_ms,
-                    "map_wait_ms": wait_ms,
-                    "map_wait_fallback": fallback,
-                    "choice": decision,
-                    "decision": outcome.diagnostic_json(),
-                }),
-            )?;
+        serde_json::json!({
+                "energy": energy,
+                "map_epoch": progress.epoch,
+                "map_submitted_watermark": progress.submitted,
+                "map_processed_watermark": progress.processed,
+                "map_pending_events": progress.pending,
+                "map_pending_paths": progress.pending_paths,
+                "map_source": map_source,
+                "map_belief": belief,
+                "map_update_report": update_report,
+                "bot_state": bot_state.diagnostic_snapshot(),
+                "angle_step_degrees": angle_step_degrees,
+                "search_duration_ms": search_duration_ms,
+                "map_wait_ms": wait_ms,
+                "map_wait_fallback": fallback,
+                "choice": decision,
+                "decision": outcome.diagnostic_json(),
+        })
+    });
+    let mut log = lock_event_log(event_log)?;
+    if progress.epoch != map_feed.progress().epoch
+        || *capture_id != log.as_deref().map(EventLog::capture_id)
+        || !running.load(Ordering::SeqCst)
+    {
+        return Ok(false);
     }
+    if let Some((log, mut diagnostic)) = log.as_deref_mut().zip(diagnostic) {
+        diagnostic["byte_budget"] = byte_budget_json(planner);
+        log.append_diagnostic(now_unix_ms()?, name, "target_decision", &diagnostic)?;
+    }
+    if let Some((velocity, angle, priority)) = choice.map(shot_of_choice) {
+        if running.load(Ordering::SeqCst) {
+            send_shot(
+                stream,
+                log.as_deref_mut(),
+                name,
+                planner,
+                velocity,
+                angle,
+                priority,
+            )?;
+        }
+    }
+    drop(log);
     if let Some(choice) = &choice {
         println!(
             "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={} fallback={}",
@@ -789,7 +1001,7 @@ fn target_commands(
             fallback
         );
     }
-    Ok(choice)
+    Ok(choice.is_some())
 }
 
 /// Predicted hits may spend the byte reserve; approach and probe shots may not.
@@ -817,7 +1029,7 @@ fn byte_budget_json(planner: &mut CommandPlanner) -> serde_json::Value {
 /// Send one shot if the byte budget covers it at its priority; otherwise record the deferral.
 fn send_shot(
     stream: &mut TcpStream,
-    event_log: &Option<Arc<Mutex<EventLog>>>,
+    mut log: Option<&mut EventLog>,
     name: &str,
     planner: &mut CommandPlanner,
     velocity: f64,
@@ -827,27 +1039,33 @@ fn send_shot(
     match planner.shot(velocity, angle, priority, Instant::now())? {
         Some(commands) => {
             for command in commands {
-                send_command(stream, event_log, name, command)?;
+                let line = command.wire_line()?;
+                if let Some(log) = log.as_deref_mut() {
+                    log.append_for_bot(
+                        now_unix_ms()?,
+                        Some(name),
+                        &RecordedEvent::Outbound(command),
+                    )?;
+                }
+                stream.write_all(line.as_bytes())?;
             }
         }
         None => {
             tui::note(format!(
                 "{name}: shot deferred, the byte budget is too low ({priority:?})"
             ));
-            if let Some(log) = event_log {
-                log.lock()
-                    .map_err(|_| "event log mutex poisoned")?
-                    .append_diagnostic(
-                        now_unix_ms()?,
-                        name,
-                        "byte_budget_deferred",
-                        &serde_json::json!({
-                            "velocity": velocity,
-                            "angle_degrees": angle,
-                            "priority": format!("{priority:?}"),
-                            "byte_budget": byte_budget_json(planner),
-                        }),
-                    )?;
+            if let Some(log) = log {
+                log.append_diagnostic(
+                    now_unix_ms()?,
+                    name,
+                    "byte_budget_deferred",
+                    &serde_json::json!({
+                        "velocity": velocity,
+                        "angle_degrees": angle,
+                        "priority": format!("{priority:?}"),
+                        "byte_budget": byte_budget_json(planner),
+                    }),
+                )?;
             }
         }
     }
@@ -902,16 +1120,23 @@ fn send_command(
     Ok(())
 }
 
+fn lock_event_log(
+    event_log: &Option<Arc<Mutex<EventLog>>>,
+) -> ClientResult<Option<std::sync::MutexGuard<'_, EventLog>>> {
+    Ok(event_log
+        .as_ref()
+        .map(|log| log.lock().map_err(|_| "event log mutex poisoned"))
+        .transpose()?)
+}
+
 fn append_event(
     event_log: &Option<Arc<Mutex<EventLog>>>,
     bot_name: Option<&str>,
     timestamp_unix_ms: i64,
     event: &RecordedEvent,
 ) -> ClientResult<()> {
-    if let Some(log) = event_log {
-        log.lock()
-            .map_err(|_| "event log mutex poisoned")?
-            .append_for_bot(timestamp_unix_ms, bot_name, event)?;
+    if let Some(mut log) = lock_event_log(event_log)? {
+        log.append_for_bot(timestamp_unix_ms, bot_name, event)?;
     }
     Ok(())
 }
@@ -1113,6 +1338,7 @@ mod tests {
                 Some(worker_log),
                 &worker_feed,
                 &Mutex::new(SessionTally::new("Einstein")),
+                None,
             )
         });
         // The fit never finishes while the bot waits, so it fires after the bounded wait.
@@ -1148,6 +1374,126 @@ mod tests {
         drop(db);
         drop(log);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_events_during_aim_and_discards_a_hit_after_victim_replacement() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        pool.spawn(move || {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let tally = Arc::new(Mutex::new(SessionTally::new("Einstein")));
+        let client_tally = Arc::clone(&tally);
+        let client = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            let (feed, _) = LiveMap::spawn(false, Settings::default());
+            run_session(
+                &mut socket,
+                "Einstein",
+                0,
+                false,
+                true,
+                true,
+                TargetingSettings::default(),
+                &AtomicBool::new(true),
+                None,
+                &feed,
+                &client_tally,
+                Some(pool),
+            )
+        });
+
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        socket.write_all(b"welcome> ").unwrap();
+        reader.read_line(&mut line).unwrap();
+        socket.write_all(b"> ").unwrap();
+        // Protocol negotiation has two lines, followed by the initial energy request.
+        for _ in 0..3 {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+        }
+        assert_eq!(line, "u\n");
+        let mut packet = Vec::new();
+        for n in [
+            1u32,
+            1,
+            3,
+            1,
+            100.0f32.to_bits(),
+            100.0f32.to_bits(),
+            3,
+            2,
+            200.0f32.to_bits(),
+            100.0f32.to_bits(),
+            8,
+            1,
+        ] {
+            packet.extend(n.to_ne_bytes());
+        }
+        packet.extend(8.0f64.to_ne_bytes());
+        socket.write_all(&packet).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tally.lock().unwrap().activity != Activity::Aiming {
+            assert!(Instant::now() < deadline, "targeting did not dispatch");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Replace the victim at the same position, then send a telemetry marker that the
+        // test can observe while the single targeting pool thread is still blocked.
+        packet.clear();
+        for n in [2u32, 2, 3, 2, 200.0f32.to_bits(), 100.0f32.to_bits(), 6, 1] {
+            packet.extend(n.to_ne_bytes());
+        }
+        packet.extend(172.0f64.to_ne_bytes());
+        packet.extend(111.0f64.to_ne_bytes());
+        for n in [
+            2u32,
+            100.0f32.to_bits(),
+            100.0f32.to_bits(),
+            190.0f32.to_bits(),
+            100.0f32.to_bits(),
+        ] {
+            packet.extend(n.to_ne_bytes());
+        }
+        socket.write_all(&packet).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tally.lock().unwrap().current_game().shots == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "receive loop stalled during aiming"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release_tx.send(()).unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line, "u\n",
+            "a result for the replaced victim sent a command"
+        );
+        socket.shutdown(Shutdown::Both).unwrap();
+        client.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1217,6 +1563,7 @@ mod tests {
                 None,
                 &feed,
                 &Mutex::new(SessionTally::new("Einstein")),
+                None,
             );
             drop(fitter);
             done_tx
@@ -1335,6 +1682,7 @@ mod tests {
                 Some(worker_log),
                 &feed,
                 &Mutex::new(SessionTally::new("Einstein")),
+                None,
             )
         });
         assert_eq!(

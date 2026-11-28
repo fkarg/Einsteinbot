@@ -12,8 +12,10 @@ use crate::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
 use nalgebra::DMatrix;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// One retained alternative map with its approximate-evidence weight.
 #[derive(Clone, Debug)]
@@ -608,9 +610,21 @@ impl Decision {
     }
 }
 
+/// Return the live targeting and estimator worker budgets. Leave a core for session I/O
+/// when possible, and give the estimator most of the remaining capacity.
+pub(crate) fn live_compute_workers(cores: usize, estimating: bool) -> (usize, usize) {
+    if !estimating {
+        return (cores.saturating_sub(1).max(1), 0);
+    }
+    let compute = cores.saturating_sub(1).max(2);
+    let targeting = (compute / 3).max(1);
+    (targeting, compute - targeting)
+}
+
 pub struct TargetingPolicy {
     settings: TargetingSettings,
     world: WorldParameters,
+    pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl Default for TargetingPolicy {
@@ -624,7 +638,13 @@ impl TargetingPolicy {
         Self {
             settings,
             world: WorldParameters::default(),
+            pool: None,
         }
+    }
+
+    pub(crate) fn with_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     pub fn choose(&self, state: &BotState, energy: f64) -> Option<ShotChoice> {
@@ -650,7 +670,20 @@ impl TargetingPolicy {
         &self,
         state: &BotState,
         energy: f64,
-        mut running: impl FnMut() -> bool,
+        running: impl Fn() -> bool + Sync,
+    ) -> Decision {
+        let choose = || self.choose_candidates(state, energy, &running);
+        match &self.pool {
+            Some(pool) => pool.install(choose),
+            None => choose(),
+        }
+    }
+
+    fn choose_candidates(
+        &self,
+        state: &BotState,
+        energy: f64,
+        running: &(impl Fn() -> bool + Sync),
     ) -> Decision {
         let mut decision = Decision::default();
         let (Some(own_id), Some(start)) = (
@@ -821,21 +854,32 @@ impl TargetingPolicy {
                 victim_bounty: None,
             })
         };
-        let mut candidates = Vec::new();
-        for velocity in 2..=max_velocity {
-            let mut angles = (-180..=180).step_by(angle_step).collect::<Vec<_>>();
-            if angles.last() != Some(&180) {
-                angles.push(180);
+        let evaluate_batch = |shots: Vec<(i32, i32)>| {
+            let candidate = |(velocity, angle)| running().then(|| evaluate(velocity, angle));
+            if self.pool.is_some() {
+                // An indexed collect keeps the original order, including ties in ranking.
+                shots
+                    .into_par_iter()
+                    .map(candidate)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                shots.into_iter().map(candidate).collect::<Option<Vec<_>>>()
             }
-            for angle in angles {
-                if !running() {
-                    return decision.waiting(WaitReason::Cancelled);
-                }
-                if let Some(candidate) = evaluate(velocity, angle) {
-                    candidates.push(candidate);
-                }
-            }
+            .map(|results| results.into_iter().flatten())
+        };
+        let mut angles = (-180..=180).step_by(angle_step).collect::<Vec<_>>();
+        if angles.last() != Some(&180) {
+            angles.push(180);
         }
+        let coarse = (2..=max_velocity)
+            .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
+            .collect();
+        let Some(coarse) = evaluate_batch(coarse) else {
+            return decision.waiting(WaitReason::Cancelled);
+        };
+        let mut candidates = coarse.collect::<Vec<_>>();
         // Refine several promising basins; the coarse scan still covers the full energy range.
         let mut seeds = candidates
             .iter()
@@ -854,6 +898,7 @@ impl TargetingPolicy {
             .collect::<BTreeSet<_>>();
         let mut seed_counts = BTreeMap::new();
         let mut refined = 0;
+        let mut refinement = Vec::new();
         for seed in seeds.into_iter().filter(|seed| {
             let count = seed_counts.entry(seed.angle_degrees).or_insert(0);
             *count += 1;
@@ -871,12 +916,14 @@ impl TargetingPolicy {
                 }
                 let angle = (angle + 180).rem_euclid(360) - 180;
                 if sampled.insert((seed.velocity, angle)) {
-                    if let Some(candidate) = evaluate(seed.velocity, angle) {
-                        candidates.push(candidate);
-                    }
+                    refinement.push((seed.velocity, angle));
                 }
             }
         }
+        let Some(refinement) = evaluate_batch(refinement) else {
+            return decision.waiting(WaitReason::Cancelled);
+        };
+        candidates.extend(refinement);
         if candidates.is_empty() {
             return decision.waiting(WaitReason::NoCandidate);
         }
@@ -1334,16 +1381,57 @@ mod tests {
     }
 
     #[test]
+    fn a_live_estimator_gets_most_of_the_available_compute_workers() {
+        assert_eq!(live_compute_workers(1, true), (1, 1));
+        assert_eq!(live_compute_workers(2, true), (1, 1));
+        assert_eq!(live_compute_workers(10, true), (3, 6));
+        assert_eq!(live_compute_workers(10, false), (9, 0));
+    }
+
+    #[test]
+    fn bounded_parallel_targeting_preserves_the_serial_decision() {
+        let settings = TargetingSettings {
+            information_threshold: 5.0,
+            ..TargetingSettings::default()
+        };
+        let mut state = two_target_state();
+        state.set_clock_ms(100);
+        let serial = TargetingPolicy::new(settings);
+        let expected = [2.0, 8.0, 20.0].map(|energy| serial.decide(&state, energy));
+        for workers in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|index| format!("targeting-test-{index}"))
+                .build()
+                .unwrap();
+            let parallel = TargetingPolicy::new(settings).with_pool(Arc::new(pool));
+            assert_eq!(
+                [2.0, 8.0, 20.0].map(|energy| {
+                    parallel.choose_with_check(&state, energy, || {
+                        assert!(
+                            std::thread::current()
+                                .name()
+                                .is_some_and(|name| name.starts_with("targeting-test-"))
+                        );
+                        true
+                    })
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn targeting_search_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let state = flat_field_state();
-        let mut calls = 0;
-        let choice = TargetingPolicy::default().choose_with_check(&state, 50.0, || {
-            calls += 1;
-            calls < 10
-        });
+        let calls = AtomicUsize::new(0);
+        let choice = TargetingPolicy::default()
+            .choose_with_check(&state, 50.0, || calls.fetch_add(1, Ordering::Relaxed) < 9);
         assert_eq!(choice.choice, None);
         assert_eq!(choice.wait_reason, Some(WaitReason::Cancelled));
-        assert_eq!(calls, 10);
+        assert_eq!(calls.into_inner(), 10);
     }
 
     #[test]
