@@ -1,6 +1,13 @@
 # Bot tournament: opponents, rating and plan
 
-Status 2026-11-28: research and proposal. Nothing here is implemented. Claims are marked
+Status 2026-11-28: research and proposal; the harness (P27) is implemented, see section 6.
+
+Pilot announcement (P27, 2026-11-28 01:40 local): main league 2 parallel servers x 2 blocks x
+5 rounds (20 rounds of 300 s) and oracle league 1 server x 2 blocks x 5 rounds, concurrently
+on jolly. Expected wall time about 1 h; CPU at most about 30 cores for that hour (12 heavy bots
+pinned to 2 cores each plus servers and light bots), so at most about 30 core-hours.
+
+Earlier text below this line is the original research. Claims are marked
 **observed** (checked in source or on the registry on 2026-11-28), **reported** (the author's own
 claim, not reproduced) or **inferred**.
 
@@ -147,3 +154,118 @@ itself may use loopback only to read stdout; it sends no commands.
 5. **Oracle league.** Worth running at all, or main league only?
 6. **Variants.** Which Einsteinbot variants to enter, and what margin between variants matters
    (it sets the number of rounds)?
+
+## 6. Harness (P27): how to run
+
+Everything lives under `scripts/tournament/`; the run host is jolly (32 cores, NixOS), root
+`~/nw-tournament` (persistent; override with `NW_TOURNAMENT_ROOT`).
+
+| Piece | What it does |
+|---|---|
+| Server fork | `fkarg/NewtonWars` branch `referee` (local clone `../NewtonWars-fork`, not pushed yet), on top of the fork's `fix-loop-timing` (wall-clock pacing at 60 steps/s; without it a headless server's pace depends on rendering). Adds one tab-separated `REFEREE` line on stdout per join (slot, IP, local flag), name change, leave, round start (with the planets), kill (killer and victim slot and name, points, bounty) and round end (server score per player), and the options `port`, `boardtime`, `startpause` (board pause before the first round so that all bots join before it starts) and `seed`. Must run from its own directory (it reads `font24.raw`). |
+| `bindshim.c` | `LD_PRELOAD` shim: binds each bot's outgoing socket to `NW_BIND_ADDR`. The server exempts only the exact strings `127.0.0.1`, `::ffff:127.0.0.1` and `::1` (**observed**, `network.c`), so bots on `127.0.S.K` are remote: rate limit (and disconnect when exceeded), no admin commands, one connection per address, the 5-minute idle drop. The referee log shows `local=0` for every bot (**observed**). No root or containers needed; works for Rust, Node, Python and Perl. |
+| `setup.sh` | Builds the server, the shim and the Einsteinbot release binary; clones newton-bot and appleBot (uv venv with numpy/numba/scipy), writes port-and-name copies of the upstream example bot. |
+| `run.py` | Orchestrator. `--servers N` parallel server instances (one Xvfb each), `--blocks B` server runs of `--rounds R` rounds, lobby shuffled per block (connection order = slot), heavy bots pinned to `--cores-heavy` cores each (`taskset`; Einsteinbot and newton-bot size their thread pools from the affinity mask). Writes `OUT/<league>-bNN/` with `server.log`, bot logs, Einsteinbot captures and `block.json` (settings, seed, lobby, addresses, cores, revisions, missing joins). |
+| `score.py` | Per-round rows from the referee log (slot to entry by join address; presence by connection interval), self-check of the server's end-of-round scores against the summed kill lines, sanity table, Plackett-Luce (choix ILSR, alpha 0.05), paired per-round effects in points/min against `--reference` (default `E-full`), rounds needed per interval width, kill matrix, `ratings.png`. `--resample block` bootstraps whole blocks (use it once there are 10 or more blocks). |
+| `reconstruct.py` | Applies the capture-side kill rule (a reposition right after a shot ended within 12 units of the old position) to an Einsteinbot capture and compares per-round (killer, victim) counts with the referee. |
+
+**Server settings** (all leagues, passed as arguments and recorded): `rate 3` (the user asked
+for slightly less than the local 5; 3 is between upstream's 2 and 5), `limit 200.01`, 24
+planets, 12 players, `roundtime 300`, `boardtime 20`, `startpause 30`, `extrapoints best`,
+`sendplanets 0` (main) or `1` (oracle).
+
+**Leagues** (`LEAGUES` in `run.py`):
+
+| League | Entries |
+|---|---|
+| main | `E-full` (defaults), `E-noresid` (`residual_correction: false`: aim on the planet map alone), `E-nodoom` (`doom_threshold: 2`: no doomed-target avoidance), `E-nobounty` (`bounty_value: 0`: no leader bounty in the ranking), `E-p15` (no doom avoidance and no bounty: P15's ranking), `NewtonBot` (`useServerPlanets: false`, told the server's rate, limit, round and board times), `Stupobot-A`/`-B` (upstream `nwbot_oop.py`). |
+| oracle | `appleBot`, `NewtonBot-O` (server planets), `E-oracle` (`--oracle-map`). |
+
+Einsteinbot variants are one binary with `--targeting-settings FILE` (JSON of
+`TargetingSettings`; new key `residual_correction`); all run as single clients (angle step 8).
+Upstream `nwbot.pl` and `nwbot.py` exceed the remote rate limit within a minute and are
+disconnected (**observed** in the smoke run), so they are not entered. `nwbot_oop.py` cannot
+parse the planets message: in the oracle league it stops sending and the server drops it after
+5 minutes (**observed** drop, cause **inferred**), so the oracle league has no baselines.
+
+**Commands** (on jolly; use `bash`, the login shell is fish):
+
+```
+# once, and after changing the bot or the fork (the fork is copied in, not pulled):
+rsync -a --exclude target --exclude .git ./ jolly:nw-tournament/einsteinbot-src/   # from the worktree
+rsync -a ../NewtonWars-fork/ jolly:nw-tournament/NewtonWars-fork/
+rsync -a scripts/tournament/ jolly:nw-tournament/scripts/
+ssh jolly "cd ~/nw-tournament && EINSTEINBOT_REV=$(git rev-parse HEAD) bash scripts/setup.sh"
+# a run (main: 6 heavy bots x 2 cores = 12 cores per server; oracle: 6 cores):
+python3 scripts/run.py --league main --servers 2 --blocks 8 --rounds 5 --out runs/NAME
+python3 scripts/run.py --league oracle --servers 1 --blocks 2 --rounds 5 --out runs/NAME \
+  --cpu-offset 24 --base-port 3610 --display-base 110 --http-base 8700
+uv run --with numpy --with scipy --with choix --with matplotlib python scripts/score.py runs/NAME
+uv run ... python scripts/score.py runs/NAME --league oracle --reference E-oracle
+python3 scripts/reconstruct.py runs/NAME/main-b00
+```
+
+A block takes about `startpause + R x (roundtime + boardtime)` plus about 25 s to stop: 27.5
+min for 5 rounds. Rounds per hour: about 10.9 per main server.
+
+## 7. Pilot (P27, 2026-11-28)
+
+Run `runs/pilot1` on jolly: main league 2 servers x 2 blocks x 5 rounds = 20 rounds; oracle
+league 1 server x 2 blocks x 5 rounds = 10 rounds; concurrently, 01:35-02:30 local (55 min
+wall). Heavy bots on 2 pinned cores each (30 cores in use). jolly also ran other sessions'
+jobs at the time (a `devtool` process and three other binaries at about 150% CPU each, load
+average up to 65 on 32 cores), so the pinned cores were not exclusive (**observed** with
+`top`).
+
+**Harness checks (observed).** Every round lasted 300.0 s of wall time (the server kept 60
+steps/s under that load). Every bot joined from its own address with `local=0`; no bot
+exceeded the rate limit; no bot left during a main-league round. The server's own
+end-of-round scores equal the summed referee kill lines in all 30 rounds. Kill
+reconstruction from the `E-full` capture against the referee, per block: 848/877, 866/894,
+909/1001 and 933/971 kills found, none attributed to the wrong killer or victim; oracle
+league 1075/1077 and 1056/1058. The misses and the per-round mismatches come from the
+capture side, not the rule: the main-league Einsteinbots processed events 15-90 s behind
+the server (next paragraph), so kills near a round end carry later timestamps and the last
+minute of a block was never processed before the bot was stopped (**inferred** from the
+measured lag). Matching against the 16 latest finished shots instead of the latest one
+changed nothing: concurrent kills are not a problem for the rule.
+
+**Main league result** (20 rounds; 95% bootstrap intervals over rounds):
+
+| entry | points/min | deaths/min | Plackett-Luce log-worth | paired vs E-full (points/min) | sd of the paired difference |
+|---|---|---|---|---|---|
+| NewtonBot | 28.80 [25.97, 31.99] | 1.29 | +3.57 [+3.52, +3.75] | +27.15 [+24.30, +30.35] | 7.25 |
+| E-nobounty | 2.07 [1.37, 2.81] | 5.24 | +0.39 [+0.02, +0.85] | +0.42 [-0.14, +1.06] | 1.37 |
+| E-p15 | 1.65 [0.97, 2.39] | 4.78 | -0.25 [-0.58, +0.13] | +0.00 [-0.91, +0.89] | 2.14 |
+| E-nodoom | 1.44 [0.80, 2.23] | 4.87 | -0.30 [-0.92, +0.36] | -0.21 [-1.13, +0.73] | 2.14 |
+| E-noresid | 1.55 [0.93, 2.25] | 4.91 | -0.37 [-0.86, +0.17] | -0.10 [-0.95, +0.73] | 2.03 |
+| E-full | 1.65 [0.89, 2.47] | 5.47 | -0.51 [-1.21, +0.14] | (reference) | |
+| Stupobot-B | 0.30 [0.20, 0.41] | 5.33 | -1.24 [-1.75, -0.93] | -1.35 [-2.08, -0.66] | 1.72 |
+| Stupobot-A | 0.43 [0.27, 0.62] | 5.54 | -1.29 [-2.02, -0.76] | -1.22 [-2.12, -0.42] | 2.00 |
+
+NewtonBot won all 20 rounds and made 3233 of the 3743 kills (about 80 per round on each other
+player). No Einsteinbot variant differs from `E-full` beyond noise; the ablation is not
+interpretable in this state, because every main-league Einsteinbot reacted to a game state
+15-90 s old: the bot's capture timestamps of kills trail the referee's by 0.3 s at the start
+of a block, then 12-90 s (**observed**, `E-full` and `E-p15` in blocks 0 and 1). The decisions
+waited for the map and fell back almost every time (`map_wait_ms` 500-2200, `fallback=true`
+in the log), and the bot fired about 13 shots per minute. `E-oracle` (no estimator) lagged
+about 1 s in the oracle league. So the estimator path plus the read loop (decisions are made
+synchronously in the session's read loop, `src/client.rs`) cannot keep up with this lobby's
+event rate (about 2265 finished paths per map, mostly NewtonBot's) on 2 contended cores.
+Whether more cores fix it is the next check (below).
+
+**Oracle league** (10 rounds; the Stupobots dropped out after round 1 of each block):
+`appleBot` 20.46 [19.32, 21.76] points/min, `E-oracle` 18.98 [17.16, 20.50], `NewtonBot-O`
+14.12 [12.40, 15.96]; Plackett-Luce `E-oracle` +1.55 [+1.16, +2.11], `appleBot` +1.54
+[+0.02, +2.49], `NewtonBot-O` -0.25 [-3.71, +1.00]; paired `appleBot` minus `E-oracle` +1.48
+[-0.78, +4.50] points/min (sd 4.56). With the true map, Einsteinbot's aiming is on par with
+appleBot and better than newton-bot's.
+
+**Variance and rounds needed.** The per-round sd of a paired Einsteinbot-variant difference
+was 1.4-2.1 points/min here, at a mean level of about 1.6 points/min. For a 95% interval of
+half-width h the count is about (1.96 sd / h)^2: 116-283 rounds for h = 0.25 points/min,
+720-1770 for h = 0.1. These numbers describe the lagging bot; once the lag is fixed the
+scores, and probably the sd, will be much larger, so re-measure the sd on a short run first
+(10 rounds are enough to estimate it to about +-25%). With 2 servers a round costs 2.75 min
+of wall time on average (21.8 rounds per hour), so 120 rounds take about 5.5 h.

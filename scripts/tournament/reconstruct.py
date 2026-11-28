@@ -6,7 +6,9 @@ rule used by Einsteinbot (src/map_change.rs, src/players.rs): a player whose pos
 changes right after a finished shot ended within KILL_RADIUS of its old position was killed
 by that shot's owner (its own shot: a self-kill). This script applies that rule to an
 Einsteinbot SQLite capture of a block and compares the per-round (killer slot, victim slot)
-counts with the referee's kill lines in server.log. Rounds are matched by wall time (both
+counts with the referee's kill lines in server.log, once with only the latest finished shot
+as the candidate (the bot's rule) and once with the nearest-ending of the 16 latest (several
+kills can land in one server step, and their shot ends arrive before the repositions). Rounds are matched by wall time (both
 clocks are the same host's).
 
 Usage: python3 reconstruct.py BLOCK_DIR [CAPTURE_NAME]   (default capture: E-full.sqlite3)
@@ -37,24 +39,26 @@ def referee(block_dir):
     return [r for r in rounds if r[2] is not None], kills
 
 
-def reconstructed(capture):
+def reconstructed(capture, recent):
+    """Kills by the rule; `recent` = how many latest finished shots a reposition may match
+    (1: only the latest, as src/players.rs; more: the nearest-ending unused one)."""
     db = sqlite3.connect(f"file:{capture}?mode=ro", uri=True)
-    pos, last_fin, kills = {}, None, []
+    pos, fins, kills = {}, [], []
     for t, js in db.execute("select timestamp_unix_ms, event_json from events where direction='inbound' "
                             "order by capture_id, sequence"):
         e = json.loads(js)["event"]
         kind = e["type"]
         if kind == "shot_fin" and e["points"]:
             end = e["points"][-1]
-            last_fin = (e["player_id"], end["x"], end["y"])
+            fins = (fins + [(e["player_id"], end["x"], end["y"])])[-recent:]
         elif kind == "player_position":
             pid, x, y = e["player_id"], e["x"], e["y"]
             old = pos.get(pid)
-            if old and (old[0], old[1]) != (x, y) and last_fin is not None:
-                shooter, ex, ey = last_fin
-                if math.hypot(ex - old[0], ey - old[1]) <= KILL_RADIUS:
-                    kills.append((t, shooter, pid))
-                    last_fin = None
+            if old and (old[0], old[1]) != (x, y) and fins:
+                d, i = min((math.hypot(ex - old[0], ey - old[1]), i) for i, (_, ex, ey) in enumerate(fins))
+                if d <= KILL_RADIUS:
+                    kills.append((t, fins[i][0], pid))
+                    del fins[i]
             pos[pid] = (x, y)
         elif kind == "player_leave":
             pos.pop(e["player_id"], None)
@@ -65,7 +69,11 @@ def main():
     block_dir = Path(sys.argv[1])
     capture = block_dir / (sys.argv[2] if len(sys.argv) > 2 else "E-full.sqlite3")
     rounds, ref = referee(block_dir)
-    rec = reconstructed(capture)
+    for recent in (1, 16):
+        compare(block_dir, rounds, ref, reconstructed(capture, recent), recent)
+
+
+def compare(block_dir, rounds, ref, rec, recent):
     total = Counter()
     for number, start, end in rounds:
         want = Counter((k, v) for r, k, v in ref if r == number)
@@ -74,9 +82,9 @@ def main():
         missing = sum((want - got).values())
         extra = sum((got - want).values())
         total.update(referee=sum(want.values()), matched=matched, missing=missing, extra=extra)
-        print(f"{block_dir.name} round {number}: referee {sum(want.values())}, reconstructed "
+        print(f"{block_dir.name} recent={recent} round {number}: referee {sum(want.values())}, reconstructed "
               f"{sum(got.values())}, matched {matched}, missing {missing}, extra {extra}")
-    print(f"{block_dir.name} total: {dict(total)}")
+    print(f"{block_dir.name} recent={recent} total: {dict(total)}")
 
 
 if __name__ == "__main__":
