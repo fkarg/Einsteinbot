@@ -937,27 +937,60 @@ fn a_starved_full_row_refit_goes_before_the_slices() {
     );
 }
 
-// A full-row refit cut by its wall ceiling publishes nothing and stays due, but waits for the next
-// path, so `settle` cannot spin on a refit that never fits in the ceiling.
+// A full-row refit cut by its wall ceiling publishes nothing and continues at the next step
+// where it stopped (each step makes one evaluation at least, so `settle` ends): cut at every
+// evaluation, it publishes the map of an uncut refit, with no work wasted. A map reset drops it.
 #[test]
-fn a_refit_cut_by_its_ceiling_stays_due_until_the_next_path() {
+fn a_refit_cut_at_every_evaluation_publishes_the_uncut_map() {
     let events = three_planet_events();
-    let (mut estimator, cancelled) = estimator();
-    estimator.settings.slice_ceiling = None;
-    for event in &events[..2] {
-        estimator.observe_settled(event, &cancelled);
-    }
-    assert!(!estimator.search.theta.is_empty());
-    estimator.settings.slice_ceiling = Some(Duration::ZERO);
-    estimator.observe(&events[2], &cancelled).unwrap();
-    let settled = estimator.settle(&cancelled);
-    assert!(settled.is_none_or(|b| b.parameter_covariance.is_none()));
-    assert!(estimator.polish_due && !estimator.search_pending());
-    estimator.observe(
-        &shot_in(&contact_truth(), (300.0, 900.0), 20.0, 6.0),
-        &cancelled,
+    let run = |ceiling: Option<Duration>| {
+        let (mut estimator, cancelled) = estimator();
+        estimator.settings.slice_ceiling = None;
+        for event in &events[..2] {
+            estimator.observe_settled(event, &cancelled);
+        }
+        assert!(!estimator.search.theta.is_empty());
+        estimator.observe(&events[2], &cancelled).unwrap();
+        // Only the refit is left (no slices), with the ceiling under test.
+        estimator.slices_left = 0;
+        estimator.settings.slice_ceiling = ceiling;
+        let before = estimator.polish_work();
+        let mut steps = 0;
+        let mut published = None;
+        while estimator.search_pending() {
+            published = estimator.step(&cancelled).or(published);
+            steps += 1;
+        }
+        let work = estimator.polish_work();
+        assert_eq!(work.completed, before.completed + 1);
+        assert_eq!(work.wasted_evaluations, 0);
+        (published.unwrap(), steps, estimator)
+    };
+    let (uncut, one, _) = run(None);
+    let (cut, steps, mut estimator) = run(Some(Duration::ZERO));
+    assert_eq!(one, 1);
+    assert!(steps > 5, "{steps} steps");
+    assert_eq!(cut.map, uncut.map);
+    assert!(cut.parameter_covariance.is_some());
+    // Cut again after a new path, then a map reset: nothing of the refit survives.
+    let cancelled = AtomicBool::new(false);
+    estimator
+        .observe(
+            &shot_in(&contact_truth(), (300.0, 900.0), 20.0, 6.0),
+            &cancelled,
+        )
+        .unwrap();
+    estimator.slices_left = 0;
+    estimator.step(&cancelled);
+    assert!(
+        estimator
+            .polish
+            .as_ref()
+            .is_some_and(|p| !p.refinement.finished())
     );
-    assert!(estimator.search_pending());
+    estimator.reset();
+    assert!(estimator.polish.is_none() && !estimator.polish_due);
+    assert_eq!(estimator.polish_work(), PolishWork::default());
 }
 
 // A refit that ran but could not factor its posterior says so, never `not_computed`.

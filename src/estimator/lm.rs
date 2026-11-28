@@ -172,6 +172,7 @@ fn fold(acc: Option<&Triangle>, block: &[f64], rhs: &[f64], n: usize) -> Triangl
 
 /// The pivoted QR of a Jacobian with `n` columns and `rows` rows, from triangles of its row blocks
 /// (in any order) and extra rows, with the trust-region subproblem on it.
+#[derive(Clone)]
 pub(super) struct Reduced {
     /// `R` in pivoted column order; its strict lower triangle is workspace.
     r: DMatrix<f64>,
@@ -505,86 +506,218 @@ impl Reduced {
     }
 }
 
-/// What `minimize` needs of a least-squares problem in parameters `u`; `None` stops it.
+/// What `resume` needs of a least-squares problem in parameters `u`; `None` stops it.
 pub(super) trait Problem {
     /// `|f(u)|`.
     fn residual_norm(&mut self, u: &DVector<f64>) -> Option<f64>;
     /// The pivoted QR of the Jacobian at `u` with `Q^T f(u)` (one evaluation of both).
     fn reduced(&mut self, u: &DVector<f64>) -> Option<Reduced>;
+    /// Whether the last `None` was an interruption (a later `resume` continues) rather than the
+    /// end of the minimization.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
 
-/// Minimizes `|f(u)|` from `u` (the crate's `LevenbergMarquardt::minimize` with its default
-/// tolerances and `patience`: at most `patience * (n + 1)` residual evaluations). Returns the last
-/// accepted point; the caller may track a better one it evaluated.
-pub(super) fn minimize(
-    problem: &mut impl Problem,
-    mut x: DVector<f64>,
-    patience: usize,
-) -> DVector<f64> {
-    let n = x.len();
-    let Some(mut fnorm) = problem.residual_norm(&x) else {
-        return x;
-    };
-    if n == 0 || !fnorm.is_finite() || fnorm <= f64::MIN_POSITIVE {
-        return x;
-    }
-    let max_evaluations = patience * (n + 1);
-    let mut evaluations = 1;
-    let mut diag = DVector::from_element(n, 1.0);
-    let (mut delta, mut lambda, mut xnorm) = (0.0, 0.0, 0.0);
-    let mut first_update = true;
-    let mut first_iteration = true;
-    loop {
-        let Some(mut lls) = problem.reduced(&x) else {
-            return x;
-        };
-        let Some(gnorm) = lls.max_a_t_b_scaled(fnorm) else {
-            return x;
-        };
-        if gnorm <= TOLERANCE {
-            return x;
+/// A trial step computed from the factor but not evaluated yet.
+#[derive(Clone)]
+struct Trial {
+    step: DVector<f64>,
+    pnorm: f64,
+    predicted: f64,
+    directional: f64,
+}
+
+/// Where a minimization stands, so that an interrupted one continues exactly where it stopped:
+/// on the same problem, `resume` after any number of interruptions reaches the same point as one
+/// uninterrupted run.
+#[derive(Clone)]
+pub(super) struct State {
+    /// The last accepted point.
+    pub x: DVector<f64>,
+    /// `|f(x)|`, `None` until evaluated on the current problem.
+    fnorm: Option<f64>,
+    /// The factor at `x` and its scaled gradient norm, `None` until computed.
+    factor: Option<(Reduced, f64)>,
+    trial: Option<Trial>,
+    diag: DVector<f64>,
+    /// Trust-region radius and damping; the radius is set from `x` at the next factor when
+    /// `radius_unset`.
+    delta: f64,
+    lambda: f64,
+    xnorm: f64,
+    diag_unset: bool,
+    radius_unset: bool,
+    first_iteration: bool,
+    /// Residual evaluations so far (at most `patience * (n + 1)`).
+    evaluations: usize,
+    finished: bool,
+}
+
+impl State {
+    pub fn new(x: DVector<f64>) -> Self {
+        let n = x.len();
+        Self {
+            x,
+            fnorm: None,
+            factor: None,
+            trial: None,
+            diag: DVector::from_element(n, 1.0),
+            delta: 0.0,
+            lambda: 0.0,
+            xnorm: 0.0,
+            diag_unset: true,
+            radius_unset: true,
+            first_iteration: true,
+            evaluations: 0,
+            finished: false,
         }
-        if first_update {
-            for (d, norm) in diag.iter_mut().zip(lls.column_norms.iter()) {
-                *d = if *norm == 0.0 { 1.0 } else { *norm };
-            }
-            xnorm = diag.component_mul(&x).norm();
-            if !xnorm.is_finite() {
-                return x;
-            }
-            delta = if xnorm == 0.0 {
-                STEP_BOUND
-            } else {
-                STEP_BOUND * xnorm
+    }
+
+    /// Whether the minimization has ended (converged, stuck, out of patience or failed).
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// The problem changed (other rows or noise) at the same parameters, reordered so that the
+    /// new parameter block `j` (of `block` parameters) is the old block `order[j]`: everything
+    /// evaluated is dropped and the minimization continues from `x` with its scaling and
+    /// evaluation count. The trust region is set anew from `x`: the radius the old problem
+    /// shrank to slowed the continuation (17 evaluations against 11 with a new one, and 13 for
+    /// a fresh start, in `fit::tests::a_refinement_cut_before_new_rows_continues_on_them`).
+    pub fn problem_changed(&mut self, order: &[usize], block: usize) {
+        let permute = |v: &DVector<f64>| {
+            DVector::from_iterator(
+                order.len() * block,
+                order
+                    .iter()
+                    .flat_map(|&i| v.rows(i * block, block).iter().copied().collect::<Vec<_>>()),
+            )
+        };
+        self.x = permute(&self.x);
+        self.diag = permute(&self.diag);
+        self.fnorm = None;
+        self.factor = None;
+        self.trial = None;
+        self.radius_unset = true;
+        self.first_iteration = true;
+        self.lambda = 0.0;
+        self.finished = false;
+    }
+}
+
+/// Minimizes `|f(u)|` from `state` (the crate's `LevenbergMarquardt::minimize` with its default
+/// tolerances and `patience`: at most `patience * (n + 1)` residual evaluations) until the
+/// minimization ends or the problem interrupts it (`Problem::interrupted`); `state.finished()`
+/// tells which. `state.x` is the last accepted point; the caller may track a better one it
+/// evaluated.
+pub(super) fn resume(problem: &mut impl Problem, state: &mut State, patience: usize) {
+    if state.finished {
+        return;
+    }
+    let s = state;
+    // Ends the minimization unless the problem only interrupted it.
+    macro_rules! stop {
+        () => {{
+            s.finished = !problem.interrupted();
+            return;
+        }};
+    }
+    macro_rules! end {
+        () => {{
+            s.finished = true;
+            return;
+        }};
+    }
+    let n = s.x.len();
+    let fnorm = match s.fnorm {
+        Some(fnorm) => fnorm,
+        None => {
+            let Some(fnorm) = problem.residual_norm(&s.x) else {
+                stop!()
             };
-            first_update = false;
-        } else {
-            for (d, norm) in diag.iter_mut().zip(lls.column_norms.iter()) {
-                *d = norm.max(*d);
+            s.evaluations += 1;
+            s.fnorm = Some(fnorm);
+            if n == 0 || !fnorm.is_finite() || fnorm <= f64::MIN_POSITIVE {
+                end!()
             }
+            fnorm
+        }
+    };
+    let mut fnorm = fnorm;
+    let max_evaluations = patience * (n + 1);
+    loop {
+        if s.factor.is_none() {
+            let Some(lls) = problem.reduced(&s.x) else {
+                stop!()
+            };
+            let Some(gnorm) = lls.max_a_t_b_scaled(fnorm) else {
+                end!()
+            };
+            if gnorm <= TOLERANCE {
+                end!()
+            }
+            if s.diag_unset {
+                for (d, norm) in s.diag.iter_mut().zip(lls.column_norms.iter()) {
+                    *d = if *norm == 0.0 { 1.0 } else { *norm };
+                }
+                s.diag_unset = false;
+            } else {
+                for (d, norm) in s.diag.iter_mut().zip(lls.column_norms.iter()) {
+                    *d = norm.max(*d);
+                }
+            }
+            if s.radius_unset {
+                s.xnorm = s.diag.component_mul(&s.x).norm();
+                if !s.xnorm.is_finite() {
+                    end!()
+                }
+                s.delta = if s.xnorm == 0.0 {
+                    STEP_BOUND
+                } else {
+                    STEP_BOUND * s.xnorm
+                };
+                s.radius_unset = false;
+            }
+            s.factor = Some((lls, gnorm));
         }
         loop {
-            let (step, new_lambda, pnorm) = lls.step(&diag, delta, lambda);
-            lambda = new_lambda;
-            if !pnorm.is_finite() {
-                return x;
+            let (lls, gnorm) = s.factor.as_mut().expect("computed above");
+            let gnorm = *gnorm;
+            if s.trial.is_none() {
+                let (step, new_lambda, pnorm) = lls.step(&s.diag, s.delta, s.lambda);
+                s.lambda = new_lambda;
+                if !pnorm.is_finite() {
+                    end!()
+                }
+                let temp1 = (lls.a_x_norm(&step) / fnorm).powi(2);
+                let temp2 = (s.lambda.sqrt() * pnorm / fnorm).powi(2);
+                if !temp1.is_finite() || !temp2.is_finite() {
+                    end!()
+                }
+                if s.first_iteration && pnorm < s.delta {
+                    s.delta = pnorm;
+                }
+                s.first_iteration = false;
+                s.trial = Some(Trial {
+                    step,
+                    pnorm,
+                    predicted: temp1 + temp2 / 0.5,
+                    directional: -(temp1 + temp2),
+                });
             }
-            let temp1 = (lls.a_x_norm(&step) / fnorm).powi(2);
-            let temp2 = (lambda.sqrt() * pnorm / fnorm).powi(2);
-            if !temp1.is_finite() || !temp2.is_finite() {
-                return x;
-            }
-            let predicted = temp1 + temp2 / 0.5;
-            let directional = -(temp1 + temp2);
-            if first_iteration && pnorm < delta {
-                delta = pnorm;
-            }
-            first_iteration = false;
-            let trial = &x - &step;
-            evaluations += 1;
+            let Trial {
+                step,
+                pnorm,
+                predicted,
+                directional,
+            } = s.trial.clone().expect("set above");
+            let trial = &s.x - &step;
             let Some(new_norm) = problem.residual_norm(&trial) else {
-                return x;
+                stop!()
             };
+            s.trial = None;
+            s.evaluations += 1;
             let actual = if 0.1 * new_norm < fnorm {
                 1.0 - (new_norm / fnorm).powi(2)
             } else {
@@ -604,30 +737,32 @@ pub(super) fn minimize(
                 if 0.1 * new_norm >= fnorm || temp < 0.1 {
                     temp = 0.1;
                 }
-                delta = temp * delta.min(pnorm * 10.0);
-                lambda /= temp;
-            } else if lambda == 0.0 || ratio >= 0.75 {
-                delta = pnorm / 0.5;
-                lambda *= 0.5;
+                s.delta = temp * s.delta.min(pnorm * 10.0);
+                s.lambda /= temp;
+            } else if s.lambda == 0.0 || ratio >= 0.75 {
+                s.delta = pnorm / 0.5;
+                s.lambda *= 0.5;
             }
             let good = ratio >= 1e-4;
             if good {
-                x = trial;
-                xnorm = diag.component_mul(&x).norm();
-                if !xnorm.is_finite() {
-                    return x;
+                s.x = trial;
+                s.xnorm = s.diag.component_mul(&s.x).norm();
+                if !s.xnorm.is_finite() {
+                    end!()
                 }
                 fnorm = new_norm;
+                s.fnorm = Some(fnorm);
+                s.factor = None;
             }
             let converged = fnorm <= f64::MIN_POSITIVE
                 || (actual.abs() <= TOLERANCE && predicted <= TOLERANCE && ratio * 0.5 <= 1.0)
-                || delta <= TOLERANCE * xnorm;
+                || s.delta <= TOLERANCE * s.xnorm;
             let stuck =
                 (actual.abs() <= f64::EPSILON && predicted <= f64::EPSILON && ratio * 0.5 <= 1.0)
-                    || delta <= f64::EPSILON * xnorm
+                    || s.delta <= f64::EPSILON * s.xnorm
                     || gnorm <= f64::EPSILON;
-            if converged || evaluations >= max_evaluations || stuck {
-                return x;
+            if converged || s.evaluations >= max_evaluations || stuck {
+                end!()
             }
             if good {
                 break;

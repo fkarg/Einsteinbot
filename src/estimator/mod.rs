@@ -299,9 +299,6 @@ pub struct Estimator {
     polish_due: bool,
     /// Paths given to the search since the last completed polish.
     paths_since_polish: usize,
-    /// The last polish was cut by its wall ceiling: it stays due but is retried only after the
-    /// next path, so `settle` cannot spin on a refit that does not fit in the ceiling.
-    polish_waits: bool,
     /// Why the search has work left, if it has.
     limit: Option<SearchLimit>,
     pub settings: Settings,
@@ -322,6 +319,24 @@ pub struct Estimator {
     fog_coverage: count::Coverage,
     /// Work of the full-row refits of the map epoch.
     polish_work: PolishWork,
+    /// The latest full-row refit: cut ones continue, a finished one warm-starts the next.
+    polish: Option<Polish>,
+}
+
+/// What the rows and noise of a full-row refit depend on besides the model-error scalars (which
+/// change only with the paths): the paths given to the search, the planet count of the noise
+/// and the maintained map (which shapes the noise and is the refit's start).
+#[derive(Clone, Debug, PartialEq)]
+struct PolishKey {
+    paths: usize,
+    planets: Option<usize>,
+    map: Vec<[f64; 3]>,
+}
+
+/// A full-row refit and the rows it was last advanced on.
+struct Polish {
+    refinement: fit::Refinement,
+    key: PolishKey,
 }
 
 /// Work of the full-row refits (the polish) of one map epoch, for throughput measurements.
@@ -384,7 +399,6 @@ impl Default for Estimator {
             slices_left: 0,
             polish_due: false,
             paths_since_polish: 0,
-            polish_waits: false,
             limit: None,
             settings: Settings::default(),
             stats: Stats::default(),
@@ -396,6 +410,7 @@ impl Default for Estimator {
             learner: None,
             fog_coverage: count::Coverage::new(WorldParameters::default()),
             polish_work: PolishWork::default(),
+            polish: None,
         }
     }
 }
@@ -490,7 +505,6 @@ impl Estimator {
             self.search.add_path(&self.shots[self.searched], &slice);
             self.searched += 1;
             self.paths_since_polish += 1;
-            self.polish_waits = false;
             if cancelled.load(Ordering::SeqCst) {
                 return None;
             }
@@ -577,7 +591,7 @@ impl Estimator {
     pub fn search_pending(&self) -> bool {
         self.audit.as_ref().is_some_and(Audit::finished)
             || (!self.search.idle() && self.slices_left > 0)
-            || (self.polish_due && !self.polish_waits)
+            || self.polish_due
     }
 
     /// One unit of background work: adopt a finished audit, else one search slice, else the exact
@@ -587,9 +601,11 @@ impl Estimator {
     }
 
     /// `step` that stops early once `preempt` is set (new work is waiting, for the live map):
-    /// a cut slice keeps its pending state for the next one, and a cut polish is dropped (still
-    /// due). Neither publishes: the waiting path's update publishes the maintained map. Only a
-    /// wall clock sets `preempt`, so replays without it stay deterministic.
+    /// a cut slice keeps its pending state for the next one, and a cut full-row refit keeps its
+    /// solver state and continues at the next refit (on the rows known then). Neither publishes:
+    /// the waiting path's update publishes the maintained map; an evidence step already started
+    /// finishes and publishes. Only a wall clock sets `preempt`, so replays without it stay
+    /// deterministic.
     pub fn step_until(
         &mut self,
         cancelled: &AtomicBool,
@@ -603,7 +619,7 @@ impl Estimator {
                 return Some(belief);
             }
         }
-        let polish_ready = self.polish_due && !self.polish_waits;
+        let polish_ready = self.polish_due;
         let starved = polish_ready && self.paths_since_polish >= POLISH_STARVED_PATHS;
         if !starved && !self.search.idle() && self.slices_left > 0 {
             self.slices_left -= 1;
@@ -633,8 +649,8 @@ impl Estimator {
             return None;
         }
         if polish_ready {
-            self.polish_due = false;
             let started = Instant::now();
+            let first = self.stats.evaluations();
             // In place: every other user of `self.shots` sets its own noise.
             let noise = self.noise();
             noise::apply(&mut self.shots, &noise);
@@ -653,47 +669,52 @@ impl Estimator {
                 deadline.unwrap_or(started + Duration::from_secs(24 * 3600)),
                 preempt,
             )
+            .with_progress()
             .with_stats(&self.stats);
-            let theta = self.search.theta.clone();
-            // Cut by a waiting path or by the wall ceiling: nothing is published and the refit
-            // stays due (the starvation count keeps running). After a ceiling cut it waits for
-            // the next path, so a refit that cannot finish within the ceiling (heavy load) is
-            // tried once per path and the slices still get the time in between.
-            let first = self.stats.evaluations();
-            let cut = |estimator: &mut Self| {
-                estimator.polish_due = true;
-                estimator.stats.add(Part::Polish, started.elapsed());
-                let spent = estimator.stats.evaluations() - first;
-                estimator.polish_work.evaluations += spent;
-                estimator.polish_work.wasted_evaluations += spent;
+            let map = self.search.theta.clone();
+            let key = PolishKey {
+                paths: self.searched,
+                planets: self.settings.planets,
+                map: map.clone(),
             };
-            let past = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
-            let (theta, evidence) = if theta.is_empty() {
-                (theta, None)
+            let (theta, evidence) = if map.is_empty() {
+                self.polish = None;
+                (map, None)
             } else {
+                let mut refinement = resume_polish(
+                    self.polish.take(),
+                    &full,
+                    &key,
+                    &mut self.polish_work.wasted_evaluations,
+                );
+                let used = refinement.used;
                 let budget = fit::Budget {
                     evaluations: POLISH_EVALUATIONS,
                     deadline,
                     threads: self.settings.threads,
                 };
-                let theta = full.refine(&theta, &budget).map_or(theta, |(t, _)| t);
-                if full.preempted() {
-                    cut(self);
+                full.advance(&mut refinement, &budget);
+                let progressed = refinement.used > used;
+                let past = deadline.is_some_and(|d| Instant::now() >= d);
+                if !refinement.finished() || full.preempted() || (past && progressed) {
+                    // Cut by a waiting path or by the wall ceiling: nothing is published, the
+                    // refinement is kept and continues at the next refit, on the rows known
+                    // then (the starvation count keeps running). Every refit makes at least
+                    // one evaluation (`with_progress`) or reaches its evidence, so `settle`
+                    // cannot spin.
+                    self.polish = Some(Polish { refinement, key });
+                    self.stats.add(Part::Polish, started.elapsed());
+                    self.polish_work.evaluations += self.stats.evaluations() - first;
                     return None;
                 }
-                if past(deadline) {
-                    cut(self);
-                    self.polish_waits = true;
-                    return None;
-                }
+                let theta = refinement.theta(&full);
+                // Not pre-empted once started: a finished evidence is published, never dropped.
                 let evidence = full.evidence(&theta, self.settings.threads);
-                if full.preempted() {
-                    cut(self);
-                    self.polish_work.wasted_evidence += 1;
-                    return None;
-                }
+                // The next refit starts from this one (`resume_polish`).
+                self.polish = Some(Polish { refinement, key });
                 (theta, evidence)
             };
+            self.polish_due = false;
             self.stats.add(Part::Polish, started.elapsed());
             self.polish_work.evaluations += self.stats.evaluations() - first;
             self.polish_work.completed += 1;
@@ -899,6 +920,81 @@ impl Estimator {
         self.belief = Some(belief.clone());
         belief
     }
+}
+
+/// The refinement the full-row refit of the maintained map `key.map` continues. On the rows
+/// it was last advanced on, the kept one as it is. Otherwise (new paths, a changed map or
+/// count) it is warm-started: each maintained planet takes the refined value of the kept
+/// planet it descends from (the same planet, `search::same_planet`), the others their
+/// maintained value. A refinement that has not finished keeps its solver state and
+/// evaluation count when every planet is matched; a finished one starts a new refinement
+/// from the warm point. The warm point is used only if it is feasible and fits all rows at
+/// least as well as the maintained map; else the refit starts afresh from the map, and an
+/// unfinished refinement's evaluations are counted as wasted.
+fn resume_polish(
+    polish: Option<Polish>,
+    full: &Fit,
+    key: &PolishKey,
+    wasted: &mut u64,
+) -> fit::Refinement {
+    let fresh = || fit::Refinement::new(full, &key.map);
+    let Some(Polish {
+        mut refinement,
+        key: kept_key,
+    }) = polish
+    else {
+        return fresh();
+    };
+    if kept_key == *key {
+        return refinement;
+    }
+    let kept = refinement.theta(full);
+    let mut taken = vec![false; kept.len()];
+    let order: Vec<Option<usize>> = key
+        .map
+        .iter()
+        .map(|t| {
+            let nearest = (0..kept.len())
+                .filter(|&i| !taken[i] && search::same_planet(&planet_at(*t), &planet_at(kept[i])))
+                .min_by(|&a, &b| {
+                    search::distance(t, &kept[a]).total_cmp(&search::distance(t, &kept[b]))
+                });
+            if let Some(i) = nearest {
+                taken[i] = true;
+            }
+            nearest
+        })
+        .collect();
+    let warm: Vec<[f64; 3]> = key
+        .map
+        .iter()
+        .zip(&order)
+        .map(|(t, i)| i.map_or(*t, |i| kept[i]))
+        .collect();
+    let unfinished = !refinement.finished();
+    let better = order.iter().any(Option::is_some)
+        && full.feasible(&warm)
+        && match (full.chi2(&warm), full.chi2(&key.map)) {
+            (Some(warm), Some(map)) => warm <= map,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    if !better {
+        if unfinished {
+            *wasted += refinement.used;
+        }
+        return fresh();
+    }
+    if unfinished && kept.len() == key.map.len() && order.iter().all(Option::is_some) {
+        let order: Vec<usize> = order.into_iter().flatten().collect();
+        refinement.rows_changed(&order);
+        return refinement;
+    }
+    let mut warm_started = fit::Refinement::new(full, &warm);
+    if unfinished {
+        warm_started.used = refinement.used;
+    }
+    warm_started
 }
 
 /// The residual correction (`residual.rs`) of `map` from the paths `observations` of its epoch,

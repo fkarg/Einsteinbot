@@ -196,6 +196,8 @@ pub(super) struct Fit<'a> {
     /// flag is set (pre-emption: new work is waiting).
     deadline: Option<Instant>,
     preempt: Option<&'a AtomicBool>,
+    /// Each `advance` makes one evaluation before the deadlines apply (`with_progress`).
+    progress: bool,
     use_contacts: bool,
     /// Planets held fixed; the fitted planets add to their field. Evidence needs this empty.
     fixed: Vec<Planet>,
@@ -231,6 +233,7 @@ impl<'a> Fit<'a> {
             cancelled,
             deadline: None,
             preempt: None,
+            progress: false,
             use_contacts,
             fixed,
             base,
@@ -253,6 +256,13 @@ impl<'a> Fit<'a> {
     pub fn with_cut(mut self, deadline: Instant, preempt: &'a AtomicBool) -> Self {
         self.deadline = Some(deadline);
         self.preempt = Some(preempt);
+        self
+    }
+
+    /// Every `advance` makes at least one evaluation before a deadline cuts it (a pre-emption
+    /// still cuts at once), so a refinement continued call after call always ends.
+    pub fn with_progress(mut self) -> Self {
+        self.progress = true;
         self
     }
 
@@ -736,24 +746,43 @@ impl<'a> Fit<'a> {
     /// is not a failure: the iterate is still a valid point and is scored by its evidence like any
     /// other.
     pub fn refine(&self, start: &[[f64; 3]], budget: &Budget) -> Option<(Vec<[f64; 3]>, f64)> {
+        self.refine_once(start, budget)
+            .map(|refined| (refined.theta, refined.chi2))
+    }
+
+    /// `refine` that also tells whether the refinement was cut (deadline, pre-emption or
+    /// cancellation) rather than ended (converged, stuck, out of patience or of evaluations).
+    pub fn refine_once(&self, start: &[[f64; 3]], budget: &Budget) -> Option<Refined> {
+        let mut refinement = Refinement::new(self, start);
+        self.advance(&mut refinement, budget);
+        let theta = refinement.theta(self);
+        let chi2 = self.chi2(&theta)?;
+        Some(Refined {
+            theta,
+            chi2,
+            cut: !refinement.finished(),
+        })
+    }
+
+    /// Continues `refinement` (on this fit's rows) until it ends or is cut; `budget.evaluations`
+    /// bounds its evaluations over every call. A cut one continues exactly where it stopped, so a
+    /// refinement cut any number of times on the same rows ends at the point of an uncut one.
+    pub fn advance(&self, refinement: &mut Refinement, budget: &Budget) {
         let started = Instant::now();
-        let mut u = self.encode(start);
         let mut problem = Lm {
             fit: self,
-            best: None,
+            best: refinement.best.take(),
             budget,
-            used: 0,
+            used: refinement.used,
+            first: refinement.used,
+            cut: false,
         };
-        lm::minimize(&mut problem, u.clone(), LM_PATIENCE);
-        if let Some((_, best)) = problem.best {
-            u = best;
-        }
-        let theta = self.decode(&u);
-        let chi2 = self.chi2(&theta)?;
+        lm::resume(&mut problem, &mut refinement.lm, LM_PATIENCE);
+        refinement.best = problem.best;
+        refinement.used = problem.used;
         if let Some(stats) = self.stats {
             stats.add(Part::LmSolve, started.elapsed());
         }
-        Some((theta, chi2))
     }
 
     /// Laplace evidence and covariance at `theta` (all planets free, none fixed); one evaluation
@@ -865,25 +894,80 @@ impl<'a> Fit<'a> {
     }
 }
 
+/// The result of `Fit::refine_once`.
+pub(super) struct Refined {
+    pub theta: Vec<[f64; 3]>,
+    pub chi2: f64,
+    /// Cut by the deadline, a pre-emption or cancellation before it ended.
+    pub cut: bool,
+}
+
+/// A refinement that can be cut and continued later (`Fit::advance`): the solver's state, the
+/// best point evaluated on the current rows and the evaluations spent.
+pub(super) struct Refinement {
+    lm: lm::State,
+    /// Lowest residual norm evaluated on the current rows and its parameters.
+    best: Option<(f64, DVector<f64>)>,
+    /// Evaluations so far (`Budget::evaluations` bounds them).
+    pub used: u64,
+}
+
+impl Refinement {
+    pub fn new(fit: &Fit, start: &[[f64; 3]]) -> Self {
+        Self {
+            lm: lm::State::new(fit.encode(start)),
+            best: None,
+            used: 0,
+        }
+    }
+
+    /// Whether the solver has ended (it is not merely cut).
+    pub fn finished(&self) -> bool {
+        self.lm.finished()
+    }
+
+    /// The best point evaluated on the current rows, else the solver's.
+    pub fn theta(&self, fit: &Fit) -> Vec<[f64; 3]> {
+        fit.decode(self.best.as_ref().map_or(&self.lm.x, |(_, u)| u))
+    }
+
+    /// The rows changed and the planets were reordered so that planet `j` is the old planet
+    /// `order[j]` (every planet kept): the refinement continues from its point on the new rows
+    /// (`lm::State::problem_changed`), with its evaluation count.
+    pub fn rows_changed(&mut self, order: &[usize]) {
+        if let Some((_, u)) = self.best.take() {
+            self.lm.x = u;
+        }
+        self.lm.problem_changed(order, 3);
+    }
+}
+
 struct Lm<'a> {
     fit: &'a Fit<'a>,
     /// Lowest residual norm evaluated so far and its parameters.
     best: Option<(f64, DVector<f64>)>,
     budget: &'a Budget,
-    /// Evaluations of this refinement so far.
+    /// Evaluations of this refinement so far, and before this call.
     used: u64,
+    first: u64,
+    /// The last refused evaluation was a cut (time, pre-emption or cancellation), not the end of
+    /// the evaluation budget.
+    cut: bool,
 }
 
 impl Lm<'_> {
     /// Whether another evaluation is allowed; counts it when it is.
     fn spend(&mut self) -> bool {
-        let out_of_time = self
-            .fit
-            .deadline
-            .into_iter()
-            .chain(self.budget.deadline)
-            .any(|d| Instant::now() >= d);
-        if out_of_time || self.fit.preempted() || self.used >= self.budget.evaluations {
+        let out_of_time = (!self.fit.progress || self.used > self.first)
+            && self
+                .fit
+                .deadline
+                .into_iter()
+                .chain(self.budget.deadline)
+                .any(|d| Instant::now() >= d);
+        self.cut =
+            out_of_time || self.fit.preempted() || self.fit.cancelled.load(Ordering::Relaxed);
+        if self.cut || self.used >= self.budget.evaluations {
             return false;
         }
         self.used += 1;
@@ -920,6 +1004,10 @@ impl lm::Problem for Lm<'_> {
             stats.add(Part::JacobianEval, started.elapsed());
         }
         out
+    }
+
+    fn interrupted(&self) -> bool {
+        self.cut
     }
 }
 
@@ -1137,6 +1225,153 @@ mod tests {
             theta[0][0] - theta[0][2] < 1.0,
             "pressed against the edge: {theta:?}"
         );
+    }
+
+    /// `Lm` that refuses every `every`-th evaluation as an interruption (a deterministic
+    /// stand-in for pre-emptions and ceiling cuts at arbitrary points of the solver).
+    struct Interrupting<'a> {
+        lm: Lm<'a>,
+        every: usize,
+        calls: usize,
+        cuts: usize,
+    }
+
+    impl Interrupting<'_> {
+        fn refused(&mut self) -> bool {
+            self.calls += 1;
+            let refused = self.calls % self.every == 0;
+            self.cuts += usize::from(refused);
+            self.lm.cut = refused;
+            refused
+        }
+    }
+
+    impl lm::Problem for Interrupting<'_> {
+        fn residual_norm(&mut self, u: &DVector<f64>) -> Option<f64> {
+            if self.refused() {
+                return None;
+            }
+            self.lm.residual_norm(u)
+        }
+        fn reduced(&mut self, u: &DVector<f64>) -> Option<Reduced> {
+            if self.refused() {
+                return None;
+            }
+            self.lm.reduced(u)
+        }
+        fn interrupted(&self) -> bool {
+            self.lm.interrupted()
+        }
+    }
+
+    /// `refinement` advanced to its end on `fit`, interrupted at every `every`-th evaluation;
+    /// returns the number of interruptions.
+    fn advance_interrupted(fit: &Fit, refinement: &mut Refinement, every: usize) -> usize {
+        let budget = Budget::UNLIMITED;
+        let mut cuts = 0;
+        while !refinement.finished() {
+            let mut problem = Interrupting {
+                lm: Lm {
+                    fit,
+                    best: refinement.best.take(),
+                    budget: &budget,
+                    used: refinement.used,
+                    first: refinement.used,
+                    cut: false,
+                },
+                every,
+                calls: 0,
+                cuts: 0,
+            };
+            lm::resume(&mut problem, &mut refinement.lm, LM_PATIENCE);
+            refinement.best = problem.lm.best;
+            refinement.used = problem.lm.used;
+            cuts += problem.cuts;
+        }
+        cuts
+    }
+
+    // A refinement interrupted at any point of the solver (between a factor and its trial step,
+    // before a factor, before the first residual) continues exactly where it stopped: on the same
+    // rows it ends at the point of one uninterrupted run, with the same evaluations.
+    #[test]
+    fn an_interrupted_refinement_ends_where_an_uninterrupted_one_does() {
+        let cancelled = AtomicBool::new(false);
+        let shots = three_planets();
+        let fit = Fit::new(&shots, WorldParameters::default(), &cancelled, true, vec![]);
+        let start = [
+            [530.0, 470.0, 28.0],
+            [1170.0, 730.0, 30.0],
+            [930.0, 230.0, 25.0],
+        ];
+        let mut whole = Refinement::new(&fit, &start);
+        fit.advance(&mut whole, &Budget::UNLIMITED);
+        assert!(whole.finished());
+        for every in [2, 3, 5, 7] {
+            let mut cut = Refinement::new(&fit, &start);
+            let cuts = advance_interrupted(&fit, &mut cut, every);
+            assert!(cuts >= 2, "every {every}: {cuts} cuts");
+            assert_eq!(cut.theta(&fit), whole.theta(&fit), "every {every}");
+            assert_eq!(cut.used, whole.used, "every {every}");
+        }
+    }
+
+    // Cut on some rows and continued after more paths arrived (with the planets reordered), a
+    // refinement reaches the minimum of an uninterrupted refinement on all rows, and costs fewer
+    // evaluations there than starting over.
+    #[test]
+    fn a_refinement_cut_before_new_rows_continues_on_them() {
+        let cancelled = AtomicBool::new(false);
+        let shots = three_planets();
+        let world = WorldParameters::default();
+        let (early, all) = (
+            Fit::new(&shots[..3], world, &cancelled, true, vec![]),
+            Fit::new(&shots, world, &cancelled, true, vec![]),
+        );
+        let start = [
+            [530.0, 470.0, 28.0],
+            [1170.0, 730.0, 30.0],
+            [930.0, 230.0, 25.0],
+        ];
+        let mut whole = Refinement::new(&all, &start);
+        all.advance(&mut whole, &Budget::UNLIMITED);
+        // Cut after 8 evaluations on the early rows.
+        let mut cut = Refinement::new(&early, &start);
+        let eight = Budget {
+            evaluations: 8,
+            ..Budget::UNLIMITED
+        };
+        let mut problem = Interrupting {
+            lm: Lm {
+                fit: &early,
+                best: None,
+                budget: &eight,
+                used: 0,
+                first: 0,
+                cut: false,
+            },
+            every: 9,
+            calls: 0,
+            cuts: 0,
+        };
+        lm::resume(&mut problem, &mut cut.lm, LM_PATIENCE);
+        cut.best = problem.lm.best;
+        cut.used = problem.lm.used;
+        assert!(!cut.finished() && cut.used == 8);
+        // Planet 0 of the new order is the old planet 2, and so on.
+        let order = [2, 0, 1];
+        cut.rows_changed(&order);
+        all.advance(&mut cut, &Budget::UNLIMITED);
+        assert!(cut.finished());
+        let (theta, expected) = (cut.theta(&all), whole.theta(&all));
+        for (j, &i) in order.iter().enumerate() {
+            let moved = (theta[j][0] - expected[i][0]).hypot(theta[j][1] - expected[i][1]);
+            assert!(
+                moved < 1e-3 && (theta[j][2] - expected[i][2]).abs() < 1e-3,
+                "{theta:?}"
+            );
+        }
+        assert!(cut.used - 8 < whole.used, "{} vs {}", cut.used, whole.used);
     }
 
     /// The crate's minimizer on the dense problem, as `refine` ran before.
