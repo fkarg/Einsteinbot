@@ -1,13 +1,16 @@
 //! `devtool schedule`: the estimator under live timing (formerly the `SCHEDULE` mode of the
 //! `diagnose_replay` test). A path arrives every `--period-ms` of wall clock; in between the
-//! estimator takes slices as the live map's worker thread does. Reports the publish lag (path
-//! arrival to its map being published) and the recall timeline. Not deterministic: the wall
-//! clock cuts the slices.
+//! estimator takes slices as the live map's worker thread does, and a timer thread sets the
+//! pre-emption flag at each arrival as the live map's `observe` does. Reports the publish lag
+//! (path arrival to its map being published), the recall timeline, the process CPU time per path
+//! and the full-row refit's work (completed, wasted, gaps between completions). Not
+//! deterministic: the wall clock cuts and pre-empts the slices.
 use crate::config::Config;
 use crate::world;
 use einsteinbot::estimator::Estimator;
 use serde_json::json;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -52,12 +55,37 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         (planets.len(), hit)
     };
     let t0 = Instant::now();
+    let cpu0 = crate::eval::cpu_seconds();
+    // The live map's `observe` sets the flag when a path is queued; here a timer sets it at each
+    // arrival. The worker clears it before it looks for queued work, as `live_map` does.
+    let preempt = Arc::new(AtomicBool::new(false));
+    let timer = {
+        let preempt = Arc::clone(&preempt);
+        std::thread::spawn(move || {
+            for n in 1..total {
+                let arrival = t0 + period * n as u32;
+                std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
+                preempt.store(true, Ordering::SeqCst);
+            }
+        })
+    };
     let mut lags = Vec::with_capacity(total);
+    // Wall-clock times of completed full-row refits, for the gaps between them.
+    let mut completions = Vec::new();
+    let mut completed = 0;
     for (n, (_, obs)) in shots.iter().take(total).enumerate() {
         let arrival = t0 + period * n as u32;
-        while Instant::now() < arrival {
+        loop {
+            preempt.store(false, Ordering::SeqCst);
+            if Instant::now() >= arrival {
+                break;
+            }
             if estimator.search_pending() {
-                estimator.step(&never);
+                estimator.step_until(&never, &preempt);
+                if estimator.polish_work().completed > completed {
+                    completed = estimator.polish_work().completed;
+                    completions.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
             } else {
                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
             }
@@ -77,6 +105,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             json!({"path": n + 1, "publish_lag_ms": lag, "t_ms": t0.elapsed().as_secs_f64() * 1e3, "k": k, "recall2": hit})
         );
     }
+    timer
+        .join()
+        .map_err(|_| "timer thread panicked".to_owned())?;
+    let cpu_per_path_ms = (crate::eval::cpu_seconds() - cpu0) * 1e3 / total.max(1) as f64;
+    let mut gaps: Vec<f64> = completions.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let work = estimator.polish_work();
     lags.sort_by(f64::total_cmp);
     let q = |q: f64| {
         lags.get(((lags.len() as f64 * q).ceil() as usize).saturating_sub(1))
@@ -86,7 +121,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     println!(
         "{}",
         json!({"world": world.id, "paths": total, "period_ms": period_ms, "worst_publish_lag_ms": q(1.0),
-               "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len()})
+               "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
+               "cpu_per_path_ms": cpu_per_path_ms, "polish": work,
+               "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
+               "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()})
     );
     Ok(())
 }

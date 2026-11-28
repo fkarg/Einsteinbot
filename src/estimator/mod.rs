@@ -320,6 +320,24 @@ pub struct Estimator {
     learner: Option<count::Learner>,
     /// Ticks of the paths given to the search, for the fog of war (`fog.rs`).
     fog_coverage: count::Coverage,
+    /// Work of the full-row refits of the map epoch.
+    polish_work: PolishWork,
+}
+
+/// Work of the full-row refits (the polish) of one map epoch, for throughput measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct PolishWork {
+    /// Refits that completed and published.
+    pub completed: u64,
+    /// Residual and Jacobian evaluations of every refit attempt, the evidence's included.
+    pub evaluations: u64,
+    /// Evaluations of refit work that was dropped and is not continued by a later attempt.
+    pub wasted_evaluations: u64,
+    /// Completed evidence (Laplace) computations that were dropped unpublished.
+    pub wasted_evidence: u64,
+    /// The most paths given to the search between two completed refits (or since the first
+    /// path before the first one).
+    pub longest_gap_paths: usize,
 }
 
 /// What the estimator holds about its map epoch, for status output (cheap: no fit).
@@ -377,6 +395,7 @@ impl Default for Estimator {
             count_limited_at: None,
             learner: None,
             fog_coverage: count::Coverage::new(WorldParameters::default()),
+            polish_work: PolishWork::default(),
         }
     }
 }
@@ -544,6 +563,11 @@ impl Estimator {
         self.last_report.as_ref()
     }
 
+    /// Work of the full-row refits of the map epoch so far.
+    pub fn polish_work(&self) -> PolishWork {
+        self.polish_work
+    }
+
     /// Whether an audit is running, so that `step` will have a map to adopt at some point.
     pub fn audit_running(&self) -> bool {
         self.audit.is_some()
@@ -635,9 +659,13 @@ impl Estimator {
             // stays due (the starvation count keeps running). After a ceiling cut it waits for
             // the next path, so a refit that cannot finish within the ceiling (heavy load) is
             // tried once per path and the slices still get the time in between.
+            let first = self.stats.evaluations();
             let cut = |estimator: &mut Self| {
                 estimator.polish_due = true;
                 estimator.stats.add(Part::Polish, started.elapsed());
+                let spent = estimator.stats.evaluations() - first;
+                estimator.polish_work.evaluations += spent;
+                estimator.polish_work.wasted_evaluations += spent;
             };
             let past = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
             let (theta, evidence) = if theta.is_empty() {
@@ -661,11 +689,18 @@ impl Estimator {
                 let evidence = full.evidence(&theta, self.settings.threads);
                 if full.preempted() {
                     cut(self);
+                    self.polish_work.wasted_evidence += 1;
                     return None;
                 }
                 (theta, evidence)
             };
             self.stats.add(Part::Polish, started.elapsed());
+            self.polish_work.evaluations += self.stats.evaluations() - first;
+            self.polish_work.completed += 1;
+            self.polish_work.longest_gap_paths = self
+                .polish_work
+                .longest_gap_paths
+                .max(self.paths_since_polish);
             self.paths_since_polish = 0;
             return Some(self.publish(&theta, evidence, true));
         }

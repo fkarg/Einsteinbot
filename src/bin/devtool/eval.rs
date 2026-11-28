@@ -166,7 +166,7 @@ fn emit(args: &Args, text: &str) -> Result<(), String> {
     }
 }
 
-fn cpu_seconds() -> f64 {
+pub(crate) fn cpu_seconds() -> f64 {
     // SAFETY: getrusage only writes the struct it is given.
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
