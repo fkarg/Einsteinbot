@@ -7,8 +7,10 @@ use crate::live_map::{LiveMap, MapProgress};
 use crate::map::PlanetMap;
 use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChangeDetector};
 use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
-use crate::rate_limit::ByteRateLimiter;
-use crate::strategy::{BotState, MapBelief, TargetingPolicy, TargetingSettings};
+use crate::rate_limit::{CommandPlanner, Priority};
+use crate::strategy::{
+    BotState, MapBelief, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings,
+};
 use crate::tui;
 use std::error::Error;
 use std::io::{self, IsTerminal, Read, Write};
@@ -19,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROTOCOL_VERSION: u32 = 8;
-const ENERGY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAP_QUIET_PERIOD: Duration = Duration::from_millis(300);
 // A busy game queues paths faster than they are fitted; a 5 s wait stalled every bot for
@@ -299,7 +300,7 @@ fn run_session(
     map_feed: &LiveMap,
     tally: &Mutex<SessionTally>,
 ) -> ClientResult<()> {
-    let mut rate_limiter = ByteRateLimiter::new();
+    let mut planner = CommandPlanner::new(Instant::now());
     stream.set_write_timeout(Some(SOCKET_POLL_INTERVAL))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let welcome = read_prompt(stream)?;
@@ -310,11 +311,12 @@ fn run_session(
         stream,
         &event_log,
         name,
-        &mut rate_limiter,
-        running,
-        ClientCommand::SetName {
-            name: name.to_owned(),
-        },
+        planner.setup(
+            ClientCommand::SetName {
+                name: name.to_owned(),
+            },
+            Instant::now(),
+        )?,
     )?;
     // While still in text mode the server emits a fresh prompt after each command.
     // Consume the prompt following the name before switching to binary bot events.
@@ -323,29 +325,25 @@ fn run_session(
         stream,
         &event_log,
         name,
-        &mut rate_limiter,
-        running,
-        ClientCommand::NegotiateProtocol {
-            version: PROTOCOL_VERSION,
-        },
+        planner.setup(
+            ClientCommand::NegotiateProtocol {
+                version: PROTOCOL_VERSION,
+            },
+            Instant::now(),
+        )?,
     )?;
 
     stream.set_read_timeout(Some(SOCKET_POLL_INTERVAL))?;
     let mut parser = EventParser::new();
+    let mut binary_started = false;
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     let mut targeting_settings = TargetingSettings::default();
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let target_policy = TargetingPolicy::new(targeting_settings);
-    send_command(
-        stream,
-        &event_log,
-        name,
-        &mut rate_limiter,
-        running,
-        ClientCommand::RequestEnergy,
-    )?;
-    let mut last_energy_request = Instant::now();
+    if let Some(poll) = planner.energy_poll(Instant::now()) {
+        send_command(stream, &event_log, name, poll)?;
+    }
     let mut buffer = [0u8; 4096];
     let mut pending_energy: Option<PendingEnergy> = None;
     let mut map_change = MapChangeDetector::default();
@@ -364,7 +362,14 @@ fn run_session(
                 break;
             }
             Ok(length) => {
-                for event in parser.feed(&buffer[..length])? {
+                let chunk = if binary_started {
+                    &buffer[..length]
+                } else {
+                    let text = handshake_text_len(&buffer[..length]);
+                    binary_started = text < length;
+                    &buffer[text..length]
+                };
+                for event in parser.feed(chunk)? {
                     if !running.load(Ordering::SeqCst) {
                         break 'session;
                     }
@@ -380,6 +385,11 @@ fn run_session(
                         bot_state.player_positions(),
                     );
                     bot_state.observe_at(&event, now_ms);
+                    if let ServerEvent::PlayerPosition { player_id, .. } = &event {
+                        if Some(*player_id) == bot_state.own_id() {
+                            planner.own_player_placed();
+                        }
+                    }
                     if let Some(source) = boundary {
                         // Shots, coverage and the belief of the old map no longer apply.
                         bot_state.start_new_map();
@@ -450,10 +460,19 @@ fn run_session(
                     if let ServerEvent::OwnEnergy { energy, .. } = event {
                         tally.lock().unwrap().energy = Some(energy);
                         // On the end card the server simulates nothing: send no commands.
-                        let commands = if board.active() {
+                        let shot = if board.active() {
                             None
                         } else if dummy {
-                            commands_for_energy(energy, &mut rand::rng())
+                            commands_for_energy(energy, &mut rand::rng()).map(|commands| {
+                                let [
+                                    ClientCommand::SetVelocity { velocity },
+                                    ClientCommand::SetAngle { angle },
+                                ] = commands
+                                else {
+                                    unreachable!("the dummy policy sends velocity, then angle")
+                                };
+                                (velocity, angle, Priority::Routine)
+                            })
                         } else if targeting && !oracle_map_for_policy {
                             let now = Instant::now();
                             let pending = pending_energy.get_or_insert(PendingEnergy {
@@ -488,24 +507,25 @@ fn run_session(
                                 } else {
                                     "online"
                                 },
+                                &mut planner,
                             )?
+                            .map(shot_of_choice)
                         } else {
                             None
                         };
-                        if let Some(commands) = commands {
-                            for command in commands {
-                                if !running.load(Ordering::SeqCst) {
-                                    break 'session;
-                                }
-                                send_command(
-                                    stream,
-                                    &event_log,
-                                    name,
-                                    &mut rate_limiter,
-                                    running,
-                                    command,
-                                )?;
-                            }
+                        if !running.load(Ordering::SeqCst) {
+                            break 'session;
+                        }
+                        if let Some((velocity, angle, priority)) = shot {
+                            send_shot(
+                                stream,
+                                &event_log,
+                                name,
+                                &mut planner,
+                                velocity,
+                                angle,
+                                priority,
+                            )?;
                         }
                     }
                 }
@@ -532,7 +552,7 @@ fn run_session(
                 let (progress, belief, report) = map_feed.snapshot_with_progress();
                 let wait_ms = pending.started.elapsed().as_millis() as u64;
                 tally.lock().unwrap().activity = Activity::Aiming;
-                let commands = target_commands(
+                let choice = target_commands(
                     pending.energy,
                     &bot_state,
                     belief.as_ref(),
@@ -546,33 +566,32 @@ fn run_session(
                     name,
                     running,
                     "online",
+                    &mut planner,
                 )?;
-                for command in commands.into_iter().flatten() {
-                    if !running.load(Ordering::SeqCst) {
-                        break 'session;
-                    }
-                    send_command(
+                if !running.load(Ordering::SeqCst) {
+                    break 'session;
+                }
+                if let Some((velocity, angle, priority)) = choice.map(shot_of_choice) {
+                    send_shot(
                         stream,
                         &event_log,
                         name,
-                        &mut rate_limiter,
-                        running,
-                        command,
+                        &mut planner,
+                        velocity,
+                        angle,
+                        priority,
                     )?;
                 }
             }
         }
 
-        if pending_energy.is_none() && last_energy_request.elapsed() >= ENERGY_POLL_INTERVAL {
-            send_command(
-                stream,
-                &event_log,
-                name,
-                &mut rate_limiter,
-                running,
-                ClientCommand::RequestEnergy,
-            )?;
-            last_energy_request = Instant::now();
+        planner
+            .budget()
+            .set_step_rate(bot_state.step_rate(), Instant::now());
+        if pending_energy.is_none() {
+            if let Some(poll) = planner.energy_poll(Instant::now()) {
+                send_command(stream, &event_log, name, poll)?;
+            }
         }
         tally.lock().unwrap().activity = if board.active() {
             Activity::BoardMode
@@ -697,7 +716,8 @@ fn target_commands(
     name: &str,
     running: &AtomicBool,
     map_source: &str,
-) -> ClientResult<Option<[ClientCommand; 2]>> {
+    planner: &mut CommandPlanner,
+) -> ClientResult<Option<ShotChoice>> {
     let mut state = bot_state.clone();
     state.set_map_belief(map_belief.cloned());
     state.set_clock_ms(now_unix_ms()?);
@@ -743,6 +763,7 @@ fn target_commands(
                     "map_pending_events": progress.pending,
                     "map_pending_paths": progress.pending_paths,
                     "map_source": map_source,
+                    "byte_budget": byte_budget_json(planner),
                     "map_belief": belief,
                     "map_update_report": update_report,
                     "bot_state": bot_state.diagnostic_snapshot(),
@@ -755,15 +776,81 @@ fn target_commands(
                 }),
             )?;
     }
-    Ok(choice.map(|choice| {
-        println!("TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={} fallback={}",
-            choice.reason, choice.velocity, choice.angle_degrees, choice.miss_distance,
-            choice.information_score, wait_ms, fallback);
-        [
-            ClientCommand::SetVelocity { velocity: f64::from(choice.velocity) },
-            ClientCommand::SetAngle { angle: f64::from(choice.angle_degrees) },
-        ]
-    }))
+    if let Some(choice) = &choice {
+        println!(
+            "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={} fallback={}",
+            choice.reason,
+            choice.velocity,
+            choice.angle_degrees,
+            choice.miss_distance,
+            choice.information_score,
+            wait_ms,
+            fallback
+        );
+    }
+    Ok(choice)
+}
+
+/// Predicted hits may spend the byte reserve; approach and probe shots may not.
+fn shot_of_choice(choice: ShotChoice) -> (f64, f64, Priority) {
+    let priority = if choice.reason == ShotReason::Hit {
+        Priority::Hit
+    } else {
+        Priority::Routine
+    };
+    (
+        f64::from(choice.velocity),
+        f64::from(choice.angle_degrees),
+        priority,
+    )
+}
+
+fn byte_budget_json(planner: &mut CommandPlanner) -> serde_json::Value {
+    let budget = planner.budget();
+    serde_json::json!({
+        "level_bytes": budget.level(Instant::now()),
+        "refill_bytes_per_second": budget.refill(),
+    })
+}
+
+/// Send one shot if the byte budget covers it at its priority; otherwise record the deferral.
+fn send_shot(
+    stream: &mut TcpStream,
+    event_log: &Option<Arc<Mutex<EventLog>>>,
+    name: &str,
+    planner: &mut CommandPlanner,
+    velocity: f64,
+    angle: f64,
+    priority: Priority,
+) -> ClientResult<()> {
+    match planner.shot(velocity, angle, priority, Instant::now())? {
+        Some(commands) => {
+            for command in commands {
+                send_command(stream, event_log, name, command)?;
+            }
+        }
+        None => {
+            tui::note(format!(
+                "{name}: shot deferred, the byte budget is too low ({priority:?})"
+            ));
+            if let Some(log) = event_log {
+                log.lock()
+                    .map_err(|_| "event log mutex poisoned")?
+                    .append_diagnostic(
+                        now_unix_ms()?,
+                        name,
+                        "byte_budget_deferred",
+                        &serde_json::json!({
+                            "velocity": velocity,
+                            "angle_degrees": angle,
+                            "priority": format!("{priority:?}"),
+                            "byte_budget": byte_budget_json(planner),
+                        }),
+                    )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_bot_specific(event: &ServerEvent) -> bool {
@@ -796,18 +883,14 @@ fn event_summary(event: &ServerEvent) -> String {
     }
 }
 
+/// Write a command the byte budget has already covered.
 fn send_command(
     stream: &mut TcpStream,
     event_log: &Option<Arc<Mutex<EventLog>>>,
     bot_name: &str,
-    rate_limiter: &mut ByteRateLimiter,
-    running: &AtomicBool,
     command: ClientCommand,
 ) -> ClientResult<()> {
     let line = command.wire_line()?;
-    if !rate_limiter.wait_for(line.len(), running)? {
-        return Ok(());
-    }
     append_event(
         event_log,
         bot_name.into(),
@@ -830,6 +913,18 @@ fn append_event(
             .append_for_bot(timestamp_unix_ms, bot_name, event)?;
     }
     Ok(())
+}
+
+/// Leading text bytes before the first binary frame. Until the server processes `b 8` it
+/// treats the connection as a text client and may still send it broadcast text (kill messages
+/// such as `\r\nA killed B\r\n> `, or a prompt that `read_prompt` did not consume). Binary
+/// frames start with their type as a u32 (1-9, little-endian on the servers in use), never with printable ASCII, a
+/// carriage return or a newline, and no text follows the first frame.
+fn handshake_text_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|byte| !matches!(byte, b'\r' | b'\n' | b' '..=b'~'))
+        .unwrap_or(bytes.len())
 }
 
 fn read_prompt(reader: &mut impl Read) -> ClientResult<Vec<u8>> {
@@ -1054,9 +1149,11 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_interrupts_a_buffered_energy_command_backlog() {
+    fn shutdown_is_prompt_with_an_exhausted_byte_budget() {
         // Cancellation used to be checked only before socket reads: a buffered energy burst
-        // kept firing and waiting for rate credit. Exhaust credit before cancelling to pin it.
+        // kept firing and waiting for rate credit. Shots are now deferred instead of waiting;
+        // exhaust the budget down to the hit reserve (512 - 96 bytes, 17 of them for setup and
+        // the first energy request) before cancelling.
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -1087,7 +1184,7 @@ mod tests {
             }
             socket.write_all(&frames).unwrap();
             let mut bytes = 0;
-            while bytes < 512 {
+            while bytes < 380 {
                 line.clear();
                 let count = reader.read_line(&mut line).unwrap();
                 assert!(count > 0);
@@ -1319,6 +1416,19 @@ mod tests {
         drop(db);
         drop(log);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn text_before_the_first_binary_frame_is_skipped() {
+        // Capture-free reproduction of a jolly run: a kill message broadcast while `b 8` was
+        // in flight reached the binary parser ("unknown message type" from b"\r\nC ").
+        let mut frame = 7u32.to_ne_bytes().to_vec();
+        frame.extend([0; 8]);
+        let text = b"\r\nC killed Anonymous\r\n> ";
+        let chunk = [text.as_slice(), &frame].concat();
+        assert_eq!(handshake_text_len(&chunk), text.len());
+        assert_eq!(handshake_text_len(text), text.len());
+        assert_eq!(handshake_text_len(&frame), 0);
     }
 
     #[test]
