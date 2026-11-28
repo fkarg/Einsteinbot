@@ -1,6 +1,6 @@
 # Bot tournament: opponents, rating and plan
 
-Status 2026-11-28: research and proposal; the harness (P27) is implemented, see section 6.
+Status 2026-11-28: research and proposal; the harness (P27) is implemented (section 6), the pilot ran (section 7), work is paused (section 8).
 
 Pilot announcement (P27, 2026-11-28 01:40 local): main league 2 parallel servers x 2 blocks x
 5 rounds (20 rounds of 300 s) and oracle league 1 server x 2 blocks x 5 rounds, concurrently
@@ -250,10 +250,20 @@ interpretable in this state, because every main-league Einsteinbot reacted to a 
 of a block, then 12-90 s (**observed**, `E-full` and `E-p15` in blocks 0 and 1). The decisions
 waited for the map and fell back almost every time (`map_wait_ms` 500-2200, `fallback=true`
 in the log), and the bot fired about 13 shots per minute. `E-oracle` (no estimator) lagged
-about 1 s in the oracle league. So the estimator path plus the read loop (decisions are made
-synchronously in the session's read loop, `src/client.rs`) cannot keep up with this lobby's
-event rate (about 2265 finished paths per map, mostly NewtonBot's) on 2 contended cores.
-Whether more cores fix it is the next check (below).
+about 1 s in the oracle league. The cause is the session thread, not the cores: in a
+check run with 5 cores per heavy bot (`runs/cores5`, below) the lag still grew to 33 s within
+the first round, the session thread ran at 100% of one core while the estimator thread used
+about 60% (**observed**, per-thread CPU), and `perf` on the session thread put about 60% of
+its time in `TargetingPolicy::choose_with_check`'s per-target closure (51% in the `min_by`
+fold at `src/strategy.rs` around line 745, which for every candidate path and every target
+scans all `belief.contact_points` with `first_circle_entry` over the whole predicted path)
+and about 30% in simulation (`simulation::field`, `simulate_shot_with_players`,
+`ResidualCorrection::at`) (**observed**, 1021 samples over 8 s). Contact points accumulate
+with every surface contact of every player's shot, and this lobby produces about 2265
+finished paths per map (mostly NewtonBot's), so decisions get slower during a map while
+events queue in the socket; the decision runs synchronously in the read loop
+(`src/client.rs`). Inferred fix direction: bound or index the contact check (spatial grid,
+or only contacts near the path), and keep reading events while a decision is computed.
 
 **Oracle league** (10 rounds; the Stupobots dropped out after round 1 of each block):
 `appleBot` 20.46 [19.32, 21.76] points/min, `E-oracle` 18.98 [17.16, 20.50], `NewtonBot-O`
@@ -269,3 +279,31 @@ half-width h the count is about (1.96 sd / h)^2: 116-283 rounds for h = 0.25 poi
 scores, and probably the sd, will be much larger, so re-measure the sd on a short run first
 (10 rounds are enough to estimate it to about +-25%). With 2 servers a round costs 2.75 min
 of wall time on average (21.8 rounds per hour), so 120 rounds take about 5.5 h.
+
+**Compute check (`runs/cores5`, stopped early by the pause).** Main league, 1 server, 5 cores
+per heavy bot, planned 3 rounds; stopped at 02:46 local after 3 round ends (NewtonBot full in
+only 2). Einsteinbot variants scored 2.7-6.9 points/min (vs 1.4-2.1 on 2 cores), NewtonBot
+45.8; the `E-full` event lag still grew to 33 s within round 1. Indicative only (3 rounds):
+more cores help somewhat, they do not remove the lag.
+
+## 8. State and how to resume (2026-11-28, paused by the user)
+
+All processes on jolly are stopped. Data stays in `jolly:~/nw-tournament/runs/`:
+`pilot1/` (complete: main-b00..b03, oracle-b00..b01, each with `server.log`, bot logs,
+Einsteinbot captures and `block.json`; scorer output in `pilot1/score-main/` and
+`pilot1/score-oracle/`), `cores5/` (partial, 3 rounds), `smoke1/` and `smoke2/` (45 s
+smoke rounds). The server fork's branch `referee` is committed only in the local clone
+`/Users/felix/Coding/NewtonWars-fork` (not pushed; jolly has a copy in
+`~/nw-tournament/NewtonWars-fork`).
+
+Left to do, in order:
+1. Fix the Einsteinbot session-thread bottleneck (section 7; `src/strategy.rs` contact check,
+   synchronous decisions in `src/client.rs`), otherwise the main league measures the lag and
+   not the ablated parts. Re-check with `reconstruct.py` and the lag numbers (capture minus
+   referee time of matched kills should stay near 1 s).
+2. Re-run a 10-round main-league check to re-measure the paired sd, then size the ablation
+   run with (1.96 sd / h)^2.
+3. Decide whether the ablation lobby should include NewtonBot (it takes about 80% of all kills
+   and compresses every other score) or run the variants in a separate lobby with baselines
+   and keep NewtonBot for an open league.
+4. Push the fork branch after review; then `setup.sh` could clone it instead of the rsync.
