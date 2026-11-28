@@ -362,6 +362,14 @@ Measured and left out (P24 replays; game state held still while the bot waits):
 - `map_updating=true` in `TargetChoice` means the shot used a belief that may lag behind the most recent observations.
 - `TargetChoice` logs also include covariance availability, covered fraction, and whether a known contact is near the predicted route.
 
+### GPU experiments
+
+The live bot uses CPU workers. Shadow tests on eight recorded tournament decisions measured coarse physical trajectory simulation through GPU readback. On Apple M4, three CPU workers took 2.5–3.8 ms median for opening batches of 92–138 candidates, versus 9.4–24.7 ms for Metal. Mature batches of 736–1,518 candidates sometimes improved median time, but Metal plus CPU hit confirmation improved p90 on only one of four snapshots. Shortening the horizon to 48 samples still lost to CPU at p90. The full-horizon Metal pass recovered 32 of 33 Rust-predicted hits. CPU confirmation can reject an inaccurate GPU prediction, but it cannot recover a candidate the GPU omitted.
+
+The native Vulkan probe on jolly’s RTX 3070 took 7.1–14.4 ms median and matched all 33 hits against its scalar C reference. The two prototypes used separate native shaders. Neither measured full targeting, near-miss retention for refinement, or contention with the live estimator. A portable backend needs measurements on both M4 and x86 NVIDIA. A useful follow-up would test whether extra CPU-confirmed candidates improve mature-round shots within the existing decision deadline.
+
+The early estimator replay found that three CPU workers could improve map quality on the same evidence under timed arrivals. Doubling the allowed slices made no difference when each path could settle. The sampled fit reports spent more time jointly fitting candidate planets than generating or screening them, so the measurements favor testing opening CPU allocation before a GPU seed-screening pass. The [experiment notes](brainstorms/2026-11-13-newtonwars-bot.md#targeting-latency-and-opening-map-compute-2026-11-28) record the fixtures, timings, and limitations.
+
 ## Offline tools
 
 ### Learning scenarios
