@@ -44,8 +44,7 @@ def read_block(block_dir):
     meta = json.loads((block_dir / "block.json").read_text())
     by_address = {e["address"]: e["name"] for e in meta["entries"]}
     slot_entry = {}  # current entry per slot
-    joined_ms = {}  # entry -> join wall ms
-    left_ms = {}
+    intervals = defaultdict(list)  # entry -> [join_ms, leave_ms or None] per connection
     rounds, kills = [], []
     current = None
     last_wall = None
@@ -58,12 +57,11 @@ def read_block(block_dir):
         if kind == "join":
             name = by_address.get(strip_ip(f["ip"]), f"?{f['ip']}")
             slot_entry[int(f["slot"])] = name
-            joined_ms[name] = wall
-            left_ms.pop(name, None)
+            intervals[name].append([wall, None])
         elif kind == "leave":
             name = slot_entry.pop(int(f["slot"]), None)
             if name:
-                left_ms[name] = wall
+                intervals[name][-1][1] = wall
         elif kind == "round_start":
             current = {
                 "block": meta["block"], "slot": meta["slot"], "seed": meta["seed"],
@@ -90,14 +88,10 @@ def read_block(block_dir):
             rounds.append(current)
         elif kind == "score" and rounds and rounds[-1] is current:
             current["scores"][slot_entry.get(int(f["slot"]))] = (int(f["kills"]), int(f["deaths"]))
-    # presence: entries present for the whole round (joined before start, not left before end)
+    # presence: entries connected for the whole round (one connection spanning start to end)
     for r in rounds:
-        full = set()
-        for name in r["present_at_start"]:
-            left = left_ms.get(name)
-            if left is None or left > r["end_ms"] or joined_ms.get(name, 0) > left:
-                full.add(name)
-        r["full"] = full
+        r["full"] = {name for name, spans in intervals.items()
+                     if any(a <= r["start_ms"] and (b is None or b >= r["end_ms"]) for a, b in spans)}
     return meta, rounds, kills
 
 
@@ -130,13 +124,29 @@ def fit_pl(rankings, items, alpha):
     return params - params.mean()
 
 
-def bootstrap(values, stat, n, rng):
+RESAMPLE = "round"
+
+
+def resample(values, keys, rng):
+    """One bootstrap sample: rounds with replacement, or whole blocks (RESAMPLE == "block",
+    keys give each value's block) when rounds within a block may be correlated."""
+    if RESAMPLE == "round":
+        return [values[rng.randrange(len(values))] for _ in values]
+    groups = defaultdict(list)
+    for v, k in zip(values, keys):
+        groups[k].append(v)
+    groups = list(groups.values())
+    return [v for _ in groups for v in groups[rng.randrange(len(groups))]]
+
+
+def bootstrap(values, stat, n, rng, keys=None):
     values = list(values)
-    out = []
-    for _ in range(n):
-        sample = [values[rng.randrange(len(values))] for _ in values]
-        out.append(stat(sample))
-    return np.percentile(out, [2.5, 97.5], axis=0)
+    keys = keys or [None] * len(values)
+    return np.percentile([stat(resample(values, keys, rng)) for _ in range(n)], [2.5, 97.5], axis=0)
+
+
+def block_key(r):
+    return (r["run"], r["block"])
 
 
 def main():
@@ -148,7 +158,11 @@ def main():
     parser.add_argument("--alpha", type=float, default=0.05, help="PL regularisation")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--report-dir", default=None)
+    parser.add_argument("--resample", choices=["round", "block"], default="round",
+                        help="bootstrap unit; block when there are enough blocks (>= 10)")
     args = parser.parse_args()
+    global RESAMPLE
+    RESAMPLE = args.resample
     rng = random.Random(args.seed)
 
     rounds, kills, metas = [], [], []
@@ -189,7 +203,7 @@ def main():
     lines.append(f"{len(rounds)} finished rounds from {len(metas)} blocks; round wall time "
                  f"{min(durations):.1f}-{max(durations):.1f} s (300 s means the server kept 60 steps/s). "
                  f"{len(kills)} kills. Intervals: 95% percentile bootstrap over rounds "
-                 f"({args.bootstrap} resamples).")
+                 f"({args.bootstrap} resamples, unit: {args.resample}).")
     bad = check_scores(rounds)
     lines.append(f"Referee self-check: server end-of-round scores vs summed kill lines: "
                  f"{'all match' if not bad else f'{len(bad)} mismatches: {bad[:5]}'}.")
@@ -217,7 +231,7 @@ def main():
                     sum(r["deaths"][n] for r in sample) / mins, sum(r["self"][n] for r in sample) / len(sample)]
 
         point = rates(rs)
-        lo, hi = bootstrap(rs, rates, args.bootstrap, rng)
+        lo, hi = bootstrap(rs, rates, args.bootstrap, rng, [block_key(r) for r in rs])
         ranks = [ranking(r, rng).index(n) + 1 for r in rs]
         rate_rows[n] = (point, lo, hi)
         cells = [f"{p:.2f} [{a:.2f}, {b:.2f}]" for p, a, b in zip(point, lo, hi)]
@@ -229,7 +243,7 @@ def main():
     strength = fit_pl(orders, items, args.alpha)
     boot = []
     for _ in range(args.bootstrap):
-        sample = [rounds[rng.randrange(len(rounds))] for _ in rounds]
+        sample = resample(rounds, [block_key(r) for r in rounds], rng)
         boot.append(fit_pl([ranking(r, rng) for r in sample], items, args.alpha))
     lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
     order = np.argsort(-strength)
@@ -251,13 +265,15 @@ def main():
     for n in items:
         if n == args.reference:
             continue
+        both = [r for r in rounds if n in r["full"] and args.reference in r["full"]]
         diffs = [(r["points"][n] - r["points"][args.reference]) / ((r["end_ms"] - r["start_ms"]) / 60000)
-                 for r in rounds if n in r["full"] and args.reference in r["full"]]
+                 for r in both]
         if len(diffs) < 2:
             continue
         mean = float(np.mean(diffs))
         sd = float(np.std(diffs, ddof=1))
-        lo_d, hi_d = bootstrap(diffs, lambda s: float(np.mean(s)), args.bootstrap, rng)
+        lo_d, hi_d = bootstrap(diffs, lambda s: float(np.mean(s)), args.bootstrap, rng,
+                               [block_key(r) for r in both])
         paired[n] = (mean, lo_d, hi_d)
         need = [math.ceil((1.96 * sd / h) ** 2) for h in (0.25, 0.1)]
         lines.append(f"| {n} | {len(diffs)} | {mean:+.2f} [{lo_d:+.2f}, {hi_d:+.2f}] | {sd:.2f} | "

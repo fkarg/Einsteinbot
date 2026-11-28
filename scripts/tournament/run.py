@@ -88,8 +88,8 @@ LEAGUES = {
             {"name": "appleBot", "kind": "applebot", "heavy": True},
             newton_bot("NewtonBot-O", server_planets=True),
             einsteinbot("E-oracle", oracle=True),
-            {"name": "Stupobot-A", "kind": "nwbot-py", "heavy": False},
-            {"name": "Stupobot-B", "kind": "nwbot-py", "heavy": False},
+            # No upstream baselines: nwbot_oop.py cannot parse the planets message, stops
+            # sending and the server drops it after its 5-minute idle timeout (pilot).
         ],
     },
 }
@@ -197,16 +197,18 @@ def run_block(args, league_name, block, slot, cores):
         "entries": [], "started_unix_ms": int(time.time() * 1000),
     }
     env_base = dict(os.environ, LP_NUM_THREADS="1")
-    xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x720x24"],
-                            stdout=subprocess.DEVNULL, stderr=open(block_dir / "xvfb.log", "w"),
-                            start_new_session=True)
-    time.sleep(1.5)
     server_log = block_dir / "server.log"
-    server = subprocess.Popen(server_argv, cwd=SERVER_DIR, stdout=open(server_log, "w"),
-                              stderr=subprocess.STDOUT, env=dict(env_base, DISPLAY=display),
-                              start_new_session=True)
-    bots = []
+    bots, infra = [], []
     try:
+        infra.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x720x24"],
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=open(block_dir / "xvfb.log", "w"),
+                                      start_new_session=True))
+        time.sleep(1.5)
+        server = subprocess.Popen(server_argv, cwd=SERVER_DIR, stdout=open(server_log, "w"),
+                                  stderr=subprocess.STDOUT, env=dict(env_base, DISPLAY=display),
+                                  start_new_session=True)
+        infra.insert(0, server)
         if not wait_for(server_log, b"waiting for connections", 20):
             raise RuntimeError(f"server on port {port} did not start, see {server_log}")
         heavy_cores = iter(cores)
@@ -228,9 +230,25 @@ def run_block(args, league_name, block, slot, cores):
                                     "connect_order": k, "pid": proc.pid,
                                     "start_unix_ms": int(time.time() * 1000)})
             time.sleep(0.5)
+        # Every entry must have joined from its own address (the bind shim ignores a failed
+        # bind, so a wrong source address shows up here). Wait up to the start pause.
+        expected = {e["address"] for e in meta["entries"]}
+        deadline = time.time() + int(settings["startpause"]) - 2
+        joined = set()
+        while time.time() < deadline:
+            joined = {line.split("\tip=")[1].split("\t")[0].removeprefix("::ffff:")
+                      for line in open(server_log, errors="replace")
+                      if line.startswith("REFEREE\tjoin\t")}
+            if expected <= joined:
+                break
+            time.sleep(0.5)
+        meta["missing_joins"] = sorted(expected - joined)
+        meta["unexpected_joins"] = sorted(joined - expected)
         (block_dir / "block.json").write_text(json.dumps(meta, indent=1))
+        warn = f"; MISSING {meta['missing_joins']}" if meta["missing_joins"] else ""
+        warn += f"; UNEXPECTED {meta['unexpected_joins']}" if meta["unexpected_joins"] else ""
         print(f"[{league_name} b{block} slot {slot}] port {port} seed {seed}: "
-              f"{len(lobby)} bots started", flush=True)
+              f"{len(lobby)} bots started{warn}", flush=True)
         while count_lines(server_log, b"REFEREE\tround_end") < args.rounds:
             if server.poll() is not None:
                 raise RuntimeError(f"server exited with {server.returncode}")
@@ -241,8 +259,8 @@ def run_block(args, league_name, block, slot, cores):
             entry["exit_before_stop"] = proc.poll()
         stop(bots, signal.SIGINT, 20)
         stop(bots, signal.SIGKILL, 5)
-        stop([server, xvfb], signal.SIGTERM, 5)
-        stop([server, xvfb], signal.SIGKILL, 2)
+        stop(infra, signal.SIGTERM, 5)
+        stop(infra, signal.SIGKILL, 2)
         (block_dir / "block.json").write_text(json.dumps(meta, indent=1))
     print(f"[{league_name} b{block} slot {slot}] done", flush=True)
 
