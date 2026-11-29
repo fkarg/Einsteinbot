@@ -436,6 +436,7 @@ fn run_session(
     let mut buffer = [0u8; 4096];
     let mut pending_energy: Option<PendingEnergy> = None;
     let mut latest_energy = None;
+    let mut awaiting_own_position = false;
     let mut map_change = MapChangeDetector::default();
     let mut board = BoardModeDetector::default();
     let mut routes = route_pool.map(RouteSearch::new);
@@ -518,20 +519,34 @@ fn run_session(
                             if own_placement_changed
                                 && matches!(event, ServerEvent::PlayerPosition { .. })
                             {
+                                awaiting_own_position = false;
                                 planner.own_player_placed();
                             }
                         }
+                        ServerEvent::OwnId { .. } => awaiting_own_position = false,
                         _ => {}
                     }
+                    let own_launch = if let ServerEvent::ShotBegin {
+                        player_id,
+                        angle,
+                        velocity,
+                    } = &event
+                        && Some(*player_id) == bot_state.own_id()
+                    {
+                        // The server respawned us before sending the debris. Our new placement
+                        // follows the burst and may be in the next socket read.
+                        awaiting_own_position |= crate::players::is_debris(*angle, *velocity);
+                        true
+                    } else {
+                        false
+                    };
                     if boundary.is_some()
                         || own_placement_changed
                         || matches!(event, ServerEvent::OwnId { .. })
-                        || matches!(&event, ServerEvent::ShotBegin { player_id, angle, velocity }
-                            if Some(*player_id) == bot_state.own_id()
-                                && !crate::players::is_debris(*angle, *velocity))
+                        || own_launch
                     {
                         // The server can answer an energy poll before executing the preceding
-                        // shot. A launch spends that report and any in-progress aim based on it.
+                        // shot or before our death. Own launches invalidate any earlier aim.
                         if let Some(aim) = &aim {
                             aim.cancel();
                         }
@@ -619,6 +634,9 @@ fn run_session(
                     }
                     if let Some(energy) = own_energy {
                         tally.lock().unwrap().energy = Some(energy);
+                        if awaiting_own_position {
+                            continue;
+                        }
                         latest_energy = Some(energy);
                         // On the end card the server simulates nothing: send no commands.
                         let shot = if board.active() {
@@ -713,7 +731,7 @@ fn run_session(
                 }
                 let rejection = if board.active() {
                     Some("board")
-                } else if result.cancelled {
+                } else if result.cancelled || awaiting_own_position {
                     Some("cancelled")
                 } else if prepared_rejection.is_some() {
                     prepared_rejection
@@ -791,7 +809,7 @@ fn run_session(
                 }
             }
 
-            if !aim.busy() && !board.active() {
+            if !aim.busy() && !board.active() && !awaiting_own_position {
                 if let Some(pending) = &pending_energy {
                     let now = Instant::now();
                     let dispatch = if oracle_map_for_policy {
@@ -895,6 +913,7 @@ fn run_session(
 
         if let Some(routes) = &mut routes
             && !board.active()
+            && !awaiting_own_position
             && bot_state
                 .own_id()
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
@@ -2122,6 +2141,107 @@ mod tests {
     #[test]
     fn own_shot_begin_invalidates_an_earlier_energy_report() {
         assert_aim_invalidated_during_worker_search(true);
+    }
+
+    #[test]
+    fn own_debris_cancels_firing_until_the_new_placement_and_energy_arrive() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            let (feed, _) = LiveMap::spawn(false, Settings::default(), None);
+            run_session(
+                &mut socket,
+                "Einstein",
+                1,
+                false,
+                true,
+                false,
+                false,
+                TargetingSettings::default(),
+                &AtomicBool::new(true),
+                None,
+                &feed,
+                &Mutex::new(SessionTally::new("Einstein")),
+                None,
+                None,
+                None,
+            )
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        socket.write_all(b"welcome> ").unwrap();
+        reader.read_line(&mut line).unwrap();
+        socket.write_all(b"> ").unwrap();
+        for _ in 0..3 {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+        }
+        assert_eq!(line, "u\n");
+
+        let energy = [
+            8u32.to_ne_bytes().to_vec(),
+            1u32.to_ne_bytes().to_vec(),
+            8f64.to_ne_bytes().to_vec(),
+        ]
+        .concat();
+        let debris = |angle: f64| {
+            [
+                5u32.to_ne_bytes().to_vec(),
+                1u32.to_ne_bytes().to_vec(),
+                angle.to_ne_bytes().to_vec(),
+                3f64.to_ne_bytes().to_vec(),
+            ]
+            .concat()
+        };
+        let mut packet = Vec::new();
+        for word in [
+            1u32,
+            1,
+            3,
+            1,
+            100.0f32.to_bits(),
+            100.0f32.to_bits(),
+            3,
+            2,
+            200.0f32.to_bits(),
+            100.0f32.to_bits(),
+        ] {
+            packet.extend(word.to_ne_bytes());
+        }
+        // The position is still in the unread suffix of our death burst.
+        packet.extend(&energy);
+        packet.extend(debris(0.125));
+        socket.write_all(&packet).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "u\n", "shot before the new placement");
+
+        packet.clear();
+        for angle in 1..10 {
+            packet.extend(debris(f64::from(angle) + 0.125));
+        }
+        for word in [3u32, 1, 100.0f32.to_bits(), 80.0f32.to_bits()] {
+            packet.extend(word.to_ne_bytes());
+        }
+        packet.extend(energy);
+        socket.write_all(&packet).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("v "), "{line:?}");
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let angle: f64 = line.trim().parse().unwrap();
+        assert!((-16.0..-8.0).contains(&angle), "{angle}");
+        socket.shutdown(Shutdown::Both).unwrap();
+        client.join().unwrap().unwrap();
     }
 
     fn assert_aim_invalidated_during_worker_search(own_launch: bool) {
