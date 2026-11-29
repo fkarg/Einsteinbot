@@ -1,11 +1,12 @@
 //! Newton route proposals are generated before energy is known. Only revalidated paths
 //! reach firing control, which ranks them using the latest ledger and race clock.
 use super::*;
-use crate::in_flight::PredictedKill;
+use crate::in_flight::{FlightPaths, PredictedKill, predict_kills_with_paths};
 use std::time::Duration;
 
 const MAX_TICKS: usize = 48;
 const ENERGY_CAPS: [i32; 3] = [12, 24, 50];
+const RACE_ENERGY_QUALITY_WINDOW_TICKS: f64 = 4.0;
 pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
@@ -14,6 +15,17 @@ pub(crate) struct PreparedRoute {
     angle: i32,
     victim: u32,
     position: Point,
+}
+
+/// Pareto order over energy, time and impact offset. The offset is a geometric
+/// margin proxy. It does not estimate error in the gravity field.
+fn dominates(a: &ShotChoice, b: &ShotChoice) -> bool {
+    a.velocity <= b.velocity
+        && a.flight_ticks <= b.flight_ticks
+        && a.miss_distance <= b.miss_distance
+        && (a.velocity < b.velocity
+            || a.flight_ticks < b.flight_ticks
+            || a.miss_distance < b.miss_distance)
 }
 
 pub(crate) struct VerifiedRoutes {
@@ -31,11 +43,10 @@ impl VerifiedRoutes {
     }
 
     pub(crate) fn can_fire(&self, shot: ShotChoice, step_rate: f64, now_ms: i64) -> bool {
-        let impact =
-            now_ms as f64 + FIRE_LATENCY_MS + shot.flight_ticks as f64 * 1000.0 / step_rate;
+        let deadline = race_deadline(shot, now_ms, 1000.0 / step_rate);
         self.current_at(now_ms)
             && shot.predicted_victim.is_some_and(|victim| {
-                doom_probability(&self.kills, victim, impact) < self.settings.doom_threshold
+                doom_probability(&self.kills, victim, deadline) < self.settings.doom_threshold
             })
     }
 
@@ -54,10 +65,11 @@ impl VerifiedRoutes {
             .collect::<Vec<_>>();
         for hit in &mut hits {
             let victim = hit.predicted_victim.expect("verified hits have a victim");
-            let impact = now_ms as f64 + FIRE_LATENCY_MS + hit.flight_ticks as f64 * ms_per_tick;
+            let deadline = race_deadline(*hit, now_ms, ms_per_tick);
+            let impact = deadline - ms_per_tick;
             hit.victim_energy = state.player_energy(victim, impact as i64);
             hit.victim_bounty = state.player_bounty(victim);
-            hit.victim_doom = Some(doom_probability(&self.kills, victim, impact));
+            hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
         }
         hits.sort_by(|a, b| compare_hit_quality(a, b, values));
         decision.candidates = hits.len();
@@ -75,7 +87,7 @@ impl VerifiedRoutes {
             .take(RECORDED_HITS)
             .map(|c| {
                 let victim = c.predicted_victim.unwrap();
-                let impact = now_ms as f64 + FIRE_LATENCY_MS + c.flight_ticks as f64 * ms_per_tick;
+                let deadline = race_deadline(*c, now_ms, ms_per_tick);
                 HitSummary {
                     velocity: c.velocity,
                     angle_degrees: c.angle_degrees,
@@ -89,21 +101,41 @@ impl VerifiedRoutes {
                     doomed_by: self
                         .kills
                         .iter()
-                        .filter(|k| k.victim == victim && k.impact_ms < impact)
+                        .filter(|k| k.victim == victim && k.impact_ms < deadline)
                         .copied()
                         .collect(),
                 }
             })
             .collect();
-        if let Some(mut shot) = hits
-            .into_iter()
-            .find(|c| c.victim_doom.unwrap() < self.settings.doom_threshold)
-        {
+        let mut safe = hits
+            .iter()
+            .copied()
+            .filter(|c| c.victim_doom.unwrap() < self.settings.doom_threshold);
+        if let Some(mut shot) = safe.next() {
+            let victim = shot.predicted_victim.unwrap();
+            if self.kills.iter().any(|kill| kill.victim == victim) {
+                let quality_limit = hit_score(&shot, values) + RACE_ENERGY_QUALITY_WINDOW_TICKS;
+                // Keep the normal target and use a cheaper race-safe route when the expected
+                // shot quality is close. A long or grazing route still pays its quality cost.
+                for candidate in safe.filter(|hit| {
+                    hit.predicted_victim == Some(victim) && hit_score(hit, values) <= quality_limit
+                }) {
+                    if candidate.velocity < shot.velocity {
+                        shot = candidate;
+                    }
+                }
+            }
             shot.doomed_hits_skipped = skipped;
             return decision.firing(shot);
         }
         decision
     }
+}
+
+/// Path length includes the initial sample. Adding one tick to the physical
+/// flight time avoids depending on the server's same-tick shot slot order.
+fn race_deadline(shot: ShotChoice, now_ms: i64, ms_per_tick: f64) -> f64 {
+    now_ms as f64 + FIRE_LATENCY_MS + shot.flight_ticks as f64 * ms_per_tick
 }
 
 fn roster(state: &BotState) -> Vec<(u32, Vec2)> {
@@ -115,6 +147,32 @@ fn roster(state: &BotState) -> Vec<(u32, Vec2)> {
 }
 
 impl TargetingPolicy {
+    pub(crate) fn refresh_projectiles(&self, state: &BotState, paths: &mut FlightPaths) {
+        let Some(belief) = state.map_belief.as_ref() else {
+            return;
+        };
+        let rate = state.step_rate();
+        paths.refresh(
+            &state.in_flight,
+            &belief.map,
+            self.route_correction(Some(belief)),
+            state.clock_ms.unwrap_or_default(),
+            rate,
+            self.world,
+            forecast_horizon(rate, MAX_TICKS + 1),
+            4,
+        );
+    }
+
+    fn route_correction<'a>(
+        &self,
+        belief: Option<&'a MapBelief>,
+    ) -> Option<&'a crate::estimator::ResidualCorrection> {
+        belief
+            .filter(|_| self.settings.residual_correction)
+            .and_then(|b| b.residual_correction.as_ref())
+    }
+
     pub(crate) fn prepare_routes(&self, state: &BotState) -> Vec<PreparedRoute> {
         let Some(own) = state.own_id else {
             return Vec::new();
@@ -128,11 +186,7 @@ impl TargetingPolicy {
             planets: Vec::new(),
         };
         let map = state.map_belief.as_ref().map_or(&empty, |b| &b.map);
-        let correction = state
-            .map_belief
-            .as_ref()
-            .filter(|_| self.settings.residual_correction)
-            .and_then(|b| b.residual_correction.as_ref());
+        let correction = self.route_correction(state.map_belief.as_ref());
         let mut targets = players
             .iter()
             .filter(|&&(id, _)| id != own)
@@ -140,8 +194,9 @@ impl TargetingPolicy {
             .collect::<Vec<_>>();
         targets.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut seen = BTreeSet::new();
-        let mut best: BTreeMap<(u32, usize), (ShotChoice, PreparedRoute)> = BTreeMap::new();
+        let mut routes = Vec::new();
         for (distance, victim, target) in targets.into_iter().take(4) {
+            let mut candidates = Vec::new();
             for cap in ENERGY_CAPS {
                 let t_min = (distance / f64::from(cap)).max(1.0);
                 for ratio in [1.02, 1.26, 1.60] {
@@ -180,22 +235,19 @@ impl TargetingPolicy {
                             else {
                                 continue;
                             };
-                            let bucket = ENERGY_CAPS
-                                .iter()
-                                .position(|&cap| velocity <= cap)
-                                .expect("server velocity limit");
-                            let entry = best
-                                .entry((victim, bucket))
-                                .or_insert_with(|| (hit, route.clone()));
-                            if compare_hit_quality(&hit, &entry.0, (0.0, 0.0)).is_lt() {
-                                *entry = (hit, route);
-                            }
+                            candidates.push((hit, route));
                         }
                     }
                 }
             }
+            routes.extend(
+                candidates
+                    .iter()
+                    .filter(|(hit, _)| !candidates.iter().any(|(other, _)| dominates(other, hit)))
+                    .map(|(_, route)| route.clone()),
+            );
         }
-        best.into_values().map(|(_, r)| r).collect()
+        routes
     }
 
     pub(crate) fn verify_routes(
@@ -203,6 +255,7 @@ impl TargetingPolicy {
         state: &BotState,
         energy: f64,
         routes: &[PreparedRoute],
+        paths: Option<&FlightPaths>,
     ) -> Option<VerifiedRoutes> {
         let origin = state.player_positions.get(&state.own_id?)?;
         let now = state.clock_ms.unwrap_or_default();
@@ -221,17 +274,9 @@ impl TargetingPolicy {
             planets: Vec::new(),
         };
         let map = state.map_belief.as_ref().map_or(&empty, |b| &b.map);
-        let correction = state
-            .map_belief
-            .as_ref()
-            .filter(|_| self.settings.residual_correction)
-            .and_then(|b| b.residual_correction.as_ref());
+        let correction = self.route_correction(state.map_belief.as_ref());
         let rate = state.step_rate();
-        // Include the final socket check's age window and own-threat diagnostic horizon.
-        let lookahead_ms = VERIFICATION_AGE.as_millis() as f64
-            + THREAT_HORIZON_MS.max(FIRE_LATENCY_MS + longest as f64 * 1000.0 / rate);
-        let horizon = (lookahead_ms * rate / 1000.0).ceil() as usize + 2;
-        let kills = predict_kills(
+        let kills = predict_kills_with_paths(
             map,
             correction,
             &state.in_flight,
@@ -239,8 +284,9 @@ impl TargetingPolicy {
             now,
             rate,
             self.world,
-            horizon,
+            forecast_horizon(rate, longest),
             self.settings.target_radius,
+            paths,
         );
         Some(VerifiedRoutes {
             hits,
@@ -264,9 +310,7 @@ impl TargetingPolicy {
         };
         let belief = state.map_belief.as_ref();
         let map = belief.map_or(&empty, |b| &b.map);
-        let correction = belief
-            .filter(|_| self.settings.residual_correction)
-            .and_then(|b| b.residual_correction.as_ref());
+        let correction = self.route_correction(belief);
         let path = simulate_corrected_targeting_shot(
             map,
             correction,
@@ -341,6 +385,13 @@ impl TargetingPolicy {
             victim_bounty: None,
         })
     }
+}
+
+fn forecast_horizon(rate: f64, longest: usize) -> usize {
+    // Include the final socket check's age window and the own-threat horizon.
+    let lookahead_ms = VERIFICATION_AGE.as_millis() as f64
+        + THREAT_HORIZON_MS.max(FIRE_LATENCY_MS + longest as f64 * 1000.0 / rate);
+    (lookahead_ms * rate / 1000.0).ceil() as usize + 2
 }
 
 fn tangent_endpoint(
@@ -454,18 +505,24 @@ mod tests {
                 .iter()
                 .any(|route| route.velocity <= 12 && route.victim == 2)
         );
-        assert!(policy.verify_routes(&state, 1.0, &routes).is_none());
-        let verified = policy.verify_routes(&state, 12.0, &routes).unwrap();
+        let cheap_velocities = routes
+            .iter()
+            .filter(|route| route.victim == 2 && route.velocity <= 12)
+            .map(|route| route.velocity)
+            .collect::<BTreeSet<_>>();
+        assert!(cheap_velocities.len() >= 2, "{cheap_velocities:?}");
+        assert!(policy.verify_routes(&state, 1.0, &routes, None).is_none());
+        let verified = policy.verify_routes(&state, 12.0, &routes, None).unwrap();
         let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
         assert_eq!(shot.predicted_victim, Some(2));
         assert!(shot.velocity <= 12);
         assert!(verified.choose(&state, 1.0, 0).choice.is_none());
 
         state.set_player_position(3, Point { x: 200.0, y: 100.0 });
-        assert!(policy.verify_routes(&state, 12.0, &routes).is_none());
+        assert!(policy.verify_routes(&state, 12.0, &routes, None).is_none());
 
         state.set_player_position(2, Point { x: 305.0, y: 100.0 });
-        assert!(policy.verify_routes(&state, 12.0, &routes).is_none());
+        assert!(policy.verify_routes(&state, 12.0, &routes, None).is_none());
     }
 
     #[test]
@@ -476,7 +533,7 @@ mod tests {
         state.set_player_position(2, Point { x: 300.0, y: 100.0 });
         let policy = TargetingPolicy::default();
         let routes = policy.prepare_routes(&state);
-        let mut verified = policy.verify_routes(&state, 12.0, &routes).unwrap();
+        let mut verified = policy.verify_routes(&state, 12.0, &routes, None).unwrap();
         let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
         let impact_ms = FIRE_LATENCY_MS + shot.flight_ticks as f64 * 1000.0 / state.step_rate();
         verified.kills.push(PredictedKill {
@@ -497,5 +554,49 @@ mod tests {
         assert!(verified.choose(&state, 12.0, 201).choice.is_none());
         assert!(verified.can_fire(shot, state.step_rate(), 0));
         assert!(!verified.can_fire(shot, state.step_rate(), 20));
+    }
+
+    #[test]
+    fn firing_control_saves_energy_when_a_close_alternative_clears_the_race() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        let mut verified = policy.verify_routes(&state, 24.0, &routes, None).unwrap();
+        let fast = verified.choose(&state, 24.0, 0).choice.unwrap();
+        let cheap = ShotChoice {
+            velocity: fast.velocity - 2,
+            flight_ticks: fast.flight_ticks + 2,
+            ..fast
+        };
+        verified.hits = vec![fast, cheap];
+        assert_eq!(
+            verified.choose(&state, 24.0, 0).choice.unwrap().velocity,
+            fast.velocity
+        );
+        let physical_ticks = cheap.flight_ticks - 1;
+        let slot_margin =
+            FIRE_LATENCY_MS + (physical_ticks + 1) as f64 * 1000.0 / state.step_rate();
+        verified.kills.push(PredictedKill {
+            shooter: 3,
+            victim: 2,
+            velocity: 10.0,
+            angle_degrees: 0.0,
+            begun_ms: 0,
+            impact_ms: slot_margin,
+            flight_ticks: 25,
+            probability: 0.72,
+        });
+        assert_eq!(
+            verified.choose(&state, 24.0, 0).choice.unwrap().velocity,
+            cheap.velocity
+        );
+        // The cheap launch misses the required lead. The faster one still wins.
+        assert_eq!(
+            verified.choose(&state, 24.0, 1).choice.unwrap().velocity,
+            fast.velocity
+        );
     }
 }

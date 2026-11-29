@@ -1,8 +1,9 @@
+use crate::in_flight::FlightPaths;
 use crate::protocol::Point;
 use crate::strategy::{BotState, PreparedRoute, TargetingPolicy, TargetingSettings};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,19 @@ pub(super) struct RouteBatch {
     pub ready_at: Instant,
 }
 
+struct FlightBatch {
+    epoch: u64,
+    version: u64,
+    paths: Arc<FlightPaths>,
+}
+
+struct FlightWork {
+    epoch: u64,
+    version: u64,
+    state: BotState,
+    settings: TargetingSettings,
+}
+
 struct Work {
     epoch: u64,
     belief_version: Option<u64>,
@@ -26,10 +40,15 @@ struct Work {
     reply: mpsc::Sender<RouteBatch>,
 }
 
-/// A manager-wide, duty-limited Newton worker. Only the idle slot accepts work.
+/// One worker for prepared routes and one lower-duty worker for projectile paths.
+/// Each admits only one job at a time.
 pub(super) struct RoutePool {
     tasks: Option<mpsc::SyncSender<Work>>,
     idle: Arc<AtomicBool>,
+    flights: Arc<Mutex<Option<FlightBatch>>>,
+    flight_tasks: Option<mpsc::SyncSender<FlightWork>>,
+    flight_idle: Arc<AtomicBool>,
+    flight_worker: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -38,18 +57,43 @@ impl RoutePool {
         let (tasks, jobs) = mpsc::sync_channel::<Work>(1);
         let idle = Arc::new(AtomicBool::new(true));
         let slot = Arc::clone(&idle);
+        let flights: Arc<Mutex<Option<FlightBatch>>> = Arc::default();
+        let published = Arc::clone(&flights);
+        let (flight_tasks, requests) = mpsc::sync_channel::<FlightWork>(1);
+        let flight_idle = Arc::new(AtomicBool::new(true));
+        let flight_slot = Arc::clone(&flight_idle);
+        let flight_worker =
+            thread::Builder::new()
+                .name("flight-paths".into())
+                .spawn(move || {
+                    while let Ok(work) = requests.recv() {
+                        let started = Instant::now();
+                        let mut paths = cached_flights(&published, work.epoch, Some(work.version))
+                            .unwrap_or_default();
+                        TargetingPolicy::new(work.settings)
+                            .refresh_projectiles(&work.state, Arc::make_mut(&mut paths));
+                        let old = published.lock().unwrap().replace(FlightBatch {
+                            epoch: work.epoch,
+                            version: work.version,
+                            paths,
+                        });
+                        drop(old);
+                        thread::park_timeout(started.elapsed() * 19);
+                        flight_slot.store(true, Ordering::Release);
+                    }
+                })?;
         let worker = thread::Builder::new()
             .name("target-routes".into())
             .spawn(move || {
                 while let Ok(work) = jobs.recv() {
-                    let now = Instant::now();
+                    let started = Instant::now();
                     let own = work
                         .state
                         .own_id()
                         .expect("placement checked before submission");
                     let origin = work.state.player_positions()[&own].clone();
                     let routes = TargetingPolicy::new(work.settings).prepare_routes(&work.state);
-                    let search_time = now.elapsed();
+                    let search_time = started.elapsed();
                     let _ = work.reply.send(RouteBatch {
                         epoch: work.epoch,
                         belief_version: work.belief_version,
@@ -59,7 +103,7 @@ impl RoutePool {
                         search_time,
                         ready_at: Instant::now(),
                     });
-                    // Yield the shared CPU to estimation and full-search fallback.
+                    // Maintain route generation's existing duty budget.
                     thread::park_timeout(search_time * 9);
                     slot.store(true, Ordering::Release);
                 }
@@ -67,6 +111,10 @@ impl RoutePool {
         Ok(Self {
             tasks: Some(tasks),
             idle,
+            flights,
+            flight_tasks: Some(flight_tasks),
+            flight_idle,
+            flight_worker: Some(flight_worker),
             worker: Some(worker),
         })
     }
@@ -88,9 +136,24 @@ impl RoutePool {
     }
 }
 
+fn cached_flights(
+    published: &Mutex<Option<FlightBatch>>,
+    epoch: u64,
+    version: Option<u64>,
+) -> Option<Arc<FlightPaths>> {
+    let published = published.lock().unwrap();
+    let batch = published.as_ref()?;
+    (batch.epoch == epoch && version == Some(batch.version)).then(|| Arc::clone(&batch.paths))
+}
+
 impl Drop for RoutePool {
     fn drop(&mut self) {
         self.tasks.take();
+        self.flight_tasks.take();
+        if let Some(worker) = self.flight_worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -104,6 +167,8 @@ pub(super) struct RouteSearch<'a> {
     reply: mpsc::Sender<RouteBatch>,
     last_submitted: Option<Instant>,
     pending: bool,
+    new_projectile: bool,
+    last_flight_submit: Option<Instant>,
     // Old-roster routes can still propose an unchanged pair. Validation checks all blockers.
     batch: Option<RouteBatch>,
 }
@@ -117,6 +182,8 @@ impl<'a> RouteSearch<'a> {
             reply,
             last_submitted: None,
             pending: false,
+            new_projectile: false,
+            last_flight_submit: None,
             batch: None,
         }
     }
@@ -133,11 +200,10 @@ impl<'a> RouteSearch<'a> {
         settings: TargetingSettings,
         snapshot: impl FnOnce() -> Option<(u64, Option<u64>, BotState)>,
     ) {
-        if self.pending
-            || self
-                .last_submitted
-                .is_some_and(|seen| seen.elapsed() < REFRESH_INTERVAL)
-        {
+        let prepare_routes = self
+            .last_submitted
+            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
+        if self.pending || !prepare_routes {
             return;
         }
         if self.pool.try_submit(|| {
@@ -153,6 +219,55 @@ impl<'a> RouteSearch<'a> {
             self.last_submitted = Some(Instant::now());
             self.pending = true;
         }
+    }
+
+    pub fn start_flights(
+        &mut self,
+        settings: TargetingSettings,
+        snapshot: impl FnOnce() -> Option<(u64, Option<u64>, BotState)>,
+    ) {
+        let periodic = self
+            .last_flight_submit
+            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
+        if !periodic && !self.new_projectile {
+            return;
+        }
+        let idle = &self.pool.flight_idle;
+        if idle
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let queued = snapshot().is_some_and(|(epoch, version, state)| {
+            version.is_some_and(|version| {
+                self.pool
+                    .flight_tasks
+                    .as_ref()
+                    .unwrap()
+                    .try_send(FlightWork {
+                        epoch,
+                        version,
+                        state,
+                        settings,
+                    })
+                    .is_ok()
+            })
+        });
+        if queued {
+            self.last_flight_submit = Some(Instant::now());
+            self.new_projectile = false;
+        } else {
+            idle.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn projectile_started(&mut self) {
+        self.new_projectile = true;
+    }
+
+    pub fn flight_paths(&self, epoch: u64, version: Option<u64>) -> Option<Arc<FlightPaths>> {
+        cached_flights(&self.pool.flights, epoch, version)
     }
 
     pub fn pending(&self) -> bool {
@@ -188,6 +303,18 @@ mod tests {
         let prepared = search.replies.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(prepared.belief_version, Some(7));
         assert!(!prepared.routes.is_empty());
+        search.projectile_started();
+        search.start_flights(TargetingSettings::default(), || {
+            Some((5, Some(7), state.clone()))
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while search.flight_paths(5, Some(7)).is_none() {
+            assert!(Instant::now() < deadline, "flight worker did not publish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(search.flight_paths(5, Some(8)).is_none());
+        assert!(search.flight_paths(6, Some(7)).is_none());
+        assert!(search.flight_paths(5, None).is_none());
         search.batch = Some(prepared);
         assert!(search.usable(&state, 5).is_some());
         assert!(search.usable(&state, 6).is_none());

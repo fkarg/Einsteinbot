@@ -9,7 +9,12 @@ use crate::estimator::ResidualCorrection;
 use crate::map::{PlanetMap, Vec2};
 use crate::protocol::Point;
 use crate::simulation::{
-    ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
+    ProjectilePath, ShotObservation, Termination, WorldParameters,
+    simulate_corrected_targeting_shot,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 /// Server steps per second (one path point per step) until measured from this connection's
@@ -18,6 +23,9 @@ pub const DEFAULT_STEP_RATE: f64 = 30.5;
 /// Shot slots per player on the server (`numShots`, default 16): the 17th shot of a player
 /// reuses the slot of its 16th-last one, which silently drops that shot if still in flight.
 pub const SHOT_SLOTS: u64 = 16;
+// A path stores 25 f64 positions per tick by default. Fall back for very long horizons
+// rather than retaining their entire history on the background worker.
+const MAX_CACHED_SAMPLES: usize = 256;
 /// Delay from a targeting decision to our shot's launch (commands, one server step).
 pub const FIRE_LATENCY_MS: f64 = 60.0;
 
@@ -71,6 +79,94 @@ pub fn kill_probability(flight_ticks: usize) -> f64 {
     }
 }
 
+/// Gravity integration depends on the launch, not on the receiving bot's clock
+/// or the server slot that currently holds the projectile.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FlightKey {
+    launch: [u32; 2],
+    angle: u64,
+    velocity: u64,
+}
+
+impl FlightKey {
+    fn of(shot: &InFlightShot) -> Option<Self> {
+        let launch = shot.launch.as_ref()?;
+        Some(Self {
+            launch: [launch.x.to_bits(), launch.y.to_bits()],
+            angle: shot.angle_degrees.to_bits(),
+            velocity: shot.velocity.to_bits(),
+        })
+    }
+}
+
+/// Exact paths for one physics publication, owned by the background worker.
+#[derive(Clone, Default)]
+pub(crate) struct FlightPaths {
+    paths: BTreeMap<FlightKey, Arc<ProjectilePath>>,
+}
+
+impl FlightPaths {
+    fn get(&self, shot: &InFlightShot) -> Option<&ProjectilePath> {
+        self.paths.get(&FlightKey::of(shot)?).map(Arc::as_ref)
+    }
+
+    /// Fill a short batch from the current launches, favouring the newest.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh(
+        &mut self,
+        shots: &[InFlightShot],
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        now_ms: i64,
+        step_rate: f64,
+        world: WorldParameters,
+        horizon_ticks: usize,
+        max_paths: usize,
+    ) {
+        let active: BTreeSet<_> = shots.iter().filter_map(FlightKey::of).collect();
+        self.paths.retain(|key, _| active.contains(key));
+        let ms_per_tick = 1000.0 / step_rate;
+        let mut built = 0;
+        for shot in shots.iter().rev() {
+            let (Some(launch), Some(begun_ms)) = (&shot.launch, shot.begun_ms) else {
+                continue;
+            };
+            let elapsed = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
+            let needed = (elapsed + horizon_ticks + 2).min(2000);
+            if self.get(shot).is_some_and(|path| path.covers(needed)) {
+                continue;
+            }
+            if needed > MAX_CACHED_SAMPLES {
+                continue;
+            }
+            let samples = (needed + (step_rate * 0.5).ceil() as usize).min(MAX_CACHED_SAMPLES);
+            if let Some(path) = ProjectilePath::integrate(
+                map,
+                correction,
+                &observation(shot, launch.clone()),
+                world,
+                samples,
+            ) {
+                self.paths
+                    .insert(FlightKey::of(shot).unwrap(), Arc::new(path));
+            }
+            built += 1;
+            if built == max_paths {
+                break;
+            }
+        }
+    }
+}
+
+fn observation(shot: &InFlightShot, launch: Point) -> ShotObservation {
+    ShotObservation {
+        player_id: shot.player_id,
+        angle_degrees: shot.angle_degrees,
+        velocity: shot.velocity,
+        points: vec![launch],
+    }
+}
+
 /// Predict whom each in-flight shot kills, for impacts still in the future at `now_ms`.
 /// Shots with an unknown launch or begin time are skipped (they cannot be placed). Players are
 /// the latest known positions; a collision the map predicts for the past did not happen, so
@@ -87,6 +183,33 @@ pub fn predict_kills(
     horizon_ticks: usize,
     player_radius: f64,
 ) -> Vec<PredictedKill> {
+    predict_kills_with_paths(
+        map,
+        correction,
+        shots,
+        players,
+        now_ms,
+        step_rate,
+        world,
+        horizon_ticks,
+        player_radius,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_kills_with_paths(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    shots: &[InFlightShot],
+    players: &[(u32, Vec2)],
+    now_ms: i64,
+    step_rate: f64,
+    world: WorldParameters,
+    horizon_ticks: usize,
+    player_radius: f64,
+    paths: Option<&FlightPaths>,
+) -> Vec<PredictedKill> {
     let ms_per_tick = 1000.0 / step_rate;
     shots
         .iter()
@@ -94,31 +217,36 @@ pub fn predict_kills(
             let launch = shot.launch.clone()?;
             let begun_ms = shot.begun_ms?;
             let elapsed_ticks = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
-            let observation = ShotObservation {
-                player_id: shot.player_id,
-                angle_degrees: shot.angle_degrees,
-                velocity: shot.velocity,
-                points: vec![launch],
-            };
+            let max_samples = (elapsed_ticks + horizon_ticks + 2).min(2000);
+            let cached = paths
+                .and_then(|paths| paths.get(shot))
+                .filter(|path| path.covers(max_samples));
             // A collision on the part of the path already flown cannot have happened (the shot
             // is still in flight): the player arrived there later, e.g. respawned. Drop that
             // player and simulate again, a few times at most.
             let mut players = players.to_vec();
             for _ in 0..3 {
-                let trajectory = simulate_corrected_targeting_shot(
-                    map,
-                    correction,
-                    &observation,
-                    world,
-                    (elapsed_ticks + horizon_ticks + 2).min(2000),
-                    &players,
-                    player_radius,
-                )
-                .ok()?;
-                let Termination::PlayerCollision(victim) = trajectory.termination else {
-                    return None;
+                let (victim, flight_ticks) = match cached {
+                    Some(path) => {
+                        path.first_hit(shot.player_id, &players, player_radius, max_samples)?
+                    }
+                    None => {
+                        let trajectory = simulate_corrected_targeting_shot(
+                            map,
+                            correction,
+                            &observation(shot, launch.clone()),
+                            world,
+                            max_samples,
+                            &players,
+                            player_radius,
+                        )
+                        .ok()?;
+                        let Termination::PlayerCollision(victim) = trajectory.termination else {
+                            return None;
+                        };
+                        (victim, trajectory.points.len() - 1)
+                    }
                 };
-                let flight_ticks = trajectory.points.len() - 1;
                 let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
                 if impact_ms > now_ms as f64 {
                     return Some(PredictedKill {
@@ -194,6 +322,65 @@ mod tests {
             begun_ms,
             ordinal: 1,
         }
+    }
+
+    #[test]
+    fn cached_paths_match_fresh_prediction_across_clocks_rosters_and_missing_shots() {
+        let map = PlanetMap { planets: vec![] };
+        let world = WorldParameters::default();
+        let mut shots = vec![straight_shot(Some(0))];
+        let mut paths = FlightPaths::default();
+        paths.refresh(&shots, &map, None, 0, 30.0, world, 70, 4);
+        assert!(paths.get(&shots[0]).unwrap().covers(70));
+        // The same launch announced on a different connection has a different
+        // clock and slot counter, but can reuse the physical trajectory.
+        let mut same_launch = shots[0].clone();
+        same_launch.begun_ms = Some(18);
+        same_launch.ordinal = 41;
+        assert!(paths.get(&same_launch).is_some());
+        let mut newer = straight_shot(Some(50));
+        newer.ordinal = 2;
+        newer.velocity = 12.0;
+        shots.push(newer);
+        let src = (1, Vec2::new(100.0, 100.0));
+        let moved = (1, Vec2::new(205.0, 104.0));
+        let near = (3, Vec2::new(150.0, 100.0));
+        let far = (2, Vec2::new(300.0, 100.0));
+        for players in [[src, near, far], [near, moved, far], [far, moved, near]] {
+            for (now, rate, horizon) in [
+                (0, 30.0, 3),
+                (200, 30.0, 40),
+                (300, 30.0, 40),
+                (1_500, 60.0, 97),
+            ] {
+                let predict = |paths| {
+                    predict_kills_with_paths(
+                        &map, None, &shots, &players, now, rate, world, horizon, 4.0, paths,
+                    )
+                };
+                assert_eq!(
+                    predict(Some(&paths)),
+                    predict(None),
+                    "{players:?} {now} {rate}"
+                );
+            }
+        }
+        let race = predict_kills_with_paths(
+            &map,
+            None,
+            &shots,
+            &[src, near, far],
+            300,
+            30.0,
+            world,
+            40,
+            4.0,
+            Some(&paths),
+        );
+        assert_eq!(
+            race.iter().map(|shot| shot.victim).collect::<Vec<_>>(),
+            [2, 2]
+        );
     }
 
     #[test]

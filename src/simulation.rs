@@ -65,6 +65,14 @@ pub struct PredictedTrajectory {
     pub termination: Termination,
 }
 
+/// Exact substep positions through the first planet or world exit. Player
+/// positions are deliberately absent, so respawns need no new integration.
+pub(crate) struct ProjectilePath {
+    positions: Vec<Vec2>,
+    substeps_per_tick: usize,
+    terminated: bool,
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TARGETING_SUBSTEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -139,18 +147,11 @@ fn simulate_shot_with_players(
     players: &[(u32, Vec2)],
     player_radius: f64,
 ) -> Result<PredictedTrajectory, String> {
-    if shot.points.is_empty() {
-        return Err("shot observation has no launch position".to_owned());
-    }
     if world.substeps_per_tick == 0 {
         return Err("substeps per tick must be nonzero".to_owned());
     }
 
-    let start = &shot.points[0];
-    let mut position = Vec2::new(f64::from(start.x), f64::from(start.y));
-    let angle = shot.angle_degrees.to_radians();
-    let mut velocity = Vec2::new(shot.velocity * angle.cos(), -shot.velocity * angle.sin());
-    let (mut acceleration, _) = field::<false>(map, correction, position)?;
+    let (mut position, mut velocity, mut acceleration) = launch_state(map, correction, shot)?;
     let mut points = vec![Point {
         x: position.x as f32,
         y: position.y as f32,
@@ -179,27 +180,21 @@ fn simulate_shot_with_players(
                 });
             }
 
-            for (player_id, player_position) in players {
-                let distance_squared = (position.x - player_position.x).powi(2)
-                    + (position.y - player_position.y).powi(2);
-                if left_source && distance_squared <= player_radius * player_radius {
-                    points.push(to_point(position));
-                    return Ok(PredictedTrajectory {
-                        points,
-                        termination: Termination::PlayerCollision(*player_id),
-                    });
-                }
-                if *player_id == shot.player_id && distance_squared > (player_radius + 1.0).powi(2)
-                {
-                    left_source = true;
-                }
+            if let Some(player) = player_collision(
+                position,
+                players,
+                shot.player_id,
+                player_radius,
+                &mut left_source,
+            ) {
+                points.push(to_point(position));
+                return Ok(PredictedTrajectory {
+                    points,
+                    termination: Termination::PlayerCollision(player),
+                });
             }
 
-            if position.x < -world.margin
-                || position.x > world.battlefield_width + world.margin
-                || position.y < -world.margin
-                || position.y > world.battlefield_height + world.margin
-            {
+            if outside_world(position, world) {
                 points.push(to_point(position));
                 return Ok(PredictedTrajectory {
                     points,
@@ -215,6 +210,119 @@ fn simulate_shot_with_players(
         points,
         termination: Termination::SampleLimit,
     })
+}
+
+fn launch_state(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    shot: &ShotObservation,
+) -> Result<(Vec2, Vec2, Vec2), String> {
+    let start = shot
+        .points
+        .first()
+        .ok_or("shot observation has no launch position")?;
+    let position = Vec2::new(f64::from(start.x), f64::from(start.y));
+    let angle = shot.angle_degrees.to_radians();
+    let velocity = Vec2::new(shot.velocity * angle.cos(), -shot.velocity * angle.sin());
+    let (acceleration, _) = field::<false>(map, correction, position)?;
+    Ok((position, velocity, acceleration))
+}
+
+fn player_collision(
+    position: Vec2,
+    players: &[(u32, Vec2)],
+    source: u32,
+    radius: f64,
+    left_source: &mut bool,
+) -> Option<u32> {
+    for (player_id, player_position) in players {
+        let distance_squared =
+            (position.x - player_position.x).powi(2) + (position.y - player_position.y).powi(2);
+        if *left_source && distance_squared <= radius * radius {
+            return Some(*player_id);
+        }
+        if *player_id == source && distance_squared > (radius + 1.0).powi(2) {
+            *left_source = true;
+        }
+    }
+    None
+}
+
+fn outside_world(position: Vec2, world: WorldParameters) -> bool {
+    position.x < -world.margin
+        || position.x > world.battlefield_width + world.margin
+        || position.y < -world.margin
+        || position.y > world.battlefield_height + world.margin
+}
+
+impl ProjectilePath {
+    pub(crate) fn integrate(
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        shot: &ShotObservation,
+        world: WorldParameters,
+        samples: usize,
+    ) -> Option<Self> {
+        if world.substeps_per_tick == 0 {
+            return None;
+        }
+        let (mut position, mut velocity, mut acceleration) =
+            launch_state(map, correction, shot).ok()?;
+        let mut path = Self {
+            positions: Vec::new(),
+            substeps_per_tick: world.substeps_per_tick,
+            terminated: false,
+        };
+        for _ in 0..path.substeps(samples) {
+            let planet = integrate_substep::<true>(
+                map,
+                correction,
+                &mut position,
+                &mut velocity,
+                &mut acceleration,
+                world.substeps_per_tick,
+            )
+            .ok()?;
+            if planet.is_some() {
+                // The reference simulator gives planet collision precedence.
+                path.terminated = true;
+                break;
+            }
+            path.positions.push(position);
+            if outside_world(position, world) {
+                // The exit point itself can still hit a player.
+                path.terminated = true;
+                break;
+            }
+        }
+        Some(path)
+    }
+
+    fn substeps(&self, samples: usize) -> usize {
+        samples.saturating_sub(1) * self.substeps_per_tick
+    }
+
+    pub(crate) fn covers(&self, samples: usize) -> bool {
+        self.terminated || self.positions.len() >= self.substeps(samples)
+    }
+
+    pub(crate) fn first_hit(
+        &self,
+        source: u32,
+        players: &[(u32, Vec2)],
+        radius: f64,
+        samples: usize,
+    ) -> Option<(u32, usize)> {
+        let mut left_source = false;
+        self.positions
+            .iter()
+            .take(self.substeps(samples))
+            .enumerate()
+            .find_map(|(index, &position)| {
+                let victim = player_collision(position, players, source, radius, &mut left_source)?;
+                Some((victim, index / self.substeps_per_tick + 1))
+            })
+    }
 }
 
 /// Simulate full-tick samples without collision stops, for a fixed-dimensional fit residual.
@@ -385,6 +493,49 @@ fn integrate_substep<const CHECK_COLLISION: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_substeps_keep_player_at_world_exit_but_hide_player_at_planet() {
+        let world = WorldParameters {
+            battlefield_width: 200.0,
+            margin: 0.0,
+            substeps_per_tick: 1,
+            ..WorldParameters::default()
+        };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.0,
+            velocity: 10.0,
+            points: vec![Point { x: 100.0, y: 100.0 }],
+        };
+        let flat = PlanetMap { planets: vec![] };
+        let planet = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 150.25,
+                y: 100.0,
+                radius: 5.0,
+                mass: 1.0,
+            }],
+        };
+        for (map, target, expected) in [
+            (&flat, Vec2::new(210.0, 100.0), Some((2, 11))),
+            (&planet, Vec2::new(150.0, 100.0), None),
+        ] {
+            let players = [(1, Vec2::new(100.0, 100.0)), (2, target)];
+            let path = ProjectilePath::integrate(map, None, &shot, world, 25).unwrap();
+            assert!(path.covers(25));
+            assert_eq!(path.first_hit(1, &players, 4.0, 25), expected);
+            let fresh = simulate_targeting_shot(map, &shot, world, 25, &players, 4.0).unwrap();
+            match expected {
+                Some((victim, ticks)) => {
+                    assert_eq!(fresh.termination, Termination::PlayerCollision(victim));
+                    assert_eq!(fresh.points.len() - 1, ticks);
+                    assert!(path.first_hit(1, &players, 4.0, ticks).is_none());
+                }
+                None => assert_eq!(fresh.termination, Termination::PlanetCollision(0)),
+            }
+        }
+    }
 
     #[test]
     fn targeting_stops_at_first_player_after_leaving_source() {

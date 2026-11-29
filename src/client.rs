@@ -10,6 +10,7 @@ use crate::dummy::commands_for_energy;
 use crate::estimator::{Settings, UpdateReport};
 use crate::event_store::{CaptureMetadata, ClosedCapture, EventLog};
 use crate::game_stats::{self, Activity, SessionTally};
+use crate::in_flight::FlightPaths;
 use crate::live_map::{LiveMap, MapProgress, TargetBoost};
 use crate::map::PlanetMap;
 use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChangeDetector};
@@ -476,6 +477,12 @@ fn run_session(
                     }
                     let now_ms = now_unix_ms()?;
                     let boundary = map_change.observe(&event);
+                    if canonical
+                        && matches!(event, ServerEvent::ShotBegin { .. })
+                        && let Some(routes) = &mut routes
+                    {
+                        routes.projectile_started();
+                    }
                     if routes.is_some() {
                         match event {
                             ServerEvent::GameMode { .. } | ServerEvent::OwnEnergy { .. } => {}
@@ -827,6 +834,11 @@ fn run_session(
                                 hints: batch
                                     .filter(|_| !pending.full_search_only)
                                     .map(|batch| Arc::clone(&batch.routes)),
+                                flight_paths: matching_map
+                                    .then(|| {
+                                        search.flight_paths(progress.epoch, progress.belief_version)
+                                    })
+                                    .flatten(),
                                 belief_version: batch.and_then(|batch| batch.belief_version),
                                 age_ms: batch.map(|batch| batch.ready_at.elapsed().as_millis()),
                                 search_us: batch.map(|batch| batch.search_time.as_micros()),
@@ -865,7 +877,7 @@ fn run_session(
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
             && bot_state.player_positions().len() > 1
         {
-            routes.start(targeting_settings, || {
+            let snapshot = || {
                 let (_, (progress, belief, _)) = map_feed.snapshot_when(|progress, belief| {
                     (progress.matches_boundary(local_boundary.as_deref())
                         && belief.and_then(|b| b.paths_fitted).is_some_and(|n| n >= 96))
@@ -873,8 +885,13 @@ fn run_session(
                 })?;
                 let mut state = bot_state.snapshot_for_aim();
                 state.set_map_belief(belief);
+                state.set_clock_ms(now_ms);
                 Some((progress.epoch, progress.belief_version, state))
-            });
+            };
+            routes.start(targeting_settings, snapshot);
+            if canonical {
+                routes.start_flights(targeting_settings, snapshot);
+            }
         }
 
         planner
@@ -1051,6 +1068,7 @@ struct RouteInput {
     state: &'static str,
     refresh_pending: bool,
     hints: Option<Arc<[PreparedRoute]>>,
+    flight_paths: Option<Arc<FlightPaths>>,
     belief_version: Option<u64>,
     age_ms: Option<u128>,
     search_us: Option<u128>,
@@ -1115,10 +1133,14 @@ impl TargetWorker {
         let thread = std::thread::Builder::new()
             .name("target-session".into())
             .spawn(move || {
-                while let Ok((job, running)) = jobs.recv() {
+                while let Ok((mut job, running)) = jobs.recv() {
                     let started = Instant::now();
                     let mut queue_delay = Duration::ZERO;
                     let mut route_verification_us = None;
+                    let flight_paths = job
+                        .route_input
+                        .as_mut()
+                        .and_then(|routes| routes.flight_paths.take());
                     let verified = job
                         .route_input
                         .as_ref()
@@ -1126,7 +1148,12 @@ impl TargetWorker {
                         .filter(|hints| !hints.is_empty() && running.load(Ordering::Relaxed))
                         .and_then(|hints| {
                             let started = Instant::now();
-                            let result = policy.verify_routes(&job.state, job.energy, hints);
+                            let result = policy.verify_routes(
+                                &job.state,
+                                job.energy,
+                                hints,
+                                flight_paths.as_deref(),
+                            );
                             route_verification_us = Some(started.elapsed().as_micros());
                             result
                         });
@@ -1464,13 +1491,17 @@ fn send_shot(
 ) -> ClientResult<bool> {
     match planner.shot(velocity, angle, priority, Instant::now())? {
         Some(commands) => {
+            let mut wire = String::with_capacity(32);
             for command in commands {
                 let line = command.wire_line()?;
                 if let Some(log) = &log {
                     log.event(now_unix_ms()?, Some(name), RecordedEvent::Outbound(command))?;
                 }
-                stream.write_all(line.as_bytes())?;
+                wire.push_str(&line);
             }
+            // The referee must receive both lines before it can launch. A separate
+            // small write for the angle can wait behind the velocity's TCP ACK.
+            stream.write_all(wire.as_bytes())?;
             Ok(true)
         }
         None => {
