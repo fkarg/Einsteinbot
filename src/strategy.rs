@@ -2096,6 +2096,72 @@ mod tests {
         assert!((state.step_rate() - 30.0).abs() < 1e-9);
     }
 
+    #[test]
+    fn own_death_bursts_overwrite_the_oldest_slots_across_respawns() {
+        let mut state = flat_field_state();
+        for angle in 0..16 {
+            begin(&mut state, 1, f64::from(angle), 8.0, i64::from(angle));
+        }
+        // A completed shot leaves a hole, but its launch still counts in the ring.
+        state.observe_at(
+            &ServerEvent::ShotFin {
+                player_id: 1,
+                angle: 13.0,
+                velocity: 8.0,
+                points: vec![Point { x: 100.0, y: 100.0 }],
+            },
+            20,
+        );
+        begin(&mut state, 2, 180.0, 20.0, 30);
+        begin(&mut state, 2, 190.0, 20.0, 40);
+        begin(&mut state, 2, 195.0, 20.0, 50);
+
+        for (death, expected) in [(0, &[10.0, 11.0, 12.0, 14.0, 15.0][..]), (1, &[][..])] {
+            let before = state.player_positions()[&1].clone();
+            let now = 1_000 + i64::from(death) * 500;
+            state.observe_at(
+                &ServerEvent::ShotFin {
+                    player_id: 2,
+                    angle: 180.0 + f64::from(death) * 10.0,
+                    velocity: 20.0,
+                    points: vec![Point { x: 500.0, y: 100.0 }, before.clone()],
+                },
+                now,
+            );
+            for debris in 0..10 {
+                begin(
+                    &mut state,
+                    1,
+                    f64::from(death * 10 + debris) + 0.125,
+                    3.0,
+                    now,
+                );
+            }
+            state.observe_at(
+                &ServerEvent::PlayerPosition {
+                    player_id: 1,
+                    x: before.x,
+                    y: before.y + 220.0,
+                },
+                now,
+            );
+            let mut live_own_deliberate: Vec<_> = state
+                .in_flight
+                .iter()
+                .filter(|shot| shot.player_id == 1 && shot.velocity == 8.0)
+                .map(|shot| shot.angle_degrees)
+                .collect();
+            live_own_deliberate.sort_by(f64::total_cmp);
+            assert_eq!(live_own_deliberate, expected);
+            assert!(
+                state
+                    .in_flight
+                    .iter()
+                    .any(|shot| shot.player_id == 2 && shot.angle_degrees == 195.0)
+            );
+        }
+    }
+
     /// Own player 1 at (100, 100), opponents 2 at (500, 100) and 3 at (100, 400), flat field.
     fn two_target_state() -> BotState {
         let mut state = flat_field_state();
