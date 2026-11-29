@@ -81,6 +81,7 @@ db_path = "einsteinbot.sqlite3"
 dummy = false
 targeting = true
 oracle_map_for_policy = false
+staged_map_wait = false
 clients = 1
 # planets = 24   # known planet count of the server's maps; omit to estimate
 # learn_planets = true   # learn the count over the session (from planets when given)
@@ -102,6 +103,7 @@ cargo run -- --config einsteinbot.toml
 | dummy | `--dummy`, `--no-dummy` | `EINSTEINBOT_DUMMY` | off |
 | targeting | `--target`, `--no-target` | `EINSTEINBOT_TARGETING` | on |
 | oracle map | `--oracle-map`, `--no-oracle-map` | `EINSTEINBOT_ORACLE_MAP` | off |
+| staged map wait | `--staged-map-wait`, `--no-staged-map-wait` | `EINSTEINBOT_STAGED_MAP_WAIT` | off |
 | clients | `--clients N` | `EINSTEINBOT_CLIENTS` | 1 |
 | planet count | `--planets N` | `EINSTEINBOT_PLANETS` | estimated |
 | learn planet count | `--learn-planets` | `EINSTEINBOT_LEARN_PLANETS` | off |
@@ -209,6 +211,7 @@ The database stores one capture per map. Each event gets a sequence number (per 
 |---|---|
 | `session.id` | shared by all captures of one invocation |
 | `session.map_index` | map number in the run; 0 is the map in progress when the bot connected |
+| `staged_map_wait` | whether the experimental map wait policy was enabled for the session |
 | `initial_state.events` | count of known-state events a capture starts with at a map change (game mode, each bot's `own_id`, the new map's player positions received up to the boundary); the new map's `Planets`, when disclosed, follows |
 | `initial_state.energies` | the bots' latest energies at the boundary |
 | `map.started_by` | `connect` or `boundary`, with `boundary_source` |
@@ -242,6 +245,7 @@ The `diagnostics` table records each targeting decision with the same per-captur
 
 - energy, the bot's player and shot history, spatial coverage;
 - the complete map belief and covariance used, whether a fit was pending, search duration;
+- the map wait policy (`map_wait_policy`), its applied tier (`map_wait_tier`), elapsed `map_wait_ms` and `map_belief_version`, which numbers online publications within each `map_epoch`;
 - the selected choice (with its `flight_ticks`, `victim_doom` and the victim's inferred `victim_energy`), or null when the policy waits;
 - `decision`: why it waits when the choice is null (`wait_reason`: `low_energy`, `all_hits_doomed`, `no_target`, `no_candidate`, `cancelled`), the candidate and predicted-hit counts, the five best predicted hits before doomed ones are skipped (`top_hits`: shot, victim, flight ticks, miss distance, ranking score, doom chance, victim energy, and the in-flight shots predicted to kill that victim first with their predicted impact time and chance), the chance that an in-flight shot kills us within 1.5 s (`own_doom`), and the estimated playing time left in the round (`round_time_left_ms`, null until a full map was observed).
 
@@ -359,7 +363,7 @@ Measured and left out (P24 replays; game state held still while the bot waits):
 - Targeting workers share a bounded CPU pool. The opening split reserves one logical CPU by count for I/O, gives about a third of the compute budget to targeting and caps targeting at one more worker than the client count. With ten logical CPUs, that is 7 estimator and 2 targeting workers for one client, or 6 estimator and 3 targeting workers for four or eight.
 - The estimator can lend one worker after 15 seconds and 48 fitted paths, if the oldest queued path is younger than 250 ms, at most four are pending, and at least two aims waited 10 ms for a pool slot in the last three seconds. It reclaims the worker if more than eight paths wait, the oldest wait reaches 500 ms, aim activity stops, or the map resets. A handoff briefly pauses new aim admission while existing searches finish. After reclaiming a worker, it waits at least three seconds before lending again. The estimator changes the split between work calls. Small allocations and oracle mode use fixed splits.
 - The estimator can process up to eight already queued events in arrival order and publish once for that batch. Each path still gets its own noise update and local refit. Recorded decisions include `aim_queue_delay_ms` and the capture records rejected results as `target_discarded`.
-- Before each decision a bot waits for submitted map work to finish and the map to be quiet for 300 ms, but at most 500 ms. Then it aims with the latest published belief (`map_wait_fallback=true` in the decision diagnostics when the wait timed out).
+- By default a bot waits for submitted map work to finish and for 300 ms of map quiet, with a 500 ms deadline. With `--staged-map-wait`, the latest published belief sets that deadline. The standard wait applies below 96 fitted paths, the deadline drops to 150 ms at 96–191, and the bot skips map waiting at 192 or more. The same snapshot supplies the map for the aim. These thresholds control timing. Map accuracy still depends on which routes the estimator has seen. `map_wait_fallback` marks a deadline reached before the map was quiet and caught up. `map_wait_ms` measures the pending request's age at dispatch. It can include socket processing, time behind an active aim, and time spent in an earlier tier.
 - The bot keeps firing with the latest published belief while fitting proceeds, using a flat field before the first fit. A map reset clears the old belief.
 - `map_updating=true` in `TargetChoice` means the shot used a belief that may lag behind the most recent observations.
 - `TargetChoice` logs also include covariance availability, covered fraction, and whether a known contact is near the predicted route.

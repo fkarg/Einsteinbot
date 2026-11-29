@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub dummy: bool,
     pub targeting: bool,
     pub oracle_map_for_policy: bool,
+    /// Use the experimental fitted-path tiers for targeting's map wait.
+    pub staged_map_wait: bool,
     pub clients: usize,
     pub db_path: PathBuf,
     /// The known total planet count of the server's maps (its `planets` setting, 1-64), used as
@@ -48,6 +50,7 @@ struct CliOptions {
     dummy: Option<bool>,
     targeting: Option<bool>,
     oracle_map_for_policy: Option<bool>,
+    staged_map_wait: Option<bool>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -67,6 +70,7 @@ struct FileOptions {
     dummy: Option<bool>,
     targeting: Option<bool>,
     oracle_map_for_policy: Option<bool>,
+    staged_map_wait: Option<bool>,
     clients: Option<usize>,
     db_path: Option<PathBuf>,
     planets: Option<usize>,
@@ -85,6 +89,7 @@ struct EnvOptions {
     dummy: Option<String>,
     targeting: Option<String>,
     oracle_map_for_policy: Option<String>,
+    staged_map_wait: Option<String>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -136,6 +141,7 @@ impl EnvOptions {
             dummy: get("EINSTEINBOT_DUMMY"),
             targeting: get("EINSTEINBOT_TARGETING"),
             oracle_map_for_policy: get("EINSTEINBOT_ORACLE_MAP"),
+            staged_map_wait: get("EINSTEINBOT_STAGED_MAP_WAIT"),
             clients: get("EINSTEINBOT_CLIENTS"),
             db_path: get("EINSTEINBOT_DB_PATH").map(PathBuf::from),
             planets: get("EINSTEINBOT_PLANETS"),
@@ -257,6 +263,13 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         } else {
             file.oracle_map_for_policy.unwrap_or(false)
         },
+        staged_map_wait: if let Some(staged) = cli.staged_map_wait {
+            staged
+        } else if let Some(value) = env.staged_map_wait {
+            parse_bool(&value, "EINSTEINBOT_STAGED_MAP_WAIT")?
+        } else {
+            file.staged_map_wait.unwrap_or(false)
+        },
         clients,
         db_path: cli
             .db_path
@@ -317,6 +330,8 @@ where
             "--no-target" => options.targeting = Some(false),
             "--oracle-map" => options.oracle_map_for_policy = Some(true),
             "--no-oracle-map" => options.oracle_map_for_policy = Some(false),
+            "--staged-map-wait" => options.staged_map_wait = Some(true),
+            "--no-staged-map-wait" => options.staged_map_wait = Some(false),
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
             "--planets" => options.planets = Some(value(&mut args, &arg)?),
             "--learn-planets" => options.learn_planets = Some(true),
@@ -388,6 +403,8 @@ fn help_text() -> &'static str {
        --no-target         Disable targeting (observe only)\n\
        --oracle-map        Allow local Planets events to drive targeting\n\
        --no-oracle-map     Ignore Planets events for targeting (default)\n\
+       --staged-map-wait   Experimentally shorten targeting waits as paths are fitted\n\
+       --no-staged-map-wait  Use the standard targeting wait (default)\n\
        --clients N         Run N local bot connections (default: 1, max: 16)\n\
        --db-path PATH      SQLite file (default: einsteinbot.sqlite3)\n\
        --planets N         Known planet count of the server's maps (fixed; default: estimated)\n\
@@ -398,7 +415,7 @@ fn help_text() -> &'static str {
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _STAGED_MAP_WAIT, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
 }
 
 #[cfg(test)]
@@ -583,6 +600,33 @@ mod tests {
         let config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
         assert!(config.targeting);
         assert!(config.oracle_map_for_policy);
+    }
+
+    #[test]
+    fn staged_map_wait_is_opt_in_with_normal_configuration_precedence() {
+        let resolve_with = |args: &[&str], env: Option<&str>, file: &str| {
+            let ParsedCli::Options(cli) = parse_args(args.iter().map(|a| a.to_string())).unwrap()
+            else {
+                panic!("expected parsed options");
+            };
+            let env = EnvOptions {
+                staged_map_wait: env.map(str::to_owned),
+                ..EnvOptions::default()
+            };
+            resolve(cli, env, toml::from_str(file).unwrap())
+                .unwrap()
+                .staged_map_wait
+        };
+        assert!(!resolve_with(&[], None, ""));
+        assert!(resolve_with(&[], None, "staged_map_wait = true\n"));
+        assert!(resolve_with(&[], Some("yes"), "staged_map_wait = false\n"));
+        assert!(!resolve_with(&[], Some("no"), "staged_map_wait = true\n"));
+        assert!(resolve_with(&["--staged-map-wait"], Some("false"), ""));
+        assert!(!resolve_with(
+            &["--no-staged-map-wait"],
+            Some("true"),
+            "staged_map_wait = true\n",
+        ));
     }
 
     #[test]

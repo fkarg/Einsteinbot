@@ -35,6 +35,7 @@ struct Published {
     submitted: u64,
     processed: u64,
     belief: Option<MapBelief>,
+    belief_version: u64,
     /// Work and timings of the estimator update that published `belief` (`None` when the fit
     /// function does not report, as in tests).
     report: Option<UpdateReport>,
@@ -70,6 +71,7 @@ impl Published {
         record.report = report.clone();
         record.summary = Some(estimator.summary());
         self.belief = Some(belief);
+        self.belief_version += 1;
         self.report = report;
     }
 }
@@ -209,7 +211,10 @@ pub(crate) struct MapProgress {
     pub processed: u64,
     pub pending: usize,
     pub pending_paths: usize,
+    pub belief_version: Option<u64>,
 }
+
+pub(crate) type MapSnapshot = (MapProgress, Option<MapBelief>, Option<UpdateReport>);
 
 /// The current map epoch at a glance (`LiveMap::status`).
 #[derive(Clone, Debug, Default)]
@@ -511,6 +516,7 @@ impl LiveMap {
         state.submitted = 0;
         state.processed = 0;
         state.belief = None;
+        state.belief_version = 0;
         state.report = None;
         state.pending = 0;
         state.pending_path_arrivals.clear();
@@ -597,12 +603,24 @@ impl LiveMap {
         (state.pending > 0, state.belief.clone())
     }
 
-    /// Progress, the latest belief and the report of the update that published it, under one lock.
-    pub(crate) fn snapshot_with_progress(
+    /// Test dispatch readiness against the same publication that will be used for aiming.
+    /// Clone the belief and report only if the caller will dispatch.
+    pub(crate) fn snapshot_when<T>(
         &self,
-    ) -> (MapProgress, Option<MapBelief>, Option<UpdateReport>) {
+        ready: impl FnOnce(MapProgress, Option<&MapBelief>) -> Option<T>,
+    ) -> Option<(T, MapSnapshot)> {
         let state = self.published.lock().unwrap();
-        (state.progress(), state.belief.clone(), state.report.clone())
+        let progress = state.progress();
+        let dispatch = ready(progress, state.belief.as_ref())?;
+        Some((
+            dispatch,
+            (progress, state.belief.clone(), state.report.clone()),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_with_progress(&self) -> MapSnapshot {
+        self.snapshot_when(|_, _| Some(())).unwrap().1
     }
 
     pub(crate) fn progress(&self) -> MapProgress {
@@ -618,6 +636,7 @@ impl Published {
             processed: self.processed,
             pending: self.pending,
             pending_paths: self.pending_path_arrivals.len(),
+            belief_version: self.belief.as_ref().map(|_| self.belief_version),
         }
     }
 }
@@ -882,6 +901,7 @@ mod tests {
                 processed: 0,
                 pending: 2,
                 pending_paths: 0,
+                belief_version: None,
             }
         );
         release_tx.send(()).unwrap();
@@ -891,6 +911,14 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(feed.progress().pending, 0);
+        let (checked, (progress, belief, _)) = feed
+            .snapshot_when(|progress, _| Some(progress.belief_version))
+            .unwrap();
+        assert!(belief.is_some());
+        assert_eq!(checked, Some(2));
+        assert_eq!(progress.belief_version, checked);
+        feed.reset();
+        assert_eq!(feed.progress().belief_version, None);
         drop(feed);
         worker.join().unwrap();
     }

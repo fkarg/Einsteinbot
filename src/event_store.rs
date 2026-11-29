@@ -234,12 +234,22 @@ impl EventLog {
     /// progress at connect; `start_next_map` closes it at each map boundary and opens the next.
     /// All captures of one recording share `session.id` and number maps in `session.map_index`.
     pub fn create_session(path: impl AsRef<Path>, metadata: &CaptureMetadata) -> StoreResult<Self> {
+        Self::create_session_with_wait_policy(path, metadata, false)
+    }
+
+    pub(crate) fn create_session_with_wait_policy(
+        path: impl AsRef<Path>,
+        metadata: &CaptureMetadata,
+        staged_map_wait: bool,
+    ) -> StoreResult<Self> {
         let mut log = Self::create_inner(path, metadata, None)?;
-        let base_metadata: serde_json::Value = serde_json::from_str(&log.connection.query_row(
-            "SELECT metadata_json FROM captures WHERE id = ?1",
-            [log.capture_id],
-            |row| row.get::<_, String>(0),
-        )?)?;
+        let mut base_metadata: serde_json::Value =
+            serde_json::from_str(&log.connection.query_row(
+                "SELECT metadata_json FROM captures WHERE id = ?1",
+                [log.capture_id],
+                |row| row.get::<_, String>(0),
+            )?)?;
+        base_metadata["staged_map_wait"] = serde_json::Value::Bool(staged_map_wait);
         let mut session = Session {
             base_metadata,
             metadata: serde_json::Value::Null,
@@ -1179,7 +1189,8 @@ mod tests {
             client_name: "Einstein,Curie".to_owned(),
             protocol_version: 8,
         };
-        let mut log = EventLog::create_session(":memory:", &metadata).unwrap();
+        let mut log =
+            EventLog::create_session_with_wait_policy(":memory:", &metadata, true).unwrap();
         let first = log.capture_id();
         let inbound = RecordedEvent::Inbound;
         log.append_for_bot(
@@ -1287,6 +1298,8 @@ mod tests {
         );
         let old = metadata_of(&log, first).unwrap();
         let new = metadata_of(&log, second).unwrap();
+        assert_eq!(old["staged_map_wait"], true);
+        assert_eq!(new["staged_map_wait"], true);
         assert_eq!(old["session"]["id"], new["session"]["id"]);
         assert_eq!(
             (

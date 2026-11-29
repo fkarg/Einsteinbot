@@ -54,17 +54,20 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         names.join(", ")
     );
     let event_log = if config.record {
-        Some(Arc::new(Mutex::new(EventLog::create_session(
-            &config.db_path,
-            &CaptureMetadata {
-                started_at_unix_ms: now_unix_ms()?,
-                process_id: std::process::id(),
-                host: config.host.clone(),
-                port: config.port,
-                client_name: names.join(","),
-                protocol_version: PROTOCOL_VERSION,
-            },
-        )?)))
+        Some(Arc::new(Mutex::new(
+            EventLog::create_session_with_wait_policy(
+                &config.db_path,
+                &CaptureMetadata {
+                    started_at_unix_ms: now_unix_ms()?,
+                    process_id: std::process::id(),
+                    host: config.host.clone(),
+                    port: config.port,
+                    client_name: names.join(","),
+                    protocol_version: PROTOCOL_VERSION,
+                },
+                config.staged_map_wait,
+            )?,
+        )))
     } else {
         None
     };
@@ -320,6 +323,7 @@ fn run_worker(
         config.dummy,
         config.targeting,
         config.oracle_map_for_policy,
+        config.staged_map_wait,
         config.targeting_settings,
         running,
         event_log,
@@ -336,6 +340,7 @@ fn run_session(
     dummy: bool,
     targeting: bool,
     oracle_map_for_policy: bool,
+    staged_map_wait: bool,
     mut targeting_settings: TargetingSettings,
     running: &AtomicBool,
     event_log: Option<Arc<Mutex<EventLog>>>,
@@ -635,6 +640,8 @@ fn run_session(
                                 "reason": reason,
                                 "aim_queue_delay_ms": result.queue_delay.as_millis(),
                                 "search_duration_ms": result.search_duration_ms,
+                                "map_wait_tier": result.job.wait_tier,
+                                "map_wait_ms": result.job.wait_ms,
                             }),
                         )?;
                     }
@@ -658,18 +665,28 @@ fn run_session(
             if !aim.busy() && !board.active() {
                 if let Some(pending) = &pending_energy {
                     let now = Instant::now();
-                    let progress = map_feed.progress();
-                    let (ready, fallback) = pending.map_wait_status(progress, now);
-                    if oracle_map_for_policy || ready || fallback {
+                    let dispatch = if oracle_map_for_policy {
+                        Some((
+                            (MapWaitTier::Oracle, false),
+                            (map_feed.progress(), oracle_belief.clone(), None),
+                        ))
+                    } else {
+                        map_feed.snapshot_when(|progress, belief| {
+                            let tier = MapWaitTier::online(
+                                staged_map_wait,
+                                belief.and_then(|b| b.paths_fitted),
+                            );
+                            let (ready, fallback) = pending.map_wait_status(progress, now, tier);
+                            (ready || fallback).then_some((tier, fallback))
+                        })
+                    };
+                    if let Some(((wait_tier, fallback), (progress, belief, report))) = dispatch {
                         let pending = pending_energy.take().unwrap();
-                        let (progress, belief, report, map_source, wait_ms, fallback) =
-                            if oracle_map_for_policy {
-                                (progress, oracle_belief.clone(), None, "oracle", 0, false)
-                            } else {
-                                let (progress, belief, report) = map_feed.snapshot_with_progress();
-                                let wait_ms = pending.started.elapsed().as_millis() as u64;
-                                (progress, belief, report, "online", wait_ms, fallback)
-                            };
+                        let (map_source, wait_ms) = if oracle_map_for_policy {
+                            ("oracle", 0)
+                        } else {
+                            ("online", pending.started.elapsed().as_millis() as u64)
+                        };
                         let mut state = bot_state.snapshot_for_aim();
                         state.set_map_belief(belief.clone());
                         state.set_clock_ms(now_ms);
@@ -686,6 +703,8 @@ fn run_session(
                             energy: pending.energy,
                             fallback,
                             wait_ms,
+                            wait_tier,
+                            staged_map_wait,
                             map_source,
                             capture_id,
                         })?;
@@ -805,11 +824,43 @@ struct PendingEnergy {
     last_map_event: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MapWaitTier {
+    Standard,
+    Shortened,
+    Immediate,
+    Oracle,
+}
+
+impl MapWaitTier {
+    fn online(staged: bool, fitted_paths: Option<usize>) -> Self {
+        if !staged {
+            return Self::Standard;
+        }
+        match fitted_paths.unwrap_or(0) {
+            192.. => Self::Immediate,
+            96..=191 => Self::Shortened,
+            _ => Self::Standard,
+        }
+    }
+}
+
 impl PendingEnergy {
-    fn map_wait_status(&self, progress: MapProgress, now: Instant) -> (bool, bool) {
+    fn map_wait_status(
+        &self,
+        progress: MapProgress,
+        now: Instant,
+        tier: MapWaitTier,
+    ) -> (bool, bool) {
+        let wait_limit = match tier {
+            MapWaitTier::Standard => MAX_MAP_WAIT,
+            MapWaitTier::Shortened => Duration::from_millis(150),
+            MapWaitTier::Immediate | MapWaitTier::Oracle => return (true, false),
+        };
         let ready = progress.processed >= progress.submitted
             && now.duration_since(self.last_map_event) >= MAP_QUIET_PERIOD;
-        let fallback = !ready && now.duration_since(self.started) >= MAX_MAP_WAIT;
+        let fallback = !ready && now.duration_since(self.started) >= wait_limit;
         (ready, fallback)
     }
 }
@@ -824,6 +875,8 @@ struct TargetJob {
     energy: f64,
     fallback: bool,
     wait_ms: u64,
+    wait_tier: MapWaitTier,
+    staged_map_wait: bool,
     map_source: &'static str,
     capture_id: Option<i64>,
 }
@@ -995,6 +1048,8 @@ fn commit_target_result(
         energy,
         fallback,
         wait_ms,
+        wait_tier,
+        staged_map_wait,
         map_source,
         capture_id,
     } = job;
@@ -1028,6 +1083,7 @@ fn commit_target_result(
                 "map_pending_events": progress.pending,
                 "map_pending_paths": progress.pending_paths,
                 "map_source": map_source,
+                "map_belief_version": progress.belief_version,
                 "map_belief": belief,
                 "map_update_report": update_report,
                 "bot_state": bot_state.compact_diagnostic_snapshot(),
@@ -1035,6 +1091,8 @@ fn commit_target_result(
                 "search_duration_ms": search_duration_ms,
                 "aim_queue_delay_ms": queue_delay.as_millis(),
                 "map_wait_ms": wait_ms,
+                "map_wait_tier": wait_tier,
+                "map_wait_policy": if *staged_map_wait { "staged" } else { "legacy" },
                 "map_wait_fallback": fallback,
                 "choice": decision,
                 "decision": outcome.diagnostic_json(),
@@ -1285,14 +1343,19 @@ mod tests {
             processed: 1,
             pending: 1,
             pending_paths: 1,
+            belief_version: None,
         };
 
         assert_eq!(
-            pending.map_wait_status(progress, now + MAX_MAP_WAIT - Duration::from_millis(1)),
+            pending.map_wait_status(
+                progress,
+                now + MAX_MAP_WAIT - Duration::from_millis(1),
+                MapWaitTier::Standard
+            ),
             (false, false)
         );
         assert_eq!(
-            pending.map_wait_status(progress, now + MAX_MAP_WAIT),
+            pending.map_wait_status(progress, now + MAX_MAP_WAIT, MapWaitTier::Standard),
             (false, true)
         );
 
@@ -1302,31 +1365,92 @@ mod tests {
             ..progress
         };
         assert_eq!(
-            pending.map_wait_status(drained, now + MAP_QUIET_PERIOD - Duration::from_millis(1)),
+            pending.map_wait_status(
+                drained,
+                now + MAP_QUIET_PERIOD - Duration::from_millis(1),
+                MapWaitTier::Standard
+            ),
             (false, false)
         );
         assert_eq!(
-            pending.map_wait_status(drained, now + MAP_QUIET_PERIOD),
+            pending.map_wait_status(drained, now + MAP_QUIET_PERIOD, MapWaitTier::Standard),
             (true, false)
         );
         assert_eq!(
-            pending.map_wait_status(drained, now + MAX_MAP_WAIT),
+            pending.map_wait_status(drained, now + MAX_MAP_WAIT, MapWaitTier::Standard),
             (true, false)
         );
     }
 
     #[test]
+    fn staged_wait_uses_published_fitted_paths_even_with_pending_work() {
+        let now = Instant::now();
+        let pending = PendingEnergy {
+            energy: 8.0,
+            started: now,
+            last_map_event: now,
+        };
+        let progress = MapProgress {
+            submitted: 300,
+            processed: 250,
+            pending: 50,
+            pending_paths: 50,
+            ..MapProgress::default()
+        };
+        let before = now + Duration::from_millis(149);
+        let cap = now + Duration::from_millis(150);
+        for fitted in [None, Some(95)] {
+            let tier = MapWaitTier::online(true, fitted);
+            assert_eq!(tier, MapWaitTier::Standard);
+            assert_eq!(pending.map_wait_status(progress, cap, tier), (false, false));
+        }
+        for fitted in [Some(96), Some(191)] {
+            let tier = MapWaitTier::online(true, fitted);
+            assert_eq!(tier, MapWaitTier::Shortened);
+            assert_eq!(
+                pending.map_wait_status(progress, before, tier),
+                (false, false)
+            );
+            assert_eq!(pending.map_wait_status(progress, cap, tier), (false, true));
+        }
+        for fitted in [Some(192), Some(193)] {
+            let tier = MapWaitTier::online(true, fitted);
+            assert_eq!(tier, MapWaitTier::Immediate);
+            assert_eq!(pending.map_wait_status(progress, now, tier), (true, false));
+            assert_eq!(MapWaitTier::online(false, fitted), MapWaitTier::Standard);
+        }
+    }
+
+    #[test]
     fn targeting_fires_with_the_latest_belief_after_a_bounded_map_wait() {
+        check_targeting_while_map_work_is_pending(false);
+    }
+
+    #[test]
+    fn staged_targeting_dispatches_from_a_mature_publication_during_pending_work() {
+        check_targeting_while_map_work_is_pending(true);
+    }
+
+    fn check_targeting_while_map_work_is_pending(staged: bool) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::mpsc;
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let (feed, fitter) = LiveMap::spawn_with(Settings::default(), move |_, _, _| {
+        let (feed, fitter) = LiveMap::spawn_with(Settings::default(), move |_, event, _| {
+            if matches!(event, ServerEvent::PlayerLeave { player_id: 98 }) {
+                let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+                belief.paths_fitted = Some(192);
+                return Some(belief);
+            }
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             None
         });
+        if staged {
+            feed.observe(&ServerEvent::PlayerLeave { player_id: 98 })
+                .unwrap();
+        }
         feed.observe(&ServerEvent::PlayerLeave { player_id: 99 })
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1387,7 +1511,7 @@ mod tests {
         let worker_running = Arc::clone(&running);
         let worker_feed = feed.clone();
         let path = std::env::temp_dir().join(format!(
-            "einsteinbot-diagnostic-{}-{}.sqlite",
+            "einsteinbot-diagnostic-{staged}-{}-{}.sqlite",
             std::process::id(),
             now_unix_ms().unwrap()
         ));
@@ -1415,6 +1539,7 @@ mod tests {
                 false,
                 true,
                 false,
+                staged,
                 TargetingSettings::default(),
                 &worker_running,
                 Some(worker_log),
@@ -1423,10 +1548,12 @@ mod tests {
                 None,
             )
         });
-        // The fit never finishes while the bot waits, so it fires after the bounded wait.
+        // The pending fit has not finished when either policy fires.
         let (shots, elapsed) = shots_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(shots, 2);
-        assert!(elapsed >= MAX_MAP_WAIT, "fired after {elapsed:?}");
+        if !staged {
+            assert!(elapsed >= MAX_MAP_WAIT, "fired after {elapsed:?}");
+        }
         release_tx.send(()).unwrap();
         running.store(false, Ordering::SeqCst);
         client.join().unwrap().unwrap();
@@ -1440,8 +1567,14 @@ mod tests {
         ).unwrap();
         let decision: serde_json::Value = serde_json::from_str(&data).unwrap();
         assert_eq!(decision["energy"], 8.0);
-        assert_eq!(decision["map_submitted_watermark"], 1);
-        assert_eq!(decision["map_processed_watermark"], 0);
+        assert_eq!(
+            decision["map_submitted_watermark"],
+            if staged { 2 } else { 1 }
+        );
+        assert_eq!(
+            decision["map_processed_watermark"],
+            if staged { 1 } else { 0 }
+        );
         assert_eq!(decision["map_pending_paths"], 0);
         // The fake fit reports no update; the key is still recorded (null, not omitted).
         assert!(decision["map_update_report"].is_null());
@@ -1451,8 +1584,23 @@ mod tests {
                 .unwrap()
                 .contains_key("map_update_report")
         );
-        assert_eq!(decision["map_wait_fallback"], true);
-        assert!(decision["map_wait_ms"].as_u64().unwrap() >= 500);
+        assert_eq!(decision["map_wait_fallback"], !staged);
+        assert_eq!(
+            decision["map_wait_policy"],
+            if staged { "staged" } else { "legacy" }
+        );
+        assert_eq!(
+            decision["map_wait_tier"],
+            if staged { "immediate" } else { "standard" }
+        );
+        assert_eq!(decision["map_belief_version"].as_u64(), staged.then_some(1));
+        assert_eq!(
+            decision["map_belief"]["paths_fitted"].as_u64(),
+            staged.then_some(192)
+        );
+        if !staged {
+            assert!(decision["map_wait_ms"].as_u64().unwrap() >= 500);
+        }
         drop(db);
         drop(log);
         std::fs::remove_file(path).unwrap();
@@ -1491,6 +1639,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 TargetingSettings::default(),
                 &AtomicBool::new(true),
                 None,
@@ -1640,6 +1789,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 TargetingSettings::default(),
                 &worker_running,
                 None,
@@ -1757,6 +1907,7 @@ mod tests {
                 "Einstein",
                 0,
                 true,
+                false,
                 false,
                 false,
                 TargetingSettings::default(),
@@ -1905,6 +2056,7 @@ mod tests {
     #[test]
     fn local_client_names_are_unique_for_parameter_variants() {
         let config = AppConfig {
+            staged_map_wait: false,
             host: "127.0.0.1".to_owned(),
             port: 3490,
             name: "Einstein".to_owned(),
