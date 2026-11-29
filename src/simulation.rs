@@ -65,6 +65,11 @@ pub struct PredictedTrajectory {
     pub termination: Termination,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TARGETING_SUBSTEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PositionResidual {
     pub observed: Vec2,
@@ -155,6 +160,8 @@ fn simulate_shot_with_players(
 
     while points.len() < max_samples {
         for _ in 0..world.substeps_per_tick {
+            #[cfg(test)]
+            TARGETING_SUBSTEPS.with(|count| count.set(count.get() + 1));
             integrate_substep(
                 map,
                 correction,

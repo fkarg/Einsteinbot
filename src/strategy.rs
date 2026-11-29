@@ -1351,6 +1351,89 @@ mod tests {
     }
 
     #[test]
+    fn settled_map_aim_has_bounded_work_with_a_long_impact_history() {
+        use crate::simulation::TARGETING_SUBSTEPS;
+        use contact_grid::IMPACT_CHECKS;
+
+        let mut state = flat_field_state();
+        state.set_player_position(2, Point { x: 330.0, y: 100.0 });
+        begin(&mut state, 2, 0.0, 5.0, 1_000);
+        state.set_clock_ms(1_040);
+        let map = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 420.0,
+                y: 440.0,
+                radius: 35.0,
+                mass: 10_000.0,
+            }],
+        };
+        // Serial policy so the test-only thread-local counters see the entire decision.
+        let policy = TargetingPolicy::new(TargetingSettings {
+            max_simulation_ticks: 32,
+            ..TargetingSettings::default()
+        });
+        let energy = 14.0;
+        let mut aim = |remote_impacts| {
+            let mut contacts: Vec<_> = (0..remote_impacts)
+                .map(|i| Point {
+                    x: 900.0 + (i % 64) as f32 * 7.0,
+                    y: 500.0 + (i / 64) as f32 * 7.0,
+                })
+                .collect();
+            // Insert the on-route contact last so a linear scan cannot find it first.
+            contacts.push(Point { x: 155.0, y: 100.0 });
+            let mut belief = MapBelief::new(map.clone(), None);
+            belief.set_contact_points(contacts);
+            state.set_map_belief(Some(belief));
+            TARGETING_SUBSTEPS.set(0);
+            IMPACT_CHECKS.set(0);
+            let shot = policy.choose(&state, energy).expect("a short hit exists");
+            (shot, TARGETING_SUBSTEPS.get(), IMPACT_CHECKS.get())
+        };
+        let (short, short_substeps, short_checks) = aim(0);
+        let (long, long_substeps, long_checks) = aim(4_096);
+
+        assert_eq!(short, long);
+        assert_eq!(long.reason, ShotReason::Hit);
+        assert_eq!(long.predicted_victim, Some(2));
+        assert!((2.0..=energy).contains(&f64::from(long.velocity)));
+        assert!(long.flight_ticks <= 22);
+        assert!(long.contact_before_target);
+
+        // Initial baseline: 490,710 physics substeps and two exact impact checks in each case.
+        // Use upper bounds so faster implementations can pass with the same valid hit.
+        assert!(
+            short_substeps > 0 && long_substeps > 0,
+            "no substeps counted"
+        );
+        assert!(
+            short_substeps.max(long_substeps) <= 491_000,
+            "substep budget exceeded: short={short_substeps}, long={long_substeps}"
+        );
+        assert!(
+            (1..=short_checks).contains(&long_checks) && short_checks <= 2,
+            "impact check budget exceeded: short={short_checks}, long={long_checks}"
+        );
+
+        let trajectory = simulate_corrected_targeting_shot(
+            &map,
+            None,
+            &ShotObservation {
+                player_id: 1,
+                angle_degrees: f64::from(long.angle_degrees),
+                velocity: f64::from(long.velocity),
+                points: vec![Point { x: 100.0, y: 100.0 }],
+            },
+            WorldParameters::default(),
+            22,
+            &[(1, Vec2::new(100.0, 100.0)), (2, Vec2::new(330.0, 100.0))],
+            4.0,
+        )
+        .unwrap();
+        assert_eq!(trajectory.termination, Termination::PlayerCollision(2));
+    }
+
+    #[test]
     fn diagnostic_snapshot_restores_targeting_history() {
         let mut state = flat_field_state();
         state.observe(&observed_shot((100.0, 100.0), 3.0, 15));

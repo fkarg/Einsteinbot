@@ -7,6 +7,11 @@ use super::first_circle_entry;
 const CELL: f64 = 16.0;
 const CONTACT_RADIUS: f64 = 5.0;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static IMPACT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Ordered impact history with a broad-phase index on the centres. The same immutable
 /// publication is shared by every aim. A query visits cells near the tested segments.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +54,8 @@ impl ContactGrid {
                 for y in y0..=y1 {
                     if self.cells.get(&(x, y)).is_some_and(|indices| {
                         indices.iter().any(|&i| {
+                            #[cfg(test)]
+                            IMPACT_CHECKS.with(|count| count.set(count.get() + 1));
                             let contact = &self.points[i];
                             first_circle_entry(
                                 &Vec2::new(f64::from(contact.x), f64::from(contact.y)),
