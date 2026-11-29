@@ -487,17 +487,15 @@ fn run_session(
                     {
                         routes.projectile_started();
                     }
-                    if routes.is_some() {
-                        match event {
-                            ServerEvent::GameMode { .. } | ServerEvent::OwnEnergy { .. } => {}
-                            ServerEvent::OwnId { .. }
-                            | ServerEvent::PlayerPosition { .. }
-                            | ServerEvent::PlayerLeave { .. }
-                            | ServerEvent::ShotBegin { .. }
-                            | ServerEvent::ShotFin { .. }
-                            | ServerEvent::ShotFinished { .. }
-                            | ServerEvent::Planets { .. } => world_revision += 1,
-                        }
+                    match event {
+                        ServerEvent::GameMode { .. } | ServerEvent::OwnEnergy { .. } => {}
+                        ServerEvent::OwnId { .. }
+                        | ServerEvent::PlayerPosition { .. }
+                        | ServerEvent::PlayerLeave { .. }
+                        | ServerEvent::ShotBegin { .. }
+                        | ServerEvent::ShotFin { .. }
+                        | ServerEvent::ShotFinished { .. }
+                        | ServerEvent::Planets { .. } => world_revision += 1,
                     }
                     if let Some(change) = board.observe(&event, now_ms) {
                         report_board_change(&event_log, name, now_ms, change, "shot_finished")?;
@@ -733,6 +731,10 @@ fn run_session(
                     Some("board")
                 } else if result.cancelled || awaiting_own_position {
                     Some("cancelled")
+                } else if result.outcome.observed_retry.is_some()
+                    && world_revision != result.job.world_revision
+                {
+                    Some("observed_retry_state_changed")
                 } else if prepared_rejection.is_some() {
                     prepared_rejection
                 } else if let Some(shot) = choice {

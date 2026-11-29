@@ -7,6 +7,7 @@ use std::time::Duration;
 const MAX_TICKS: usize = 48;
 const ENERGY_CAPS: [i32; 3] = [12, 24, 50];
 const RACE_ENERGY_QUALITY_WINDOW_TICKS: f64 = 4.0;
+const RESIDUAL_AGREEMENT_CHECKS: usize = 3;
 pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ fn dominates(a: &ShotChoice, b: &ShotChoice) -> bool {
 
 pub(crate) struct VerifiedRoutes {
     hits: Vec<ShotChoice>,
+    residual_agreement: Vec<(i32, f64, bool)>,
     kills: Vec<PredictedKill>,
     settings: TargetingSettings,
     verified_at_ms: i64,
@@ -50,11 +52,7 @@ impl VerifiedRoutes {
             })
     }
 
-    pub(crate) fn choose(&self, state: &BotState, energy: f64, now_ms: i64) -> Decision {
-        let mut decision = Decision::default();
-        if !self.current_at(now_ms) {
-            return decision;
-        }
+    fn ranked_hits(&self, state: &BotState, energy: f64, now_ms: i64) -> Vec<ShotChoice> {
         let ms_per_tick = 1000.0 / state.step_rate();
         let values = (self.settings.energy_value, self.settings.bounty_value);
         let mut hits = self
@@ -72,6 +70,53 @@ impl VerifiedRoutes {
             hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
         }
         hits.sort_by(|a, b| compare_hit_quality(a, b, values));
+        hits
+    }
+
+    fn check_residual_agreement(
+        &mut self,
+        state: &BotState,
+        energy: f64,
+        now_ms: i64,
+        agrees: impl Fn(ShotChoice) -> Option<bool>,
+    ) {
+        let values = (self.settings.energy_value, self.settings.bounty_value);
+        let mut safe = self
+            .ranked_hits(state, energy, now_ms)
+            .into_iter()
+            .filter(|c| c.victim_doom.unwrap() < self.settings.doom_threshold);
+        let Some(best) = safe.next() else { return };
+        let quality_limit = hit_score(&best, values) + RACE_ENERGY_QUALITY_WINDOW_TICKS;
+        let mut nearby = safe
+            .filter(|hit| {
+                hit.predicted_victim == best.predicted_victim
+                    && hit_score(hit, values) <= quality_limit
+            })
+            .take(RESIDUAL_AGREEMENT_CHECKS - 1)
+            .peekable();
+        if nearby.peek().is_some() {
+            self.residual_agreement
+                .extend(std::iter::once(best).chain(nearby).filter_map(|shot| {
+                    agrees(shot).map(|agrees| (shot.velocity, shot.angle_degrees, agrees))
+                }));
+        }
+    }
+
+    fn residual_agreement(&self, shot: ShotChoice) -> Option<bool> {
+        self.residual_agreement
+            .iter()
+            .find(|&&(speed, angle, _)| (speed, angle) == (shot.velocity, shot.angle_degrees))
+            .map(|&(_, _, agrees)| agrees)
+    }
+
+    pub(crate) fn choose(&self, state: &BotState, energy: f64, now_ms: i64) -> Decision {
+        let mut decision = Decision::default();
+        if !self.current_at(now_ms) {
+            return decision;
+        }
+        let ms_per_tick = 1000.0 / state.step_rate();
+        let values = (self.settings.energy_value, self.settings.bounty_value);
+        let hits = self.ranked_hits(state, energy, now_ms);
         decision.candidates = hits.len();
         decision.hits = hits.len();
         decision.round_time_left_ms = state.round_time_left_ms(now_ms);
@@ -97,16 +142,27 @@ impl VerifiedRoutes {
             .filter(|c| c.victim_doom.unwrap() < self.settings.doom_threshold);
         if let Some(mut shot) = safe.next() {
             let victim = shot.predicted_victim.unwrap();
-            if self.kills.iter().any(|kill| kill.victim == victim) {
+            let racing = self.kills.iter().any(|kill| kill.victim == victim);
+            if racing || !self.residual_agreement.is_empty() {
                 let quality_limit = hit_score(&shot, values) + RACE_ENERGY_QUALITY_WINDOW_TICKS;
-                // Keep the normal target and use a cheaper race-safe route when the expected
-                // shot quality is close. A long or grazing route still pays its quality cost.
-                for candidate in safe.filter(|hit| {
+                let mut nearby = std::iter::once(shot).chain(safe).filter(|hit| {
                     hit.predicted_victim == Some(victim) && hit_score(hit, values) <= quality_limit
-                }) {
-                    if candidate.velocity < shot.velocity {
-                        shot = candidate;
+                });
+                if racing {
+                    // A long or grazing route still pays its quality cost.
+                    for candidate in nearby.clone() {
+                        if candidate.velocity < shot.velocity {
+                            shot = candidate;
+                        }
                     }
+                }
+                if self.residual_agreement(shot) == Some(false)
+                    && let Some(candidate) = nearby.find(|&candidate| {
+                        (!racing || candidate.velocity <= shot.velocity)
+                            && self.residual_agreement(candidate) == Some(true)
+                    })
+                {
+                    shot = candidate;
                 }
             }
             shot.doomed_hits_skipped = skipped;
@@ -251,7 +307,8 @@ impl TargetingPolicy {
         routes: &[PreparedRoute],
         paths: Option<&FlightPaths>,
     ) -> Option<VerifiedRoutes> {
-        let origin = state.player_positions.get(&state.own_id?)?;
+        let own = state.own_id?;
+        let origin = state.player_positions.get(&own)?;
         let now = state.clock_ms.unwrap_or_default();
         let players = roster(state);
         let eligible = |route: &&PreparedRoute| {
@@ -287,12 +344,13 @@ impl TargetingPolicy {
             );
             Some(VerifiedRoutes {
                 hits,
+                residual_agreement: Vec::new(),
                 kills,
                 settings: self.settings,
                 verified_at_ms: now,
             })
         };
-        // An exact and race-safe integer route keeps the old choice and verification cost.
+        // Prefer exact and race-safe integer routes over the fractional set.
         let safe = |routes: &VerifiedRoutes| {
             routes
                 .hits
@@ -300,10 +358,49 @@ impl TargetingPolicy {
                 .any(|&hit| routes.can_fire(hit, rate, now))
         };
         let integer = verify(false);
-        if integer.as_ref().is_some_and(safe) {
-            return integer;
+        let mut verified = if integer.as_ref().is_some_and(safe) {
+            integer
+        } else {
+            verify(true).filter(safe).or(integer)
+        }?;
+        if verified.hits.len() > 1
+            && let Some(field) = correction
+            && let Some(short) = field.short_range()
+        {
+            verified.check_residual_agreement(state, energy, now, |shot| {
+                let path = simulate_corrected_targeting_shot(
+                    map,
+                    Some(short),
+                    &ShotObservation {
+                        player_id: own,
+                        angle_degrees: shot.angle_degrees,
+                        velocity: f64::from(shot.velocity),
+                        points: vec![origin.clone()],
+                    },
+                    self.world,
+                    (MAX_TICKS + 1).min(self.settings.max_simulation_ticks),
+                    &players,
+                    self.settings.target_radius,
+                )
+                .ok()?;
+                if path.termination == Termination::SampleLimit
+                    || !path.points.iter().any(|point| {
+                        let p = Vec2::new(f64::from(point.x), f64::from(point.y));
+                        field.at(p) != short.at(p)
+                    })
+                {
+                    return None;
+                }
+                if path.termination == Termination::PlayerCollision(shot.predicted_victim.unwrap())
+                {
+                    // A slower alternate hit cannot certify the nominal race deadline.
+                    (path.points.len() <= shot.flight_ticks).then_some(true)
+                } else {
+                    Some(false)
+                }
+            });
         }
-        verify(true).filter(safe).or(integer)
+        Some(verified)
     }
 
     fn confirm_route(
@@ -634,10 +731,71 @@ mod tests {
             verified.choose(&state, 24.0, 0).choice.unwrap().velocity,
             cheap.velocity
         );
+        verified.residual_agreement = vec![
+            (fast.velocity, fast.angle_degrees, true),
+            (cheap.velocity, cheap.angle_degrees, false),
+        ];
+        assert_eq!(
+            verified.choose(&state, 24.0, 0).choice.unwrap().velocity,
+            cheap.velocity
+        );
         // The cheap launch misses the required lead. The faster one still wins.
         assert_eq!(
             verified.choose(&state, 24.0, 1).choice.unwrap().velocity,
             fast.velocity
+        );
+    }
+
+    #[test]
+    fn residual_agreement_only_prefers_close_affordable_hits() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        let mut verified = policy.verify_routes(&state, 24.0, &routes, None).unwrap();
+        let selected = verified.choose(&state, 24.0, 0).choice.unwrap();
+        let agrees = ShotChoice {
+            velocity: selected.velocity + 1,
+            flight_ticks: selected.flight_ticks + 4,
+            ..selected
+        };
+        verified.hits = vec![selected, agrees];
+        verified.residual_agreement = vec![
+            (selected.velocity, selected.angle_degrees, false),
+            (agrees.velocity, agrees.angle_degrees, true),
+        ];
+        let choose = |verified: &VerifiedRoutes, energy| {
+            verified.choose(&state, energy, 0).choice.unwrap().velocity
+        };
+        assert_eq!(
+            choose(&verified, f64::from(agrees.velocity)),
+            agrees.velocity
+        );
+        assert_eq!(
+            choose(&verified, f64::from(selected.velocity)),
+            selected.velocity
+        );
+        verified.kills.push(PredictedKill {
+            shooter: 3,
+            victim: 2,
+            velocity: 10.0,
+            angle_degrees: 180.0,
+            begun_ms: 0,
+            impact_ms: race_deadline(agrees, 0, 1000.0 / state.step_rate()) - 1.0,
+            flight_ticks: 25,
+            probability: 0.72,
+        });
+        assert_eq!(
+            choose(&verified, f64::from(agrees.velocity)),
+            selected.velocity
+        );
+        verified.kills.clear();
+        verified.hits[1].flight_ticks += 1;
+        assert_eq!(
+            choose(&verified, f64::from(agrees.velocity)),
+            selected.velocity
         );
     }
 }

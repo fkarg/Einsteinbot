@@ -1,5 +1,6 @@
 pub(crate) mod contact_grid;
 mod fractional;
+mod near_miss;
 use contact_grid::ContactGrid;
 
 use crate::coverage::path_cells;
@@ -283,6 +284,8 @@ pub struct BotState {
     map_belief: Option<MapBelief>,
     known_shots: CompletedShots,
     #[serde(skip)]
+    recent_own_paths: near_miss::OwnPaths,
+    #[serde(skip)]
     history_generation: u64,
     covered_cells: BTreeSet<(i32, i32)>,
     in_flight: Vec<InFlightShot>,
@@ -327,6 +330,7 @@ impl BotState {
         self.covered_cells.clear();
         self.map_belief = None;
         self.in_flight.clear();
+        self.reset_near_miss_paths();
         // During map reinitialization, NewtonWars sends each player's new position
         // immediately before that player's Planets message. Other entries may still
         // be stale because those players' updates can arrive after this boundary.
@@ -352,7 +356,10 @@ impl BotState {
     fn observe_event(&mut self, event: &ServerEvent, now_ms: Option<i64>) {
         match event {
             ServerEvent::Planets { .. } => self.start_new_map(),
-            ServerEvent::OwnId { player_id } => self.own_id = Some(*player_id),
+            ServerEvent::OwnId { player_id } => {
+                self.own_id = Some(*player_id);
+                self.reset_near_miss_paths();
+            }
             ServerEvent::PlayerPosition { player_id, x, y } => {
                 let position = Point { x: *x, y: *y };
                 let old = self.player_positions.get(player_id).cloned();
@@ -368,6 +375,7 @@ impl BotState {
                 self.player_positions.remove(player_id);
                 self.players.player_left(*player_id);
                 self.in_flight.retain(|shot| shot.player_id != *player_id);
+                self.reset_near_miss_paths();
             }
             ServerEvent::ShotBegin {
                 player_id,
@@ -383,6 +391,10 @@ impl BotState {
                 let ordinal = self.begin_counts.entry(*player_id).or_insert(0);
                 *ordinal += 1;
                 let ordinal = *ordinal;
+                if crate::players::is_debris(*angle, *velocity) {
+                    // The victim has moved, although its new position follows the burst.
+                    self.reset_near_miss_paths();
+                }
                 // The new shot takes the slot of the shooter's 16th-last one, ending it silently.
                 self.in_flight.retain(|shot| {
                     shot.player_id != *player_id || shot.ordinal + SHOT_SLOTS > ordinal
@@ -410,6 +422,21 @@ impl BotState {
                     let shot = self.in_flight.swap_remove(index);
                     if let (Some(begun_ms), Some(now_ms)) = (shot.begun_ms, now_ms) {
                         self.measure_step_rate(points.len(), now_ms - begun_ms);
+                    }
+                    if Some(*player_id) == self.own_id
+                        && shot.ordinal > self.recent_own_paths.launch_floor
+                        && let Some(finished_ms) = now_ms
+                        && shot.launch.is_some()
+                        && shot.launch.as_ref() == points.first()
+                        && !self.in_flight.iter().any(|other| {
+                            other.player_id == *player_id
+                                && other.velocity == *velocity
+                                && other.angle_degrees == *angle
+                                && other.launch == shot.launch
+                        })
+                    {
+                        self.recent_own_paths
+                            .record(*velocity, *angle, finished_ms, points);
                     }
                 }
                 self.players.shot_finished(*player_id, points.last());
@@ -506,6 +533,7 @@ impl BotState {
                 by_launch: completed_by_launch,
                 ..Default::default()
             },
+            recent_own_paths: self.recent_own_paths.clone(),
             covered_cells: self.covered_cells.clone(),
             in_flight: self.in_flight.clone(),
             clock_ms: self.clock_ms,
@@ -571,6 +599,16 @@ impl BotState {
     /// Update a position from a simulated/test state that is not evidence of a spawn.
     pub fn set_player_position(&mut self, player_id: u32, position: Point) {
         self.player_positions.insert(player_id, position);
+        self.reset_near_miss_paths();
+    }
+
+    fn reset_near_miss_paths(&mut self) {
+        let last_launch = self
+            .own_id
+            .and_then(|id| self.begin_counts.get(&id))
+            .copied()
+            .unwrap_or(0);
+        self.recent_own_paths.reset(last_launch);
     }
 
     /// Distinct positions reported during the current map epoch. More locations may exist.
@@ -728,6 +766,15 @@ pub struct Decision {
     pub hits: usize,
     /// The best predicted hits in ranking order, before doomed ones are skipped.
     pub top_hits: Vec<HitSummary>,
+    /// Measured passage used by an accepted own-route retry.
+    pub observed_retry: Option<ObservedRetry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ObservedRetry {
+    pub original_angle_degrees: f64,
+    pub finished_ms: i64,
+    pub passage_tick: f64,
 }
 
 /// One considered hit, for the decision record.
@@ -770,6 +817,7 @@ impl Decision {
             "candidates": self.candidates,
             "hits": self.hits,
             "top_hits": self.top_hits,
+            "observed_retry": self.observed_retry,
         })
     }
 }
@@ -950,7 +998,8 @@ impl TargetingPolicy {
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         }
-        let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)]| {
+        let max_samples = self.settings.max_simulation_ticks.max(2);
+        let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)], samples: usize| {
             let shot = ShotObservation {
                 player_id: own_id,
                 angle_degrees: angle,
@@ -962,13 +1011,13 @@ impl TargetingPolicy {
                 correction,
                 &shot,
                 self.world,
-                self.settings.max_simulation_ticks.max(2),
+                samples.min(max_samples),
                 roster,
                 self.settings.target_radius,
             )
             .ok()
         };
-        let simulate = |velocity, angle| simulate_with(velocity, angle, &players);
+        let simulate = |velocity, angle| simulate_with(velocity, angle, &players, max_samples);
         let closest_passage = |points: &[Point]| {
             targets
                 .iter()
@@ -1255,40 +1304,71 @@ impl TargetingPolicy {
             return decision.waiting(WaitReason::NoCandidate);
         };
 
+        let mut confirm = |velocity, angle, victim, observed_tick: Option<f64>| {
+            if !running() || state.is_known_shot(start, velocity, angle) {
+                return None;
+            }
+            decision.candidates += 1;
+            let mut refined = evaluate(velocity, angle)?;
+            if refined.predicted_victim != Some(victim)
+                || observed_tick
+                    .is_some_and(|tick| ((refined.flight_ticks - 1) as f64 - tick).abs() > 4.0)
+            {
+                return None;
+            }
+            refined.victim_bounty = state.player_bounty(victim);
+            let deadline = state.clock_ms.map(|now| impact_ms(&refined, now));
+            if let Some(impact) = deadline {
+                refined.victim_doom = Some(doom_probability(&kills, victim, impact));
+                refined.victim_energy = state.player_energy(victim, (impact - ms_per_tick) as i64);
+            }
+            if refined
+                .victim_doom
+                .is_some_and(|doom| doom >= self.settings.doom_threshold)
+            {
+                return None;
+            }
+            decision.hits += 1;
+            refined.reason = ShotReason::Hit;
+            refined.contact_before_target = contact_for(&refined);
+            decision
+                .top_hits
+                .push(hit_summary(&refined, victim, values, &kills, deadline));
+            Some(refined)
+        };
         if seed.velocity >= fractional::MIN_SPEED
             && seed.miss_distance <= fractional::MAX_APPROACH_DISTANCE
             && let Some((angle, victim)) =
                 fractional::centered_angle(seed.angle_degrees, own_id, &players, |angle| {
                     running()
-                        .then(|| simulate_with(seed.velocity, angle, &[]))
+                        .then(|| simulate_with(seed.velocity, angle, &[], max_samples))
                         .flatten()
                 })
-            && !state.is_known_shot(&start_point, seed.velocity, angle)
+            && let Some(refined) = confirm(seed.velocity, angle, victim, None)
         {
-            decision.candidates += 1;
-            if let Some(mut refined) = evaluate(seed.velocity, angle)
-                && refined.predicted_victim == Some(victim)
-            {
-                refined.victim_bounty = state.player_bounty(victim);
-                let deadline = state.clock_ms.map(|now| impact_ms(&refined, now));
-                if let Some(impact) = deadline {
-                    refined.victim_doom = Some(doom_probability(&kills, victim, impact));
-                    refined.victim_energy =
-                        state.player_energy(victim, (impact - ms_per_tick) as i64);
-                }
-                if refined
-                    .victim_doom
-                    .is_none_or(|doom| doom < self.settings.doom_threshold)
-                {
-                    decision.hits += 1;
-                    refined.reason = ShotReason::Hit;
-                    refined.contact_before_target = contact_for(&refined);
-                    decision
-                        .top_hits
-                        .push(hit_summary(&refined, victim, values, &kills, deadline));
-                    return decision.firing(refined);
-                }
-            }
+            return decision.firing(refined);
+        }
+        if let Some(now_ms) = state.clock_ms
+            && let Some(miss) = state.recent_own_paths.recent_miss(
+                now_ms,
+                max_velocity,
+                own_id,
+                &players,
+                self.settings.target_radius,
+            )
+            && let Some(angle) = miss.corrected_angle(|angle, samples| {
+                running()
+                    .then(|| simulate_with(miss.velocity, angle, &[], samples))
+                    .flatten()
+            })
+            && let Some(refined) = confirm(miss.velocity, angle, miss.victim, Some(miss.tick))
+        {
+            decision.observed_retry = Some(ObservedRetry {
+                original_angle_degrees: miss.angle,
+                finished_ms: miss.finished_ms,
+                passage_tick: miss.tick,
+            });
+            return decision.firing(refined);
         }
         if !running() {
             return decision.waiting(WaitReason::Cancelled);
@@ -1427,6 +1507,80 @@ mod tests {
         assert_eq!(shot.reason, ShotReason::Hit);
         assert_eq!(shot.predicted_victim, Some(2));
         assert!((shot.angle_degrees - 0.5).abs() < 0.002, "{shot:?}");
+    }
+
+    #[test]
+    fn a_measured_close_miss_seeds_an_exact_fractional_hit() {
+        // Capture 124, decision 558. Ordinary search skipped a narrow hit window
+        // in the speed-10 route observed at finish 546.
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            planets: Vec<crate::protocol::Planet>,
+            path: Vec<Point>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/targeting-capture-124.json"))
+                .unwrap();
+        let mut state = BotState::default();
+        state.observe_at(&ServerEvent::OwnId { player_id: 1 }, 0);
+        for (player_id, x, y) in [
+            (1, fixture.path[0].x, fixture.path[0].y),
+            (0, 574.0936, 47.312733),
+        ] {
+            state.observe_at(&ServerEvent::PlayerPosition { player_id, x, y }, 0);
+        }
+        state.observe_at(
+            &ServerEvent::ShotBegin {
+                player_id: 1,
+                angle: 157.0,
+                velocity: 10.0,
+            },
+            1_000,
+        );
+        state.observe_at(
+            &ServerEvent::ShotFin {
+                player_id: 1,
+                angle: 157.0,
+                velocity: 10.0,
+                points: fixture.path,
+            },
+            7_000,
+        );
+        state.set_map_belief(Some(MapBelief::new(
+            PlanetMap {
+                planets: fixture.planets,
+            },
+            None,
+        )));
+        state.set_clock_ms(10_498);
+        let policy = TargetingPolicy::new(TargetingSettings {
+            angle_step_degrees: 8,
+            ..TargetingSettings::default()
+        });
+        let choose = |state: &BotState| {
+            let mut snapshot = state.snapshot_for_aim();
+            snapshot.set_map_belief(state.map_belief.clone());
+            policy.choose(&snapshot, 16.406).expect("fallback or retry")
+        };
+        let shot = choose(&state);
+        assert_eq!(
+            (shot.velocity, shot.angle_degrees, shot.predicted_victim),
+            (10, 157.013, Some(0))
+        );
+
+        // A player moving away and back still invalidates the original encounter.
+        for x in [600.0, 574.0936] {
+            state.observe_at(
+                &ServerEvent::PlayerPosition {
+                    player_id: 0,
+                    x,
+                    y: 47.312733,
+                },
+                10_500,
+            );
+        }
+        let shot = choose(&state);
+        assert_ne!((shot.velocity, shot.angle_degrees), (10, 157.013));
     }
 
     fn flat_field_state() -> BotState {

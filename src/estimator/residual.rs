@@ -36,6 +36,8 @@ const CLEARANCE: f64 = 20.0;
 const MIN_DISTANCE: f64 = 20.0;
 /// Raster cell size (world units).
 const CELL: f64 = 15.0;
+/// A sensitivity check for off-path extrapolation, in world units.
+const SHORT_RANGE_LENGTH: f64 = 150.0;
 
 /// The model-error scalars the correction was built with (serialized with the belief, so a
 /// recorded decision can rebuild the same correction from its belief and the capture's paths).
@@ -95,6 +97,7 @@ pub struct ResidualCorrection {
     nx: usize,
     ny: usize,
     values: Arc<[[f64; 2]]>,
+    short_range: Option<Arc<ResidualCorrection>>,
     /// The process length the field decays at (world units).
     pub length: f64,
     /// Largest correction magnitude on the raster.
@@ -105,6 +108,12 @@ pub struct ResidualCorrection {
 }
 
 impl ResidualCorrection {
+    /// A second extrapolation of the same evidence, with distance decay capped at 150 units.
+    /// The alternative exists only when shortening the length changes the field.
+    pub(crate) fn short_range(&self) -> Option<&Self> {
+        self.short_range.as_deref()
+    }
+
     /// The correction at `p` (zero outside the raster).
     pub fn at(&self, p: Vec2) -> Vec2 {
         let u = (p.x - self.origin[0]) / self.cell;
@@ -351,7 +360,9 @@ fn spread(
     blur(&mut grid, nx, ny, 1.0);
     let nearest = nearest_seed(&observed, nx, ny);
     let mut values = vec![[0.0; 2]; nx * ny];
+    let mut short_values = (length > SHORT_RANGE_LENGTH).then(|| vec![[0.0; 2]; nx * ny]);
     let mut max_magnitude: f64 = 0.0;
+    let mut short_max_magnitude: f64 = 0.0;
     let root3 = 3f64.sqrt();
     for j in 0..ny {
         for i in 0..nx {
@@ -372,6 +383,13 @@ fn spread(
             let v = [sx / w * decay, sy / w * decay];
             max_magnitude = max_magnitude.max(v[0].hypot(v[1]));
             values[k] = v;
+            if let Some(short_values) = &mut short_values {
+                let z = root3 * d / SHORT_RANGE_LENGTH;
+                let decay = (1.0 + z) * (-z).exp();
+                let v = [sx / w * decay, sy / w * decay];
+                short_max_magnitude = short_max_magnitude.max(v[0].hypot(v[1]));
+                short_values[k] = v;
+            }
         }
     }
     ResidualCorrection {
@@ -380,6 +398,20 @@ fn spread(
         nx,
         ny,
         values: values.into(),
+        short_range: short_values.map(|values| {
+            Arc::new(ResidualCorrection {
+                origin,
+                cell,
+                nx,
+                ny,
+                values: values.into(),
+                short_range: None,
+                length: SHORT_RANGE_LENGTH,
+                max_magnitude: short_max_magnitude,
+                rows: rows.len(),
+                model,
+            })
+        }),
         length,
         max_magnitude,
         rows: rows.len(),
@@ -481,6 +513,30 @@ mod tests {
     use crate::protocol::Point;
     use crate::simulation::{ShotObservation, simulate_sampled_path};
     use nalgebra::{DMatrix, DVector};
+
+    #[test]
+    fn short_range_alternative_keeps_observed_pull_and_decays_faster() {
+        let model = ResidualModel {
+            scale: 0.1,
+            length: 600.0,
+            white: 0.0,
+            total_planets: None,
+        };
+        let rows = [Row {
+            center: [100.0, 100.0],
+            mean: [0.2, 0.1],
+            length: 600.0,
+        }];
+        let nominal = spread(&rows, 600.0, &[], model);
+        let short = nominal.short_range().unwrap();
+        let observed = Vec2::new(100.0, 100.0);
+        let away = Vec2::new(250.0, 100.0);
+        assert_eq!(short.at(observed), nominal.at(observed));
+        let z = 3.0f64.sqrt();
+        assert!((short.at(away).x - 0.2 * (1.0 + z) * (-z).exp()).abs() < 1e-12);
+        assert!(short.at(away).x < nominal.at(away).x);
+        assert!(spread(&rows, 150.0, &[], model).short_range().is_none());
+    }
 
     fn matern(d: f64, sd: f64, length: f64) -> f64 {
         let z = 3f64.sqrt() * d.abs() / length;
