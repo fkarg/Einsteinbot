@@ -29,6 +29,10 @@ const KILL_RADIUS: f32 = 12.0;
 /// Upstream default `debrisSpeed`.
 const DEBRIS_SPEED: f64 = 3.0;
 
+pub(crate) fn is_debris(angle_degrees: f64, velocity: f64) -> bool {
+    velocity == DEBRIS_SPEED && angle_degrees.fract() != 0.0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct PlayerLedger {
     /// Energy and the local time it was known at, per player with a known energy.
@@ -104,7 +108,7 @@ impl PlayerLedger {
     /// `DEBRIS_SPEED`, a random fractional angle) between the killing shot's end and the
     /// victim's respawn, and must not lower the energy the killer gains.
     pub fn shot_begin(&mut self, player: u32, angle_degrees: f64, velocity: f64, now_ms: i64) {
-        if velocity == DEBRIS_SPEED && angle_degrees.fract() != 0.0 {
+        if is_debris(angle_degrees, velocity) {
             return;
         }
         if let Some(energy) = self.energy(player, now_ms) {

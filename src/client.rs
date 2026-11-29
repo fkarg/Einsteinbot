@@ -1,6 +1,10 @@
+mod recording;
 mod routes;
+mod wake;
 
+use self::recording::{Console, Recording};
 use self::routes::{RoutePool, RouteSearch};
+use self::wake::TargetWake;
 use crate::config::AppConfig;
 use crate::dummy::commands_for_energy;
 use crate::estimator::{Settings, UpdateReport};
@@ -56,24 +60,27 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         config.port,
         names.join(", ")
     );
-    let event_log = if config.record {
-        Some(Arc::new(Mutex::new(
-            EventLog::create_session_with_wait_policy(
-                &config.db_path,
-                &CaptureMetadata {
-                    started_at_unix_ms: now_unix_ms()?,
-                    process_id: std::process::id(),
-                    host: config.host.clone(),
-                    port: config.port,
-                    client_name: names.join(","),
-                    protocol_version: PROTOCOL_VERSION,
-                },
-                config.staged_map_wait,
-            )?,
-        )))
+    let capture = if config.record {
+        Some(EventLog::create_session_with_wait_policy(
+            &config.db_path,
+            &CaptureMetadata {
+                started_at_unix_ms: now_unix_ms()?,
+                process_id: std::process::id(),
+                host: config.host.clone(),
+                port: config.port,
+                client_name: names.join(","),
+                protocol_version: PROTOCOL_VERSION,
+            },
+            config.staged_map_wait,
+        )?)
     } else {
         None
     };
+    let event_log = capture
+        .map(Recording::spawn)
+        .transpose()?
+        .map(|log| Arc::new(Mutex::new(log)));
+    let console = Console::spawn()?;
     let aiming = config.targeting && !config.dummy;
     let estimating = aiming && !config.oracle_map_for_policy;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -111,12 +118,8 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         target_boost,
     );
     let live_map = map_worker.is_some();
-    if let Some(log) = &event_log {
-        map_feed.set_capture(
-            log.lock()
-                .map_err(|_| "event log mutex poisoned")?
-                .capture_id(),
-        );
+    if let Some(id) = lock_event_log(&event_log)?.map(|log| log.capture_id()) {
+        map_feed.set_capture(id);
     }
     let tallies: Vec<Arc<Mutex<SessionTally>>> = names
         .iter()
@@ -202,6 +205,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         let map_feed = map_feed.clone();
         let tally = Arc::clone(&tallies[index]);
         let stops = Arc::clone(&stops);
+        let console = console.sender();
         workers.push(std::thread::spawn(move || {
             let result = run_worker(
                 &config,
@@ -213,6 +217,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
                 &tally,
                 target_pool,
                 routes.as_deref(),
+                &console,
             );
             // A game that goes away (the server closed or dropped the connection while the run
             // was going) ends the run like a first Ctrl+C: statistics, settle, exit.
@@ -266,18 +271,17 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
             worker_error = Some("map fitter worker panicked".into());
         }
     }
-    let finish_result = if let Some(log) = &event_log {
-        log.lock()
-            .map_err(|_| "event log mutex poisoned")?
-            .finish(now_unix_ms()?)
-            .map(|closed| closed.iter().for_each(report_closed_capture))
-    } else {
-        Ok(())
-    };
+    let capture_result =
+        lock_event_log(&event_log)?.map_or(Ok(()), |mut log| log.finish(now_unix_ms()?));
+    console.finish();
+    if let (Some(error), Err(capture_error)) = (&worker_error, &capture_result) {
+        eprintln!("Client session ended with {error} while the capture writer was failing");
+        return Err(capture_error.to_string().into());
+    }
+    capture_result?;
     if let Some(error) = worker_error {
         return Err(error);
     }
-    finish_result?;
     Ok(())
 }
 
@@ -319,11 +323,12 @@ fn run_worker(
     index: usize,
     name: &str,
     running: &AtomicBool,
-    event_log: Option<Arc<Mutex<EventLog>>>,
+    event_log: Option<Arc<Mutex<Recording>>>,
     map_feed: &LiveMap,
     tally: &Mutex<SessionTally>,
     target_pool: Option<Arc<rayon::ThreadPool>>,
     route_pool: Option<&RoutePool>,
+    console: &mpsc::SyncSender<String>,
 ) -> ClientResult<()> {
     let mut stream = TcpStream::connect((config.host.as_str(), config.port))?;
     run_session(
@@ -341,6 +346,7 @@ fn run_worker(
         tally,
         target_pool,
         route_pool,
+        Some(console),
     )
 }
 
@@ -354,11 +360,12 @@ fn run_session(
     staged_map_wait: bool,
     mut targeting_settings: TargetingSettings,
     running: &AtomicBool,
-    event_log: Option<Arc<Mutex<EventLog>>>,
+    event_log: Option<Arc<Mutex<Recording>>>,
     map_feed: &LiveMap,
     tally: &Mutex<SessionTally>,
     target_pool: Option<Arc<rayon::ThreadPool>>,
     route_pool: Option<&RoutePool>,
+    console: Option<&mpsc::SyncSender<String>>,
 ) -> ClientResult<()> {
     let mut planner = CommandPlanner::new(Instant::now());
     stream.set_write_timeout(Some(SOCKET_POLL_INTERVAL))?;
@@ -404,7 +411,10 @@ fn run_session(
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
+    let mut target_wake = None;
     let mut aim = if aiming {
+        let (wake, notify) = TargetWake::pair()?;
+        target_wake = Some(wake);
         let mut policy = TargetingPolicy::new(targeting_settings);
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
@@ -413,6 +423,7 @@ fn run_session(
             policy,
             targeting_settings,
             map_feed.target_boost.clone(),
+            notify,
         )?)
     } else {
         None
@@ -436,7 +447,15 @@ fn run_session(
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        let read = stream.read(&mut buffer);
+        let read = if let Some(wake) = &mut target_wake {
+            match wake.wait(stream, AIM_POLL_INTERVAL) {
+                Ok(true) => stream.read(&mut buffer),
+                Ok(false) => Err(io::ErrorKind::WouldBlock.into()),
+                Err(error) => Err(error),
+            }
+        } else {
+            stream.read(&mut buffer)
+        };
         let received_at = Instant::now();
         match read {
             Ok(0) => {
@@ -455,7 +474,6 @@ fn run_session(
                     if !running.load(Ordering::SeqCst) {
                         break 'session;
                     }
-                    println!("{}", event_summary(&event));
                     let now_ms = now_unix_ms()?;
                     let boundary = map_change.observe(&event);
                     if routes.is_some() {
@@ -498,7 +516,12 @@ fn run_session(
                     if boundary.is_some()
                         || own_placement_changed
                         || matches!(event, ServerEvent::OwnId { .. })
+                        || matches!(&event, ServerEvent::ShotBegin { player_id, angle, velocity }
+                            if Some(*player_id) == bot_state.own_id()
+                                && !crate::players::is_debris(*angle, *velocity))
                     {
+                        // The server can answer an energy poll before executing the preceding
+                        // shot. A launch spends that report and any in-progress aim based on it.
                         if let Some(aim) = &aim {
                             aim.cancel();
                         }
@@ -563,16 +586,18 @@ fn run_session(
                             pending.last_map_event = Instant::now();
                         }
                     }
-                    if should_record_event(bot_index, &event) {
-                        let bot_specific = is_bot_specific(&event);
-                        append_event(
-                            &event_log,
-                            if bot_specific { Some(name) } else { None },
-                            now_unix_ms()?,
-                            &RecordedEvent::Inbound(event.clone()),
-                        )?;
+                    let own_energy = match &event {
+                        ServerEvent::OwnEnergy { energy, .. } => Some(*energy),
+                        _ => None,
+                    };
+                    recording::print(console, || event_summary(&event));
+                    if should_record_event(bot_index, &event)
+                        && let Some(log) = lock_event_log(&event_log)?
+                    {
+                        let bot = is_bot_specific(&event).then_some(name);
+                        log.event(now_unix_ms()?, bot, RecordedEvent::Inbound(event))?;
                     }
-                    if let ServerEvent::OwnEnergy { energy, .. } = event {
+                    if let Some(energy) = own_energy {
                         tally.lock().unwrap().energy = Some(energy);
                         latest_energy = Some(energy);
                         // On the end card the server simulates nothing: send no commands.
@@ -714,11 +739,11 @@ fn run_session(
                     if let Some(log) = lock_event_log(&event_log)?.as_deref_mut()
                         && result.job.capture_id == Some(log.capture_id())
                     {
-                        log.append_diagnostic(
+                        log.diagnostic(
                             now_ms,
                             name,
                             "target_discarded",
-                            &serde_json::json!({
+                            serde_json::json!({
                                 "reason": reason,
                                 "aim_queue_delay_ms": result.queue_delay.as_millis(),
                                 "search_duration_ms": result.search_duration_ms,
@@ -729,7 +754,7 @@ fn run_session(
                         )?;
                     }
                 } else if commit_target_result(
-                    &result,
+                    result,
                     &bot_state,
                     targeting_settings.angle_step_degrees,
                     stream,
@@ -738,6 +763,7 @@ fn run_session(
                     name,
                     running,
                     &mut planner,
+                    console,
                 )? {
                     // Energy captured before this command cannot fund a second decision.
                     latest_energy = None;
@@ -774,9 +800,7 @@ fn run_session(
                         let mut state = bot_state.snapshot_for_aim();
                         state.set_map_belief(belief.clone());
                         state.set_clock_ms(now_ms);
-                        let capture_id = lock_event_log(&event_log)?
-                            .as_deref()
-                            .map(EventLog::capture_id);
+                        let capture_id = lock_event_log(&event_log)?.map(|log| log.capture_id());
                         let route_input = routes.as_ref().map(|search| {
                             let matching_map = progress.matches_boundary(local_boundary.as_deref());
                             let batch = matching_map
@@ -886,7 +910,7 @@ fn start_next_map(
     feeds_map: bool,
     map_feed: &LiveMap,
     bot_state: &BotState,
-    event_log: &Option<Arc<Mutex<EventLog>>>,
+    event_log: &Option<Arc<Mutex<Recording>>>,
     now_ms: i64,
     source: BoundarySource,
     new_map_positions: &[(u32, f32, f32)],
@@ -905,10 +929,8 @@ fn start_next_map(
         eprintln!("LiveMap reset: new map epoch");
     }
     if let Some(log) = &mut log {
-        let closed = log.start_next_map(now_ms, source.as_str(), new_map_positions)?;
-        report_closed_capture(&closed);
-        tui::note(format!("Recording map in capture {}", log.capture_id()));
-        map_feed.set_capture(log.capture_id());
+        let capture = log.next_map(now_ms, source.as_str(), new_map_positions.to_vec())?;
+        map_feed.set_capture(capture);
     }
     Ok(())
 }
@@ -930,7 +952,7 @@ fn report_closed_capture(closed: &ClosedCapture) {
 }
 
 fn report_board_change(
-    event_log: &Option<Arc<Mutex<EventLog>>>,
+    event_log: &Option<Arc<Mutex<Recording>>>,
     name: &str,
     now_ms: i64,
     change: BoardChange,
@@ -945,15 +967,13 @@ fn report_board_change(
             "board mode over: resuming"
         }
     ));
-    if let Some(log) = event_log {
-        log.lock()
-            .map_err(|_| "event log mutex poisoned")?
-            .append_diagnostic(
-                now_ms,
-                name,
-                "board_mode",
-                &serde_json::json!({"active": active, "reason": reason}),
-            )?;
+    if let Some(log) = lock_event_log(event_log)? {
+        log.diagnostic(
+            now_ms,
+            name,
+            "board_mode",
+            serde_json::json!({"active": active, "reason": reason}),
+        )?;
     }
     Ok(())
 }
@@ -1085,6 +1105,7 @@ impl TargetWorker {
         policy: TargetingPolicy,
         settings: TargetingSettings,
         boost: Option<Arc<TargetBoost>>,
+        mut notify: std::os::unix::net::UnixStream,
     ) -> io::Result<Self> {
         let boosted_policy = boost
             .as_ref()
@@ -1150,6 +1171,9 @@ impl TargetWorker {
                     {
                         break;
                     }
+                    // The result channel is authoritative. A full wake socket already has
+                    // a notification pending; a closed one means the session has exited.
+                    let _ = notify.write_all(&[1]);
                 }
             })?;
         Ok(Self {
@@ -1226,16 +1250,120 @@ fn became_known(snapshot: &BotState, current: &BotState, shot: ShotChoice) -> bo
 
 /// The capture mutex serializes the validation, decision and shot with map rollover.
 fn commit_target_result(
-    result: &TargetResult,
+    result: TargetResult,
     live_state: &BotState,
     angle_step_degrees: u16,
     stream: &mut TcpStream,
     map_feed: &LiveMap,
-    event_log: &Option<Arc<Mutex<EventLog>>>,
+    event_log: &Option<Arc<Mutex<Recording>>>,
     name: &str,
     running: &AtomicBool,
     planner: &mut CommandPlanner,
+    console: Option<&mpsc::SyncSender<String>>,
 ) -> ClientResult<bool> {
+    let job = &result.job;
+    let choice = result.outcome.choice;
+    let capture = job.capture_id;
+    let mut log = lock_event_log(event_log)?;
+    if job.progress.epoch != map_feed.progress().epoch
+        || capture != log.as_deref().map(Recording::capture_id)
+        || !running.load(Ordering::SeqCst)
+    {
+        return Ok(false);
+    }
+
+    let now = now_unix_ms()?;
+    let expired = choice
+        .zip(result.verified.as_ref())
+        .is_some_and(|(shot, verified)| {
+            job.dispatched_at.elapsed() > crate::strategy::ROUTE_VERIFICATION_AGE
+                || !verified.can_fire(shot, live_state.step_rate(), now)
+        });
+    let prepared = result.verified.is_some();
+    let energy_received = job.energy_received;
+    let paths_fitted = job.belief.as_ref().and_then(|belief| belief.paths_fitted);
+    let map_wait_ms = job.wait_ms;
+    let fallback = job.fallback;
+    if let Some(log) = log.as_deref_mut() {
+        let contacts = job
+            .belief
+            .as_ref()
+            .map_or(&[][..], MapBelief::contact_points);
+        let Some(history) = live_state.decision_history(job.history, contacts) else {
+            return Ok(false);
+        };
+        let staged = log.history.stage(name, &history)?;
+        let history_position = staged.position();
+        let budget = planner.budget();
+        let budget = (budget.level(Instant::now()), budget.refill());
+        let recorded_name = name.to_owned();
+        log.record(move |log| {
+            let name = recorded_name;
+            let mut diagnostic = target_diagnostic(&result, angle_step_degrees, budget);
+            let sequence = log.append_staged_decision(now, &name, &mut diagnostic, staged)?;
+            if expired {
+                log.append_diagnostic(
+                    now,
+                    &name,
+                    "target_discarded",
+                    &serde_json::json!({
+                        "reason": "prepared_expired_before_send",
+                        "decision_sequence": sequence,
+                        "aim_queue_delay_ms": result.queue_delay.as_millis(),
+                        "search_duration_ms": result.search_duration_ms,
+                        "map_wait_tier": result.job.wait_tier,
+                        "map_wait_ms": result.job.wait_ms,
+                        "route_search": result.route_diagnostics(),
+                    }),
+                )?;
+            }
+            Ok(())
+        })?;
+        log.history.advance(name, history_position);
+    }
+    if expired {
+        return Ok(false);
+    }
+    if let Some(shot) = choice {
+        let (velocity, angle, priority) = shot_of_choice(shot);
+        let sent = running.load(Ordering::SeqCst)
+            && send_shot(
+                stream,
+                log.as_deref_mut(),
+                name,
+                planner,
+                velocity,
+                angle,
+                priority,
+            )?;
+        let write_elapsed = sent.then(|| energy_received.elapsed().as_micros());
+        drop(log);
+        if prepared && let Some(elapsed) = write_elapsed {
+            recording::print(console, || {
+                format!(
+                    "PreparedShotTiming bot={name} capture={capture:?} fitted={paths_fitted:?} energy_to_write_us={elapsed}"
+                )
+            });
+        }
+        recording::print(console, || {
+            format!(
+                "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={map_wait_ms} fallback={fallback}",
+                shot.reason,
+                shot.velocity,
+                shot.angle_degrees,
+                shot.miss_distance,
+                shot.information_score
+            )
+        });
+    }
+    Ok(choice.is_some())
+}
+
+fn target_diagnostic(
+    result: &TargetResult,
+    angle_step_degrees: u16,
+    budget: (f64, f64),
+) -> serde_json::Value {
     let TargetResult {
         job,
         outcome,
@@ -1245,7 +1373,6 @@ fn commit_target_result(
     } = result;
     let TargetJob {
         state: bot_state,
-        history,
         belief: map_belief,
         report: update_report,
         progress,
@@ -1255,140 +1382,52 @@ fn commit_target_result(
         wait_tier,
         staged_map_wait,
         map_source,
-        capture_id,
         ..
     } = job;
-    let choice = outcome.choice;
-    let diagnostic = event_log.as_ref().map(|_| {
-        let belief = map_belief.as_ref().map(MapBelief::compact_diagnostic_json);
-        let decision = choice.map(|choice| {
-            serde_json::json!({
-                "reason": format!("{:?}", choice.reason),
-                "velocity": choice.velocity,
-                "angle_degrees": choice.angle_degrees,
-                "miss_distance": choice.miss_distance,
-                "predicted_hit": choice.predicted_hit,
-                "predicted_victim": choice.predicted_victim,
-                "information_score": choice.information_score,
-                "uncertainty_available": choice.uncertainty_available,
-                "covered_fraction": choice.covered_fraction,
-                "contact_before_target": choice.contact_before_target,
-                "victim_doom": choice.victim_doom,
-                "doomed_hits_skipped": choice.doomed_hits_skipped,
-                "victim_energy": choice.victim_energy,
-                "victim_bounty": choice.victim_bounty,
-                "flight_ticks": choice.flight_ticks,
-            })
-        });
+    let belief = map_belief.as_ref().map(MapBelief::compact_diagnostic_json);
+    let decision = outcome.choice.map(|choice| {
         serde_json::json!({
-                "energy": energy,
-                "map_epoch": progress.epoch,
-                "map_submitted_watermark": progress.submitted,
-                "map_processed_watermark": progress.processed,
-                "map_pending_events": progress.pending,
-                "map_pending_paths": progress.pending_paths,
-                "map_source": map_source,
-                "map_belief_version": progress.belief_version,
-                "map_belief": belief,
-                "map_update_report": update_report,
-                "bot_state": bot_state.compact_diagnostic_snapshot(),
-                "angle_step_degrees": angle_step_degrees,
-                "search_duration_ms": search_duration_ms,
-                "aim_queue_delay_ms": queue_delay.as_millis(),
-                "map_wait_ms": wait_ms,
-                "map_wait_tier": wait_tier,
-                "map_wait_policy": if *staged_map_wait { "staged" } else { "legacy" },
-                "map_wait_fallback": fallback,
-                "route_search": result.route_diagnostics(),
-                "choice": decision,
-                "decision": outcome.diagnostic_json(),
+            "reason": format!("{:?}", choice.reason),
+            "velocity": choice.velocity,
+            "angle_degrees": choice.angle_degrees,
+            "miss_distance": choice.miss_distance,
+            "predicted_hit": choice.predicted_hit,
+            "predicted_victim": choice.predicted_victim,
+            "information_score": choice.information_score,
+            "uncertainty_available": choice.uncertainty_available,
+            "covered_fraction": choice.covered_fraction,
+            "contact_before_target": choice.contact_before_target,
+            "victim_doom": choice.victim_doom,
+            "doomed_hits_skipped": choice.doomed_hits_skipped,
+            "victim_energy": choice.victim_energy,
+            "victim_bounty": choice.victim_bounty,
+            "flight_ticks": choice.flight_ticks,
         })
     });
-    let mut log = lock_event_log(event_log)?;
-    if progress.epoch != map_feed.progress().epoch
-        || *capture_id != log.as_deref().map(EventLog::capture_id)
-        || !running.load(Ordering::SeqCst)
-    {
-        return Ok(false);
-    }
-    let decision_sequence = if let Some((log, mut diagnostic)) = log.as_deref_mut().zip(diagnostic)
-    {
-        diagnostic["byte_budget"] = byte_budget_json(planner);
-        let contacts = map_belief
-            .as_ref()
-            .map_or(&[][..], MapBelief::contact_points);
-        let Some(history) = live_state.decision_history(*history, contacts) else {
-            return Ok(false);
-        };
-        Some(log.append_target_decision(now_unix_ms()?, name, &mut diagnostic, history)?)
-    } else {
-        None
-    };
-    let mut sent = false;
-    if let Some(shot) = choice {
-        let (velocity, angle, priority) = shot_of_choice(shot);
-        if running.load(Ordering::SeqCst) {
-            if let Some(verified) = &result.verified {
-                // Recording may have taken time since selection. Recheck the race and age
-                // immediately before allocating the outbound byte budget.
-                let now_ms = now_unix_ms()?;
-                if job.dispatched_at.elapsed() > crate::strategy::ROUTE_VERIFICATION_AGE
-                    || progress.epoch != map_feed.progress().epoch
-                    || !verified.can_fire(shot, live_state.step_rate(), now_ms)
-                {
-                    if let Some(log) = log.as_deref_mut() {
-                        log.append_diagnostic(
-                            now_ms,
-                            name,
-                            "target_discarded",
-                            &serde_json::json!({
-                                "reason": "prepared_expired_before_send",
-                                "decision_sequence": decision_sequence,
-                                "aim_queue_delay_ms": result.queue_delay.as_millis(),
-                                "search_duration_ms": result.search_duration_ms,
-                                "map_wait_tier": result.job.wait_tier,
-                                "map_wait_ms": result.job.wait_ms,
-                                "route_search": result.route_diagnostics(),
-                            }),
-                        )?;
-                    }
-                    return Ok(false);
-                }
-            }
-            sent = send_shot(
-                stream,
-                log.as_deref_mut(),
-                name,
-                planner,
-                velocity,
-                angle,
-                priority,
-            )?;
-        }
-    }
-    let write_elapsed = sent.then(|| job.energy_received.elapsed().as_micros());
-    drop(log);
-    if result.verified.is_some()
-        && let Some(elapsed) = write_elapsed
-    {
-        println!(
-            "PreparedShotTiming bot={name} capture={capture_id:?} fitted={:?} energy_to_write_us={elapsed}",
-            map_belief.as_ref().and_then(|belief| belief.paths_fitted)
-        );
-    }
-    if let Some(choice) = &choice {
-        println!(
-            "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={} fallback={}",
-            choice.reason,
-            choice.velocity,
-            choice.angle_degrees,
-            choice.miss_distance,
-            choice.information_score,
-            wait_ms,
-            fallback
-        );
-    }
-    Ok(choice.is_some())
+    serde_json::json!({
+            "energy": energy,
+            "map_epoch": progress.epoch,
+            "map_submitted_watermark": progress.submitted,
+            "map_processed_watermark": progress.processed,
+            "map_pending_events": progress.pending,
+            "map_pending_paths": progress.pending_paths,
+            "map_source": map_source,
+            "map_belief_version": progress.belief_version,
+            "map_belief": belief,
+            "map_update_report": update_report,
+            "bot_state": bot_state.compact_diagnostic_snapshot(),
+            "angle_step_degrees": angle_step_degrees,
+            "search_duration_ms": search_duration_ms,
+            "aim_queue_delay_ms": queue_delay.as_millis(),
+            "map_wait_ms": wait_ms,
+            "map_wait_tier": wait_tier,
+            "map_wait_policy": if *staged_map_wait { "staged" } else { "legacy" },
+            "map_wait_fallback": fallback,
+            "route_search": result.route_diagnostics(),
+            "choice": decision,
+            "decision": outcome.diagnostic_json(),
+            "byte_budget": {"level_bytes": budget.0, "refill_bytes_per_second": budget.1},
+    })
 }
 
 /// Predicted hits may spend the byte reserve; approach and probe shots may not.
@@ -1416,7 +1455,7 @@ fn byte_budget_json(planner: &mut CommandPlanner) -> serde_json::Value {
 /// Send one shot if the byte budget covers it at its priority; otherwise record the deferral.
 fn send_shot(
     stream: &mut TcpStream,
-    mut log: Option<&mut EventLog>,
+    log: Option<&mut Recording>,
     name: &str,
     planner: &mut CommandPlanner,
     velocity: f64,
@@ -1427,12 +1466,8 @@ fn send_shot(
         Some(commands) => {
             for command in commands {
                 let line = command.wire_line()?;
-                if let Some(log) = log.as_deref_mut() {
-                    log.append_for_bot(
-                        now_unix_ms()?,
-                        Some(name),
-                        &RecordedEvent::Outbound(command),
-                    )?;
+                if let Some(log) = &log {
+                    log.event(now_unix_ms()?, Some(name), RecordedEvent::Outbound(command))?;
                 }
                 stream.write_all(line.as_bytes())?;
             }
@@ -1443,11 +1478,11 @@ fn send_shot(
                 "{name}: shot deferred, the byte budget is too low ({priority:?})"
             ));
             if let Some(log) = log {
-                log.append_diagnostic(
+                log.diagnostic(
                     now_unix_ms()?,
                     name,
                     "byte_budget_deferred",
-                    &serde_json::json!({
+                    serde_json::json!({
                         "velocity": velocity,
                         "angle_degrees": angle,
                         "priority": format!("{priority:?}"),
@@ -1493,40 +1528,30 @@ fn event_summary(event: &ServerEvent) -> String {
 /// Write a command the byte budget has already covered.
 fn send_command(
     stream: &mut TcpStream,
-    event_log: &Option<Arc<Mutex<EventLog>>>,
+    event_log: &Option<Arc<Mutex<Recording>>>,
     bot_name: &str,
     command: ClientCommand,
 ) -> ClientResult<()> {
     let line = command.wire_line()?;
-    append_event(
-        event_log,
-        bot_name.into(),
-        now_unix_ms()?,
-        &RecordedEvent::Outbound(command),
-    )?;
+    let log = lock_event_log(event_log)?;
+    if let Some(log) = &log {
+        log.event(
+            now_unix_ms()?,
+            Some(bot_name),
+            RecordedEvent::Outbound(command),
+        )?;
+    }
     stream.write_all(line.as_bytes())?;
     Ok(())
 }
 
 fn lock_event_log(
-    event_log: &Option<Arc<Mutex<EventLog>>>,
-) -> ClientResult<Option<std::sync::MutexGuard<'_, EventLog>>> {
+    event_log: &Option<Arc<Mutex<Recording>>>,
+) -> ClientResult<Option<std::sync::MutexGuard<'_, Recording>>> {
     Ok(event_log
         .as_ref()
         .map(|log| log.lock().map_err(|_| "event log mutex poisoned"))
         .transpose()?)
-}
-
-fn append_event(
-    event_log: &Option<Arc<Mutex<EventLog>>>,
-    bot_name: Option<&str>,
-    timestamp_unix_ms: i64,
-    event: &RecordedEvent,
-) -> ClientResult<()> {
-    if let Some(mut log) = lock_event_log(event_log)? {
-        log.append_for_bot(timestamp_unix_ms, bot_name, event)?;
-    }
-    Ok(())
 }
 
 /// Leading text bytes before the first binary frame. Until the server processes `b 8` it
@@ -1576,6 +1601,74 @@ fn read_prompt(reader: &mut impl Read) -> ClientResult<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn commands_reach_the_socket_while_the_capture_writer_is_blocked() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let metadata = CaptureMetadata {
+            started_at_unix_ms: 1,
+            process_id: 42,
+            host: "localhost".into(),
+            port: 3490,
+            client_name: "Einstein".into(),
+            protocol_version: 8,
+        };
+        let capture = EventLog::create(":memory:", &metadata).unwrap();
+        let mut writer = Recording::spawn(capture).unwrap();
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        writer
+            .record(move |_| {
+                started.send(())?;
+                blocked.recv()?;
+                Ok(())
+            })
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut planner = CommandPlanner::new(Instant::now());
+        let sent = send_shot(
+            &mut stream,
+            Some(&mut writer),
+            "Einstein",
+            &mut planner,
+            12.0,
+            45.0,
+            Priority::Hit,
+        );
+        let mut reader = BufReader::new(peer);
+        let mut first = String::new();
+        let mut second = String::new();
+        let got_first = reader.read_line(&mut first);
+        let got_second = reader.read_line(&mut second);
+        let (report, rows) = mpsc::channel();
+        let enqueued = writer.record(move |log| {
+            report.send(log.read_events()?)?;
+            Ok(())
+        });
+        release.send(()).unwrap();
+        writer.finish(2).unwrap();
+        assert!(sent.unwrap());
+        got_first.unwrap();
+        got_second.unwrap();
+        assert_eq!(first.trim(), "v 12");
+        assert_eq!(second.trim(), "45");
+        enqueued.unwrap();
+        let events = rows.try_recv().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.kind(), "set_velocity");
+        assert_eq!(events[1].event.kind(), "set_angle");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.bot_name.as_deref() == Some("Einstein"))
+        );
+    }
 
     #[test]
     fn map_wait_allows_slow_fits_but_has_a_short_maximum() {
@@ -1784,16 +1877,19 @@ mod tests {
             now_unix_ms().unwrap()
         ));
         let log = Arc::new(Mutex::new(
-            EventLog::create(
-                &path,
-                &CaptureMetadata {
-                    started_at_unix_ms: 1,
-                    process_id: 42,
-                    host: "localhost".into(),
-                    port: 3490,
-                    client_name: "Einstein".into(),
-                    protocol_version: 8,
-                },
+            Recording::spawn(
+                EventLog::create(
+                    &path,
+                    &CaptureMetadata {
+                        started_at_unix_ms: 1,
+                        process_id: 42,
+                        host: "localhost".into(),
+                        port: 3490,
+                        client_name: "Einstein".into(),
+                        protocol_version: 8,
+                    },
+                )
+                .unwrap(),
             )
             .unwrap(),
         ));
@@ -1816,6 +1912,7 @@ mod tests {
                 &Mutex::new(SessionTally::new("Einstein")),
                 None,
                 routes.as_ref(),
+                None,
             )
         });
         // The pending fit has not finished when either policy fires.
@@ -1830,6 +1927,7 @@ mod tests {
         server.join().unwrap();
         drop(feed);
         fitter.join().unwrap();
+        log.lock().unwrap().drain().unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
         let data: String = db.query_row(
             "SELECT data_json FROM diagnostics WHERE kind = 'target_decision' ORDER BY sequence LIMIT 1",
@@ -1883,6 +1981,15 @@ mod tests {
 
     #[test]
     fn reads_events_during_aim_and_discards_a_hit_after_victim_replacement() {
+        assert_aim_invalidated_during_worker_search(false);
+    }
+
+    #[test]
+    fn own_shot_begin_invalidates_an_earlier_energy_report() {
+        assert_aim_invalidated_during_worker_search(true);
+    }
+
+    fn assert_aim_invalidated_during_worker_search(own_launch: bool) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
 
@@ -1921,6 +2028,7 @@ mod tests {
                 &feed,
                 &client_tally,
                 Some(pool),
+                None,
                 None,
             )
         });
@@ -1965,10 +2073,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Replace the victim at the same position, then send a telemetry marker that the
-        // test can observe while the single targeting pool thread is still blocked.
+        // Invalidate the decision, then send a telemetry marker that the test can observe
+        // while the single targeting pool thread is still blocked.
         packet.clear();
-        for n in [2u32, 2, 3, 2, 200.0f32.to_bits(), 100.0f32.to_bits(), 6, 1] {
+        if own_launch {
+            packet.extend(5u32.to_ne_bytes());
+            packet.extend(1u32.to_ne_bytes());
+            packet.extend(130f64.to_ne_bytes());
+            packet.extend(5f64.to_ne_bytes());
+        } else {
+            for n in [2u32, 2, 3, 2, 200.0f32.to_bits(), 100.0f32.to_bits()] {
+                packet.extend(n.to_ne_bytes());
+            }
+        }
+        for n in [6u32, 1] {
             packet.extend(n.to_ne_bytes());
         }
         packet.extend(172.0f64.to_ne_bytes());
@@ -1995,10 +2113,7 @@ mod tests {
 
         line.clear();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(
-            line, "u\n",
-            "a result for the replaced victim sent a command"
-        );
+        assert_eq!(line, "u\n", "an invalidated aim sent a command");
         socket.shutdown(Shutdown::Both).unwrap();
         client.join().unwrap().unwrap();
     }
@@ -2071,6 +2186,7 @@ mod tests {
                 None,
                 &feed,
                 &Mutex::new(SessionTally::new("Einstein")),
+                None,
                 None,
                 None,
             );
@@ -2159,16 +2275,19 @@ mod tests {
             now_unix_ms().unwrap()
         ));
         let log = Arc::new(Mutex::new(
-            EventLog::create_session(
-                &path,
-                &CaptureMetadata {
-                    started_at_unix_ms: 1,
-                    process_id: 42,
-                    host: "localhost".into(),
-                    port: 3490,
-                    client_name: "Einstein".into(),
-                    protocol_version: 8,
-                },
+            Recording::spawn(
+                EventLog::create_session(
+                    &path,
+                    &CaptureMetadata {
+                        started_at_unix_ms: 1,
+                        process_id: 42,
+                        host: "localhost".into(),
+                        port: 3490,
+                        client_name: "Einstein".into(),
+                        protocol_version: 8,
+                    },
+                )
+                .unwrap(),
             )
             .unwrap(),
         ));
@@ -2194,6 +2313,7 @@ mod tests {
                 &Mutex::new(SessionTally::new("Einstein")),
                 None,
                 None,
+                None,
             )
         });
         assert_eq!(
@@ -2217,6 +2337,7 @@ mod tests {
         assert_eq!(commands.len(), 2, "{lines:?}");
         assert!(commands[0].starts_with("v "));
 
+        log.lock().unwrap().drain().unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
         let second_capture = log.lock().unwrap().capture_id();
         assert_ne!(second_capture, first_capture);

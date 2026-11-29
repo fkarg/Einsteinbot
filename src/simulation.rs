@@ -438,6 +438,94 @@ mod tests {
     }
 
     #[test]
+    fn recorded_planet_error_turns_a_grazing_miss_into_a_predicted_hit() {
+        // Capture 98 decision 21618, ShotBegin 21621 and ShotFin 21687. The launch
+        // and intended victim stayed put. Substitute only one fitted planet to
+        // isolate how the field error changes this shot.
+        let disclosed = PlanetMap {
+            planets: [
+                (48.163219, 61.290894, 36.294409),
+                (1759.871044, 464.745976, 23.756702),
+                (1433.440613, 464.648946, 30.622680),
+                (607.697663, 370.194727, 39.388724),
+                (1286.762735, 193.022193, 28.891162),
+                (514.954403, 986.281086, 32.686696),
+                (296.671666, 798.999450, 39.154094),
+                (1302.543500, 956.186518, 22.954359),
+                (537.490806, 553.271705, 36.445858),
+                (782.060524, 71.790101, 37.088607),
+                (1818.622474, 784.410166, 39.450211),
+                (110.325671, 726.290828, 23.257033),
+                (58.710162, 1020.575751, 21.433950),
+                (390.493915, 598.887331, 20.423872),
+                (789.370494, 373.604491, 27.128478),
+                (1811.453574, 423.946836, 23.444960),
+                (1141.943306, 68.238801, 36.065461),
+                (171.117373, 344.435746, 20.239283),
+                (948.142406, 764.421196, 32.504912),
+                (103.978807, 295.234341, 21.143625),
+                (300.078533, 253.329789, 30.643360),
+                (501.753280, 844.678603, 20.745238),
+                (1337.380749, 513.697326, 32.125563),
+                (443.204466, 705.125166, 38.915004),
+            ]
+            .into_iter()
+            .map(|(x, y, radius): (f64, f64, f64)| crate::protocol::Planet {
+                x,
+                y,
+                radius,
+                mass: radius.powi(3) / 10.0,
+            })
+            .collect(),
+        };
+        let mut perturbed = disclosed.clone();
+        perturbed.planets[19] = crate::protocol::Planet {
+            x: 103.356198,
+            y: 291.433229,
+            radius: 20.950078,
+            mass: 919.511021,
+        };
+        let launch = Point {
+            x: 609.4312,
+            y: 18.797123,
+        };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: -164.0,
+            velocity: 14.0,
+            points: vec![launch.clone()],
+        };
+        let players = [
+            (1, Vec2::new(f64::from(launch.x), f64::from(launch.y))),
+            (3, Vec2::new(41.914276, 628.685669)),
+        ];
+        let simulate = |map, player_radius| {
+            simulate_targeting_shot(
+                map,
+                &shot,
+                WorldParameters::default(),
+                180,
+                &players,
+                player_radius,
+            )
+            .unwrap()
+        };
+
+        let oracle = simulate(&disclosed, 4.0);
+        assert_eq!(oracle.termination, Termination::PlanetCollision(12));
+        assert_eq!(oracle.points.len(), 92);
+        let near_pass = &oracle.points[61];
+        assert!((near_pass.x - 37.75484).hypot(near_pass.y - 624.3382) < 0.005);
+        assert_eq!(
+            simulate(&disclosed, 5.0).termination,
+            Termination::PlayerCollision(3),
+        );
+        let prediction = simulate(&perturbed, 4.0);
+        assert_eq!(prediction.termination, Termination::PlayerCollision(3));
+        assert_eq!(prediction.points.len(), 62);
+    }
+
+    #[test]
     fn targeting_stops_at_planet_before_reaching_player() {
         let shot = ShotObservation {
             player_id: 1,

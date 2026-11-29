@@ -24,6 +24,7 @@ use crate::map::Vec2;
 use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
 use nalgebra::{Matrix5, Vector5};
+use std::sync::Arc;
 
 /// An acceleration that moves a shot by about one unit over 100 ticks (`a t^2 / 2`), about five
 /// times the f32 rounding floor of a row near coordinate 1000. Below it a correction cannot move
@@ -93,7 +94,7 @@ pub struct ResidualCorrection {
     cell: f64,
     nx: usize,
     ny: usize,
-    values: Vec<[f64; 2]>,
+    values: Arc<[[f64; 2]]>,
     /// The process length the field decays at (world units).
     pub length: f64,
     /// Largest correction magnitude on the raster.
@@ -378,7 +379,7 @@ fn spread(
         cell,
         nx,
         ny,
-        values,
+        values: values.into(),
         length,
         max_magnitude,
         rows: rows.len(),

@@ -202,6 +202,8 @@ Recording is on by default. `--no-record` disables it; `--db-path PATH` picks an
 
 The database stores one capture per map. Each event gets a sequence number (per capture) and a timestamp.
 
+- Sessions enqueue records in sequence order. A dedicated thread saves them in SQLite batches. Normal shutdown flushes the queue. An immediate exit, including a second Ctrl+C, can lose records still in the queue. A writer that fails or cannot keep up stops the run and reports the error.
+- Detailed console output runs separately and may skip lines if its own queue backs up. SQLite captures still contain the events the recorder accepted.
 - Each parsed shared world event is recorded once. Each bot's own events (identity, energy) and semantic outbound commands are tagged by bot name.
 - With several clients, the first connection writes shared world events and rolls the capture over at each map boundary it detects. Every connection writes its own tagged events into the current capture. Events another connection sends around a boundary can land on either side of it.
 - Older databases are upgraded by adding a nullable `bot_name` column; single-client events remain untagged.
