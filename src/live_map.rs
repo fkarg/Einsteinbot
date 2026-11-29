@@ -36,6 +36,7 @@ struct Published {
     processed: u64,
     belief: Option<MapBelief>,
     belief_version: u64,
+    boundary_anchor: Option<(u32, u32, u32)>,
     /// Work and timings of the estimator update that published `belief` (`None` when the fit
     /// function does not report, as in tests).
     report: Option<UpdateReport>,
@@ -212,6 +213,37 @@ pub(crate) struct MapProgress {
     pub pending: usize,
     pub pending_paths: usize,
     pub belief_version: Option<u64>,
+    pub(crate) boundary_anchor: Option<(u32, u32, u32)>,
+}
+
+impl MapProgress {
+    /// The two TCP streams have observed compatible evidence of the same new round.
+    pub(crate) fn matches_boundary(self, local: Option<&[(u32, f32, f32)]>) -> bool {
+        match (self.epoch, self.boundary_anchor, local) {
+            (0, None, None) => true,
+            (_, Some(anchor), Some(positions)) => positions
+                .iter()
+                .any(|&(id, x, y)| (id, x.to_bits(), y.to_bits()) == anchor),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn route_map_evidence_blocks_both_orders_of_rollover() {
+    let local = [(1, 100.0, 200.0), (2, 400.0, 500.0)];
+    let old = MapProgress::default();
+    let canonical = MapProgress {
+        epoch: 1,
+        boundary_anchor: Some((1, 100.0f32.to_bits(), 200.0f32.to_bits())),
+        ..old
+    };
+    assert!(old.matches_boundary(None));
+    assert!(!old.matches_boundary(Some(&local)));
+    assert!(!canonical.matches_boundary(None));
+    assert!(!canonical.matches_boundary(Some(&[(1, 100.0, 201.0)])));
+    assert!(canonical.matches_boundary(Some(&local)));
 }
 
 pub(crate) type MapSnapshot = (MapProgress, Option<MapBelief>, Option<UpdateReport>);
@@ -508,11 +540,14 @@ impl LiveMap {
     }
 
     /// A new map epoch.
-    pub(crate) fn reset(&self) {
+    pub(crate) fn reset(&self, positions: &[(u32, f32, f32)]) {
         let mut state = self.published.lock().unwrap();
         state.fit_cancel.store(true, Ordering::SeqCst);
         state.fit_cancel = Arc::new(AtomicBool::new(false));
         state.epoch += 1;
+        state.boundary_anchor = positions
+            .first()
+            .map(|&(id, x, y)| (id, x.to_bits(), y.to_bits()));
         state.submitted = 0;
         state.processed = 0;
         state.belief = None;
@@ -637,6 +672,7 @@ impl Published {
             pending: self.pending,
             pending_paths: self.pending_path_arrivals.len(),
             belief_version: self.belief.as_ref().map(|_| self.belief_version),
+            boundary_anchor: self.boundary_anchor,
         }
     }
 }
@@ -869,7 +905,7 @@ mod tests {
         let (updating, belief) = feed.snapshot();
         assert!(updating);
         assert!(belief.is_some());
-        feed.reset();
+        feed.reset(&[]);
         assert!(feed.snapshot().1.is_none());
         release_tx.send(()).unwrap();
         drop(feed);
@@ -902,6 +938,7 @@ mod tests {
                 pending: 2,
                 pending_paths: 0,
                 belief_version: None,
+                boundary_anchor: None,
             }
         );
         release_tx.send(()).unwrap();
@@ -917,7 +954,7 @@ mod tests {
         assert!(belief.is_some());
         assert_eq!(checked, Some(2));
         assert_eq!(progress.belief_version, checked);
-        feed.reset();
+        feed.reset(&[]);
         assert_eq!(feed.progress().belief_version, None);
         drop(feed);
         worker.join().unwrap();
@@ -939,7 +976,7 @@ mod tests {
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(feed.snapshot().0);
-        feed.reset();
+        feed.reset(&[]);
         cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!feed.snapshot().0);
         assert!(feed.snapshot().1.is_none());
@@ -982,7 +1019,7 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         feed.observe(&ServerEvent::PlayerLeave { player_id: 2 })
             .unwrap();
-        feed.reset();
+        feed.reset(&[]);
         feed.observe(&ServerEvent::PlayerPosition {
             player_id: 1,
             x: 10.0,
@@ -1074,7 +1111,7 @@ mod tests {
         assert!(part["calls"].is_u64());
         assert!(part["total_ms"].is_f64());
         assert!(part["longest_ms"].is_f64());
-        feed.reset();
+        feed.reset(&[]);
         assert!(feed.snapshot_with_progress().2.is_none());
         drop(feed);
         worker.join().unwrap();
@@ -1105,7 +1142,7 @@ mod tests {
             radius: 30.0,
             mass: 2700.0,
         }];
-        feed.reset();
+        feed.reset(&[]);
         feed.set_truth(truth.clone());
         feed.set_capture(7);
         feed.observe(&shot(200.0)).unwrap();
@@ -1164,7 +1201,7 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         feed.observe(&event).unwrap();
         let published = Arc::clone(&feed.published);
-        feed.reset();
+        feed.reset(&[]);
         drop(feed);
         release_tx.send(()).unwrap();
         worker.join().unwrap();
@@ -1196,7 +1233,7 @@ mod tests {
         feed.observe(&event).unwrap();
         let reset_feed = feed.clone();
         let resetter = thread::spawn(move || {
-            reset_feed.reset();
+            reset_feed.reset(&[]);
             reset_feed.observe(&event).unwrap();
             processed_tx.send(()).unwrap();
         });

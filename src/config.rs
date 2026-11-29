@@ -20,6 +20,7 @@ pub struct AppConfig {
     pub oracle_map_for_policy: bool,
     /// Use the experimental fitted-path tiers for targeting's map wait.
     pub staged_map_wait: bool,
+    pub precompute_targets: bool,
     pub clients: usize,
     pub db_path: PathBuf,
     /// The known total planet count of the server's maps (its `planets` setting, 1-64), used as
@@ -51,6 +52,7 @@ struct CliOptions {
     targeting: Option<bool>,
     oracle_map_for_policy: Option<bool>,
     staged_map_wait: Option<bool>,
+    precompute_targets: Option<bool>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -71,6 +73,7 @@ struct FileOptions {
     targeting: Option<bool>,
     oracle_map_for_policy: Option<bool>,
     staged_map_wait: Option<bool>,
+    precompute_targets: Option<bool>,
     clients: Option<usize>,
     db_path: Option<PathBuf>,
     planets: Option<usize>,
@@ -90,6 +93,7 @@ struct EnvOptions {
     targeting: Option<String>,
     oracle_map_for_policy: Option<String>,
     staged_map_wait: Option<String>,
+    precompute_targets: Option<String>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -142,6 +146,7 @@ impl EnvOptions {
             targeting: get("EINSTEINBOT_TARGETING"),
             oracle_map_for_policy: get("EINSTEINBOT_ORACLE_MAP"),
             staged_map_wait: get("EINSTEINBOT_STAGED_MAP_WAIT"),
+            precompute_targets: get("EINSTEINBOT_PRECOMPUTE_TARGETS"),
             clients: get("EINSTEINBOT_CLIENTS"),
             db_path: get("EINSTEINBOT_DB_PATH").map(PathBuf::from),
             planets: get("EINSTEINBOT_PLANETS"),
@@ -270,6 +275,13 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         } else {
             file.staged_map_wait.unwrap_or(false)
         },
+        precompute_targets: if let Some(value) = cli.precompute_targets {
+            value
+        } else if let Some(value) = env.precompute_targets {
+            parse_bool(&value, "EINSTEINBOT_PRECOMPUTE_TARGETS")?
+        } else {
+            file.precompute_targets.unwrap_or(false)
+        },
         clients,
         db_path: cli
             .db_path
@@ -330,6 +342,8 @@ where
             "--no-target" => options.targeting = Some(false),
             "--oracle-map" => options.oracle_map_for_policy = Some(true),
             "--no-oracle-map" => options.oracle_map_for_policy = Some(false),
+            "--precompute-targets" => options.precompute_targets = Some(true),
+            "--no-precompute-targets" => options.precompute_targets = Some(false),
             "--staged-map-wait" => options.staged_map_wait = Some(true),
             "--no-staged-map-wait" => options.staged_map_wait = Some(false),
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
@@ -403,6 +417,8 @@ fn help_text() -> &'static str {
        --no-target         Disable targeting (observe only)\n\
        --oracle-map        Allow local Planets events to drive targeting\n\
        --no-oracle-map     Ignore Planets events for targeting (default)\n\
+       --precompute-targets  Prepare experimental Newton routes before energy arrives (default off)\n\
+       --no-precompute-targets  Use only ordinary trajectory search\n\
        --staged-map-wait   Experimentally shorten targeting waits as paths are fitted\n\
        --no-staged-map-wait  Use the standard targeting wait (default)\n\
        --clients N         Run N local bot connections (default: 1, max: 16)\n\
@@ -415,7 +431,7 @@ fn help_text() -> &'static str {
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _STAGED_MAP_WAIT, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _STAGED_MAP_WAIT, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
 }
 
 #[cfg(test)]

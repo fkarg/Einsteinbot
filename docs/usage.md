@@ -82,6 +82,7 @@ dummy = false
 targeting = true
 oracle_map_for_policy = false
 staged_map_wait = false
+precompute_targets = false
 clients = 1
 # planets = 24   # known planet count of the server's maps; omit to estimate
 # learn_planets = true   # learn the count over the session (from planets when given)
@@ -104,6 +105,7 @@ cargo run -- --config einsteinbot.toml
 | targeting | `--target`, `--no-target` | `EINSTEINBOT_TARGETING` | on |
 | oracle map | `--oracle-map`, `--no-oracle-map` | `EINSTEINBOT_ORACLE_MAP` | off |
 | staged map wait | `--staged-map-wait`, `--no-staged-map-wait` | `EINSTEINBOT_STAGED_MAP_WAIT` | off |
+| prepare targets before energy arrives | `--precompute-targets`, `--no-precompute-targets` | `EINSTEINBOT_PRECOMPUTE_TARGETS` | off |
 | clients | `--clients N` | `EINSTEINBOT_CLIENTS` | 1 |
 | planet count | `--planets N` | `EINSTEINBOT_PLANETS` | estimated |
 | learn planet count | `--learn-planets` | `EINSTEINBOT_LEARN_PLANETS` | off |
@@ -364,6 +366,7 @@ Measured and left out (P24 replays; game state held still while the bot waits):
 - The estimator can lend one worker after 15 seconds and 48 fitted paths, if the oldest queued path is younger than 250 ms, at most four are pending, and at least two aims waited 10 ms for a pool slot in the last three seconds. It reclaims the worker if more than eight paths wait, the oldest wait reaches 500 ms, aim activity stops, or the map resets. A handoff briefly pauses new aim admission while existing searches finish. After reclaiming a worker, it waits at least three seconds before lending again. The estimator changes the split between work calls. Small allocations and oracle mode use fixed splits.
 - The estimator can process up to eight already queued events in arrival order and publish once for that batch. Each path still gets its own noise update and local refit. Recorded decisions include `aim_queue_delay_ms` and the capture records rejected results as `target_discarded`.
 - By default a bot waits for submitted map work to finish and for 300 ms of map quiet, with a 500 ms deadline. With `--staged-map-wait`, the latest published belief sets that deadline. The standard wait applies below 96 fitted paths, the deadline drops to 150 ms at 96–191, and the bot skips map waiting at 192 or more. The same snapshot supplies the map for the aim. These thresholds control timing. Map accuracy still depends on which routes the estimator has seen. `map_wait_fallback` marks a deadline reached before the map was quiet and caught up. `map_wait_ms` measures the pending request's age at dispatch. It can include socket processing, time behind an active aim, and time spent in an earlier tier.
+- Try `--staged-map-wait --precompute-targets` to prepare Newton trajectories on one shared background worker once the online fit has seen 96 paths. The worker proposes short routes at several energy levels using active positions. At an ordinary energy-driven aim, the session can recheck ready routes against the captured map, the full current roster, and in-flight shots. Firing control ranks those verified hits using the actual energy and current race clock. A stale or unavailable route goes through ordinary search. The `route_search` diagnostic distinguishes readiness, refresh in progress, projectile verification, and the final choice. A prepared shot still has to pass the normal byte budget and socket checks.
 - The bot keeps firing with the latest published belief while fitting proceeds, using a flat field before the first fit. A map reset clears the old belief.
 - `map_updating=true` in `TargetChoice` means the shot used a belief that may lag behind the most recent observations.
 - `TargetChoice` logs also include covariance availability, covered fraction, and whether a known contact is near the predicted route.

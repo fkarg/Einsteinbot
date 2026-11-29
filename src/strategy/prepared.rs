@@ -1,0 +1,501 @@
+//! Newton route proposals are generated before energy is known. Only revalidated paths
+//! reach firing control, which ranks them using the latest ledger and race clock.
+use super::*;
+use crate::in_flight::PredictedKill;
+use std::time::Duration;
+
+const MAX_TICKS: usize = 48;
+const ENERGY_CAPS: [i32; 3] = [12, 24, 50];
+pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+pub(crate) struct PreparedRoute {
+    velocity: i32,
+    angle: i32,
+    victim: u32,
+    position: Point,
+}
+
+pub(crate) struct VerifiedRoutes {
+    hits: Vec<ShotChoice>,
+    kills: Vec<PredictedKill>,
+    settings: TargetingSettings,
+    verified_at_ms: i64,
+}
+
+impl VerifiedRoutes {
+    fn current_at(&self, now_ms: i64) -> bool {
+        (0..=VERIFICATION_AGE.as_millis() as i64)
+            .contains(&now_ms.saturating_sub(self.verified_at_ms))
+            && self.kills.iter().all(|kill| kill.impact_ms > now_ms as f64)
+    }
+
+    pub(crate) fn can_fire(&self, shot: ShotChoice, step_rate: f64, now_ms: i64) -> bool {
+        let impact =
+            now_ms as f64 + FIRE_LATENCY_MS + shot.flight_ticks as f64 * 1000.0 / step_rate;
+        self.current_at(now_ms)
+            && shot.predicted_victim.is_some_and(|victim| {
+                doom_probability(&self.kills, victim, impact) < self.settings.doom_threshold
+            })
+    }
+
+    pub(crate) fn choose(&self, state: &BotState, energy: f64, now_ms: i64) -> Decision {
+        let mut decision = Decision::default();
+        if !self.current_at(now_ms) {
+            return decision;
+        }
+        let ms_per_tick = 1000.0 / state.step_rate();
+        let values = (self.settings.energy_value, self.settings.bounty_value);
+        let mut hits = self
+            .hits
+            .iter()
+            .copied()
+            .filter(|hit| energy >= f64::from(hit.velocity))
+            .collect::<Vec<_>>();
+        for hit in &mut hits {
+            let victim = hit.predicted_victim.expect("verified hits have a victim");
+            let impact = now_ms as f64 + FIRE_LATENCY_MS + hit.flight_ticks as f64 * ms_per_tick;
+            hit.victim_energy = state.player_energy(victim, impact as i64);
+            hit.victim_bounty = state.player_bounty(victim);
+            hit.victim_doom = Some(doom_probability(&self.kills, victim, impact));
+        }
+        hits.sort_by(|a, b| compare_hit_quality(a, b, values));
+        decision.candidates = hits.len();
+        decision.hits = hits.len();
+        decision.round_time_left_ms = state.round_time_left_ms(now_ms);
+        decision.own_doom = state
+            .own_id
+            .map(|own| doom_probability(&self.kills, own, now_ms as f64 + THREAT_HORIZON_MS));
+        let skipped = hits
+            .iter()
+            .filter(|c| c.victim_doom.unwrap() >= self.settings.doom_threshold)
+            .count();
+        decision.top_hits = hits
+            .iter()
+            .take(RECORDED_HITS)
+            .map(|c| {
+                let victim = c.predicted_victim.unwrap();
+                let impact = now_ms as f64 + FIRE_LATENCY_MS + c.flight_ticks as f64 * ms_per_tick;
+                HitSummary {
+                    velocity: c.velocity,
+                    angle_degrees: c.angle_degrees,
+                    victim,
+                    flight_ticks: c.flight_ticks,
+                    miss_distance: c.miss_distance,
+                    score: hit_score(c, values),
+                    victim_doom: c.victim_doom,
+                    victim_energy: c.victim_energy,
+                    victim_bounty: c.victim_bounty,
+                    doomed_by: self
+                        .kills
+                        .iter()
+                        .filter(|k| k.victim == victim && k.impact_ms < impact)
+                        .copied()
+                        .collect(),
+                }
+            })
+            .collect();
+        if let Some(mut shot) = hits
+            .into_iter()
+            .find(|c| c.victim_doom.unwrap() < self.settings.doom_threshold)
+        {
+            shot.doomed_hits_skipped = skipped;
+            return decision.firing(shot);
+        }
+        decision
+    }
+}
+
+fn roster(state: &BotState) -> Vec<(u32, Vec2)> {
+    state
+        .player_positions
+        .iter()
+        .map(|(&id, p)| (id, Vec2::new(f64::from(p.x), f64::from(p.y))))
+        .collect()
+}
+
+impl TargetingPolicy {
+    pub(crate) fn prepare_routes(&self, state: &BotState) -> Vec<PreparedRoute> {
+        let Some(own) = state.own_id else {
+            return Vec::new();
+        };
+        let Some(origin) = state.player_positions.get(&own) else {
+            return Vec::new();
+        };
+        let start = Vec2::new(f64::from(origin.x), f64::from(origin.y));
+        let players = roster(state);
+        let empty = PlanetMap {
+            planets: Vec::new(),
+        };
+        let map = state.map_belief.as_ref().map_or(&empty, |b| &b.map);
+        let correction = state
+            .map_belief
+            .as_ref()
+            .filter(|_| self.settings.residual_correction)
+            .and_then(|b| b.residual_correction.as_ref());
+        let mut targets = players
+            .iter()
+            .filter(|&&(id, _)| id != own)
+            .map(|&(id, p)| ((p.x - start.x).hypot(p.y - start.y), id, p))
+            .collect::<Vec<_>>();
+        targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut seen = BTreeSet::new();
+        let mut best: BTreeMap<(u32, usize), (ShotChoice, PreparedRoute)> = BTreeMap::new();
+        for (distance, victim, target) in targets.into_iter().take(4) {
+            for cap in ENERGY_CAPS {
+                let t_min = (distance / f64::from(cap)).max(1.0);
+                for ratio in [1.02, 1.26, 1.60] {
+                    let time = (t_min * ratio).ceil() as usize;
+                    if time > MAX_TICKS.min(self.settings.max_simulation_ticks.saturating_sub(1)) {
+                        continue;
+                    }
+                    let v = corrected_velocity(map, correction, start, target, time, cap);
+                    let speed = v.x.hypot(v.y);
+                    let angle = (-v.y).atan2(v.x).to_degrees();
+                    let mid = angle.round() as i32;
+                    let neighbor = mid + if angle >= f64::from(mid) { 1 } else { -1 };
+                    for velocity in [
+                        speed.round() as i32,
+                        if speed >= speed.round() {
+                            speed.ceil() as i32
+                        } else {
+                            speed.floor() as i32
+                        },
+                    ] {
+                        for angle in [mid, neighbor] {
+                            let velocity = velocity.clamp(2, cap);
+                            let angle = (angle + 180).rem_euclid(360) - 180;
+                            if !seen.insert((victim, velocity, angle))
+                                || state.is_known_shot(origin, velocity, angle)
+                            {
+                                continue;
+                            }
+                            let route = PreparedRoute {
+                                velocity,
+                                angle,
+                                victim,
+                                position: state.player_positions[&victim].clone(),
+                            };
+                            let Some(hit) = self.confirm_route(state, &players, &route, false)
+                            else {
+                                continue;
+                            };
+                            let bucket = ENERGY_CAPS
+                                .iter()
+                                .position(|&cap| velocity <= cap)
+                                .expect("server velocity limit");
+                            let entry = best
+                                .entry((victim, bucket))
+                                .or_insert_with(|| (hit, route.clone()));
+                            if compare_hit_quality(&hit, &entry.0, (0.0, 0.0)).is_lt() {
+                                *entry = (hit, route);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.into_values().map(|(_, r)| r).collect()
+    }
+
+    pub(crate) fn verify_routes(
+        &self,
+        state: &BotState,
+        energy: f64,
+        routes: &[PreparedRoute],
+    ) -> Option<VerifiedRoutes> {
+        let origin = state.player_positions.get(&state.own_id?)?;
+        let now = state.clock_ms.unwrap_or_default();
+        let players = roster(state);
+        let hits = routes
+            .iter()
+            .filter(|route| {
+                energy >= f64::from(route.velocity)
+                    && state.player_positions.get(&route.victim) == Some(&route.position)
+                    && !state.is_known_shot(origin, route.velocity, route.angle)
+            })
+            .filter_map(|route| self.confirm_route(state, &players, route, true))
+            .collect::<Vec<_>>();
+        let longest = hits.iter().map(|shot| shot.flight_ticks).max()?;
+        let empty = PlanetMap {
+            planets: Vec::new(),
+        };
+        let map = state.map_belief.as_ref().map_or(&empty, |b| &b.map);
+        let correction = state
+            .map_belief
+            .as_ref()
+            .filter(|_| self.settings.residual_correction)
+            .and_then(|b| b.residual_correction.as_ref());
+        let rate = state.step_rate();
+        // Include the final socket check's age window and own-threat diagnostic horizon.
+        let lookahead_ms = VERIFICATION_AGE.as_millis() as f64
+            + THREAT_HORIZON_MS.max(FIRE_LATENCY_MS + longest as f64 * 1000.0 / rate);
+        let horizon = (lookahead_ms * rate / 1000.0).ceil() as usize + 2;
+        let kills = predict_kills(
+            map,
+            correction,
+            &state.in_flight,
+            &players,
+            now,
+            rate,
+            self.world,
+            horizon,
+            self.settings.target_radius,
+        );
+        Some(VerifiedRoutes {
+            hits,
+            kills,
+            settings: self.settings,
+            verified_at_ms: now,
+        })
+    }
+
+    fn confirm_route(
+        &self,
+        state: &BotState,
+        roster: &[(u32, Vec2)],
+        route: &PreparedRoute,
+        diagnostics: bool,
+    ) -> Option<ShotChoice> {
+        let own = state.own_id?;
+        let origin = state.player_positions.get(&own)?;
+        let empty = PlanetMap {
+            planets: Vec::new(),
+        };
+        let belief = state.map_belief.as_ref();
+        let map = belief.map_or(&empty, |b| &b.map);
+        let correction = belief
+            .filter(|_| self.settings.residual_correction)
+            .and_then(|b| b.residual_correction.as_ref());
+        let path = simulate_corrected_targeting_shot(
+            map,
+            correction,
+            &ShotObservation {
+                player_id: own,
+                angle_degrees: f64::from(route.angle),
+                velocity: f64::from(route.velocity),
+                points: vec![origin.clone()],
+            },
+            self.world,
+            (MAX_TICKS + 1).min(self.settings.max_simulation_ticks),
+            roster,
+            self.settings.target_radius,
+        )
+        .ok()?;
+        if path.termination != Termination::PlayerCollision(route.victim) {
+            return None;
+        }
+        let ticks = path.points.len();
+        let end = &path.points[ticks - 1];
+        let before = &path.points[ticks - 2];
+        let dx = f64::from(end.x - before.x);
+        let dy = f64::from(end.y - before.y);
+        let length = dx.hypot(dy);
+        let tx = f64::from(route.position.x - end.x);
+        let ty = f64::from(route.position.y - end.y);
+        let miss_distance = if length > 0.0 {
+            (tx * dy - ty * dx).abs() / length
+        } else {
+            tx.hypot(ty)
+        };
+        let mut information_score = 0.0;
+        let mut covered_fraction = 0.0;
+        let mut contact_before_target = false;
+        if diagnostics {
+            let (_, passage) = roster
+                .iter()
+                .filter(|&&(id, _)| id != own)
+                .map(|(_, target)| {
+                    closest_path_passage(target, &path.points, self.settings.target_radius)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))?;
+            let cells = path_cells(&path.points);
+            let covered = cells.intersection(&state.covered_cells).count();
+            information_score = (cells.len() - covered) as f64;
+            covered_fraction = if cells.is_empty() {
+                1.0
+            } else {
+                covered as f64 / cells.len() as f64
+            };
+            contact_before_target = map
+                .planets
+                .iter()
+                .any(|planet| super::contact_before_target(planet, &path.points, passage))
+                || belief.is_some_and(|b| b.contacts.any_before(&path.points, passage));
+        }
+        Some(ShotChoice {
+            velocity: route.velocity,
+            angle_degrees: route.angle,
+            miss_distance,
+            information_score,
+            covered_fraction,
+            contact_before_target,
+            reason: ShotReason::Hit,
+            predicted_hit: true,
+            predicted_victim: Some(route.victim),
+            flight_ticks: ticks,
+            uncertainty_available: belief.is_some_and(|b| b.parameter_covariance.is_some()),
+            victim_doom: None,
+            doomed_hits_skipped: 0,
+            victim_energy: None,
+            victim_bounty: None,
+        })
+    }
+}
+
+fn tangent_endpoint(
+    map: &PlanetMap,
+    correction: Option<&crate::estimator::ResidualCorrection>,
+    mut position: Vec2,
+    mut velocity: Vec2,
+    time: usize,
+) -> Option<(Vec2, [Vec2; 2])> {
+    let dt = 0.25;
+    let mut dx = [Vec2::default(); 2];
+    let mut dv = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+    let field = |p: Vec2, dx: &[Vec2; 2]| {
+        let mut acc = map.acceleration(p).ok()?;
+        let mut jac = map.acceleration_jacobian(p).ok()?;
+        if let Some(grid) = correction {
+            let excess = grid.at(p);
+            acc.x += excess.x;
+            acc.y += excess.y;
+            let h = 0.25;
+            let left = grid.at(Vec2::new(p.x - h, p.y));
+            let right = grid.at(Vec2::new(p.x + h, p.y));
+            let down = grid.at(Vec2::new(p.x, p.y - h));
+            let up = grid.at(Vec2::new(p.x, p.y + h));
+            jac.xx += (right.x - left.x) / (2.0 * h);
+            jac.yx += (right.y - left.y) / (2.0 * h);
+            jac.xy += (up.x - down.x) / (2.0 * h);
+            jac.yy += (up.y - down.y) / (2.0 * h);
+        }
+        let da = dx.map(|v| Vec2::new(jac.xx * v.x + jac.xy * v.y, jac.yx * v.x + jac.yy * v.y));
+        Some((acc, da))
+    };
+    let (mut a, mut da) = field(position, &dx)?;
+    for _ in 0..time * 4 {
+        position.x += velocity.x * dt + a.x * (0.5 * dt * dt);
+        position.y += velocity.y * dt + a.y * (0.5 * dt * dt);
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return None;
+        }
+        for i in 0..2 {
+            dx[i].x += dv[i].x * dt + da[i].x * (0.5 * dt * dt);
+            dx[i].y += dv[i].y * dt + da[i].y * (0.5 * dt * dt);
+        }
+        let (next, dnext) = field(position, &dx)?;
+        velocity.x += (a.x + next.x) * (0.5 * dt);
+        velocity.y += (a.y + next.y) * (0.5 * dt);
+        for i in 0..2 {
+            dv[i].x += (da[i].x + dnext[i].x) * (0.5 * dt);
+            dv[i].y += (da[i].y + dnext[i].y) * (0.5 * dt);
+        }
+        a = next;
+        da = dnext;
+    }
+    Some((position, dx))
+}
+
+fn corrected_velocity(
+    map: &PlanetMap,
+    correction: Option<&crate::estimator::ResidualCorrection>,
+    start: Vec2,
+    target: Vec2,
+    time: usize,
+    max_speed: i32,
+) -> Vec2 {
+    let t = time as f64;
+    let straight = Vec2::new((target.x - start.x) / t, (target.y - start.y) / t);
+    let mut v = straight;
+    for _ in 0..2 {
+        let Some((p, j)) = tangent_endpoint(map, correction, start, v, time) else {
+            return straight;
+        };
+        let error = Vec2::new(target.x - p.x, target.y - p.y);
+        let determinant = j[0].x * j[1].y - j[1].x * j[0].y;
+        let step = if determinant.abs() < 0.2 * t * t || j.iter().any(|v| v.x.hypot(v.y) > 3.0 * t)
+        {
+            Vec2::new(error.x / t, error.y / t)
+        } else {
+            Vec2::new(
+                (error.x * j[1].y - error.y * j[1].x) / determinant,
+                (error.y * j[0].x - error.x * j[0].y) / determinant,
+            )
+        };
+        if !step.x.is_finite() || !step.y.is_finite() {
+            return straight;
+        }
+        let damping = (f64::from(max_speed) * 0.35 / step.x.hypot(step.y)).min(1.0);
+        let next = Vec2::new(v.x + damping * step.x, v.y + damping * step.y);
+        if next.x.hypot(next.y) > f64::from(max_speed) * 1.6 {
+            return straight;
+        }
+        v = next;
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ServerEvent;
+
+    #[test]
+    fn routes_are_prepared_without_energy_and_checked_for_current_energy_and_blockers() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        assert!(
+            routes
+                .iter()
+                .any(|route| route.velocity <= 12 && route.victim == 2)
+        );
+        assert!(policy.verify_routes(&state, 1.0, &routes).is_none());
+        let verified = policy.verify_routes(&state, 12.0, &routes).unwrap();
+        let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
+        assert_eq!(shot.predicted_victim, Some(2));
+        assert!(shot.velocity <= 12);
+        assert!(verified.choose(&state, 1.0, 0).choice.is_none());
+
+        state.set_player_position(3, Point { x: 200.0, y: 100.0 });
+        assert!(policy.verify_routes(&state, 12.0, &routes).is_none());
+
+        state.set_player_position(2, Point { x: 305.0, y: 100.0 });
+        assert!(policy.verify_routes(&state, 12.0, &routes).is_none());
+    }
+
+    #[test]
+    fn firing_control_checks_race_at_the_current_clock() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        let mut verified = policy.verify_routes(&state, 12.0, &routes).unwrap();
+        let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
+        let impact_ms = FIRE_LATENCY_MS + shot.flight_ticks as f64 * 1000.0 / state.step_rate();
+        verified.kills.push(PredictedKill {
+            shooter: 3,
+            victim: 2,
+            velocity: 10.0,
+            angle_degrees: 0.0,
+            begun_ms: 0,
+            impact_ms: impact_ms + 10.0,
+            flight_ticks: 25,
+            probability: 0.72,
+        });
+        assert_eq!(
+            verified.choose(&state, 12.0, 0).choice.unwrap().velocity,
+            shot.velocity
+        );
+        assert!(verified.choose(&state, 12.0, 20).choice.is_none());
+        assert!(verified.choose(&state, 12.0, 201).choice.is_none());
+        assert!(verified.can_fire(shot, state.step_rate(), 0));
+        assert!(!verified.can_fire(shot, state.step_rate(), 20));
+    }
+}

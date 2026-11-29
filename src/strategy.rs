@@ -2133,3 +2133,8 @@ mod tests {
         assert!((20.0..26.0).contains(&valued.victim_energy.unwrap()));
     }
 }
+
+mod prepared;
+pub(crate) use prepared::{
+    PreparedRoute, VERIFICATION_AGE as ROUTE_VERIFICATION_AGE, VerifiedRoutes,
+};
