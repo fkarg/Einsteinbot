@@ -395,6 +395,8 @@ Search maintains the best two rows per cell as paths arrive. On local capture 96
 
 Full-row polish and residual correction retain all fitted paths and still grow with the accumulated evidence. An isolated five-worker replay across 14 hit decisions on eight local maps held the planet geometry and noise mask fixed. A 12,000-row budget for residual smoothing kept all 14 shot choices and reduced late median smoothing from about 19 ms to 3.7 ms. That experiment measured aiming on a frozen map with a stratified sample of whole paths. Fit quality and covariance still need evaluation with a bounded evidence set.
 
+Targeting now checks for planet collisions in the same pass that sums gravity. In a paired single-core release replay on Jolly (binary `f8489881e36b`), fusing the passes reduced mature aim p95 from **270 to 247 ms** compared with the algorithm in `1d7cfbb`. All 324 full decisions agreed across three independent disclosed maps. The comparison uses the same captured input for both variants and measures search time without live worker or socket contention.
+
 ### Map changes
 
 Detection of map boundaries and end cards (P19, section 7), tested on recorded captures with the `Planets` messages hidden:

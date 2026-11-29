@@ -66,11 +66,22 @@ impl std::error::Error for SingularFieldError {}
 
 impl PlanetMap {
     pub fn acceleration(&self, position: Vec2) -> Result<Vec2, SingularFieldError> {
+        self.acceleration_sample::<false>(position).map(|(a, _)| a)
+    }
+
+    /// Evaluate the field and optionally find the first planet containing the position.
+    /// Keep evaluating the full field after finding a collision to preserve singularity errors.
+    pub(crate) fn acceleration_sample<const CHECK_COLLISION: bool>(
+        &self,
+        position: Vec2,
+    ) -> Result<(Vec2, Option<usize>), SingularFieldError> {
         let mut result = Vec2::default();
+        let mut collision = None;
         for (planet_index, planet) in self.planets.iter().enumerate() {
             let dx = planet.x - position.x;
             let dy = planet.y - position.y;
-            let distance = (dx * dx + dy * dy).sqrt();
+            let distance_squared = dx * dx + dy * dy;
+            let distance = distance_squared.sqrt();
             if distance == 0.0 {
                 return Err(SingularFieldError { planet_index });
             }
@@ -80,8 +91,14 @@ impl PlanetMap {
             let magnitude = planet.mass / (distance * distance);
             result.x += (dx / distance) * magnitude;
             result.y += (dy / distance) * magnitude;
+            if CHECK_COLLISION
+                && collision.is_none()
+                && distance_squared <= planet.radius * planet.radius
+            {
+                collision = Some(planet_index);
+            }
         }
-        Ok(result)
+        Ok((result, collision))
     }
 
     /// Spatial Jacobian of acceleration: row is output component, column is position axis.
@@ -191,6 +208,21 @@ impl PlanetMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_field_reports_first_contact_and_checks_the_full_field() {
+        let map = PlanetMap {
+            planets: vec![planet(0.0, 0.0, 3.0, 4.0), planet(2.0, 0.0, 3.0, 1.0)],
+        };
+        assert_eq!(
+            map.acceleration_sample::<true>(Vec2::new(1.0, 0.0)),
+            Ok((Vec2::new(-3.0, 0.0), Some(0))),
+        );
+        assert_eq!(
+            map.acceleration_sample::<true>(Vec2::new(2.0, 0.0)),
+            Err(SingularFieldError { planet_index: 1 }),
+        );
+    }
 
     fn planet(x: f64, y: f64, radius: f64, mass: f64) -> Planet {
         Planet { x, y, radius, mass }

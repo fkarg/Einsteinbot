@@ -150,7 +150,7 @@ fn simulate_shot_with_players(
     let mut position = Vec2::new(f64::from(start.x), f64::from(start.y));
     let angle = shot.angle_degrees.to_radians();
     let mut velocity = Vec2::new(shot.velocity * angle.cos(), -shot.velocity * angle.sin());
-    let mut acceleration = field(map, correction, position)?;
+    let (mut acceleration, _) = field::<false>(map, correction, position)?;
     let mut points = vec![Point {
         x: position.x as f32,
         y: position.y as f32,
@@ -162,7 +162,7 @@ fn simulate_shot_with_players(
         for _ in 0..world.substeps_per_tick {
             #[cfg(test)]
             TARGETING_SUBSTEPS.with(|count| count.set(count.get() + 1));
-            integrate_substep(
+            let collision = integrate_substep::<true>(
                 map,
                 correction,
                 &mut position,
@@ -171,11 +171,7 @@ fn simulate_shot_with_players(
                 world.substeps_per_tick,
             )?;
 
-            if let Some((planet_index, _)) = map.planets.iter().enumerate().find(|(_, planet)| {
-                let dx = planet.x - position.x;
-                let dy = planet.y - position.y;
-                dx * dx + dy * dy <= planet.radius * planet.radius
-            }) {
+            if let Some(planet_index) = collision {
                 points.push(to_point(position));
                 return Ok(PredictedTrajectory {
                     points,
@@ -270,7 +266,7 @@ fn simulate_sampled_positions_impl(
     let mut points = vec![position];
     while points.len() < sample_count {
         for _ in 0..world.substeps_per_tick {
-            integrate_substep(
+            integrate_substep::<false>(
                 map,
                 None,
                 &mut position,
@@ -349,41 +345,41 @@ fn to_point(point: Vec2) -> Point {
 }
 
 /// The planets' field at `position` plus the correction there.
-fn field(
+fn field<const CHECK_COLLISION: bool>(
     map: &PlanetMap,
     correction: Option<&ResidualCorrection>,
     position: Vec2,
-) -> Result<Vec2, String> {
-    let mut a = map
-        .acceleration(position)
+) -> Result<(Vec2, Option<usize>), String> {
+    let (mut a, collision) = map
+        .acceleration_sample::<CHECK_COLLISION>(position)
         .map_err(|error| error.to_string())?;
     if let Some(correction) = correction {
         let c = correction.at(position);
         a.x += c.x;
         a.y += c.y;
     }
-    Ok(a)
+    Ok((a, collision))
 }
 
-fn integrate_substep(
+fn integrate_substep<const CHECK_COLLISION: bool>(
     map: &PlanetMap,
     correction: Option<&ResidualCorrection>,
     position: &mut Vec2,
     velocity: &mut Vec2,
     acceleration: &mut Vec2,
     substeps_per_tick: usize,
-) -> Result<(), String> {
+) -> Result<Option<usize>, String> {
     let dt = 1.0 / substeps_per_tick as f64;
     let next_position = Vec2::new(
         position.x + velocity.x * dt + acceleration.x * 0.5 * dt * dt,
         position.y + velocity.y * dt + acceleration.y * 0.5 * dt * dt,
     );
-    let next_acceleration = field(map, correction, next_position)?;
+    let (next_acceleration, collision) = field::<CHECK_COLLISION>(map, correction, next_position)?;
     velocity.x += (acceleration.x + next_acceleration.x) * 0.5 * dt;
     velocity.y += (acceleration.y + next_acceleration.y) * 0.5 * dt;
     *position = next_position;
     *acceleration = next_acceleration;
-    Ok(())
+    Ok(collision)
 }
 
 #[cfg(test)]
@@ -511,6 +507,42 @@ mod tests {
         assert_eq!(predicted.termination, Termination::PlanetCollision(0));
         assert_eq!(predicted.points.len(), 2);
         assert_eq!(predicted.points[1], Point { x: 4.4, y: 0.0 });
+    }
+
+    #[test]
+    fn tangent_planet_contact_stops_targeting_and_keeps_sampled_integration_running() {
+        let map = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 5.0,
+                y: 1.0,
+                radius: 1.0,
+                mass: 0.0,
+            }],
+        };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.0,
+            velocity: 5.0,
+            points: vec![Point { x: 0.0, y: 0.0 }],
+        };
+        let world = WorldParameters {
+            substeps_per_tick: 1,
+            ..WorldParameters::default()
+        };
+        let targeting = simulate_shot(&map, &shot, world, 3).unwrap();
+        assert_eq!(targeting.termination, Termination::PlanetCollision(0));
+        assert_eq!(
+            targeting.points,
+            [Point { x: 0.0, y: 0.0 }, Point { x: 5.0, y: 0.0 }]
+        );
+        assert_eq!(
+            simulate_sampled_positions(&map, &shot, world, 3).unwrap(),
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(5.0, 0.0),
+                Vec2::new(10.0, 0.0)
+            ],
+        );
     }
 
     #[test]
