@@ -465,7 +465,10 @@ pub fn recent_epochs(maps: &[MapRecord], sessions: &[SessionTally]) -> Vec<u64> 
 
 /// Everything in memory about the recent map epochs, printed before any settling.
 pub fn immediate_report(maps: &[MapRecord], sessions: &[SessionTally]) -> String {
-    let style = Style::detect();
+    format_immediate_report(maps, sessions, Style::detect())
+}
+
+fn format_immediate_report(maps: &[MapRecord], sessions: &[SessionTally], style: Style) -> String {
     let mut out = String::new();
     for epoch in recent_epochs(maps, sessions) {
         let map = maps.iter().find(|m| m.epoch == epoch);
@@ -526,7 +529,10 @@ pub fn immediate_report(maps: &[MapRecord], sessions: &[SessionTally]) -> String
 
 /// One map's settled estimate, scored against `truth` when the planets were disclosed.
 pub fn settled_report(settled: &Settled, truth: Option<&[Planet]>) -> String {
-    let style = Style::detect();
+    format_settled_report(settled, truth, Style::detect())
+}
+
+fn format_settled_report(settled: &Settled, truth: Option<&[Planet]>, style: Style) -> String {
     let mut out = String::new();
     let pending = if settled.summary.search_pending {
         " · work still pending"
@@ -695,7 +701,8 @@ mod tests {
                 energy: 50.0,
             },
         );
-        let text = immediate_report(&maps, &[session]);
+        // Test plain report text independently of the terminal running the suite.
+        let text = format_immediate_report(&maps, &[session], Style(false));
         assert!(!text.contains("map 1 "), "only the last {RECENT_MAPS} maps");
         assert!(text.contains("━ map 2 · now · 1 planets disclosed"));
         assert!(text.contains("33% hit rate (1/3) · 2.0 hits per 100 energy"));
@@ -708,7 +715,7 @@ mod tests {
             observations: vec![],
             settle_ms: 1000.0,
         };
-        let text = settled_report(&settled, Some(&truth));
+        let text = format_settled_report(&settled, Some(&truth), Style(false));
         assert!(text.contains("0 found · likely 22 in total · disclosed 1"));
         assert!(text.contains("found 0% within 2 · 0% within 15 · 0 spurious"));
     }
