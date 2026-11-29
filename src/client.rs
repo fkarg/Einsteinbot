@@ -34,6 +34,7 @@ const PROTOCOL_VERSION: u32 = 8;
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const AIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAP_QUIET_PERIOD: Duration = Duration::from_millis(300);
+const OPENING_MAP_BYPASS: Duration = Duration::from_secs(5);
 // A busy game queues paths faster than they are fitted; a 5 s wait stalled every bot for
 // seconds (capture 55). Wait briefly, then aim with the latest published belief.
 const MAX_MAP_WAIT: Duration = Duration::from_millis(500);
@@ -439,6 +440,7 @@ fn run_session(
     let mut board = BoardModeDetector::default();
     let mut routes = route_pool.map(RouteSearch::new);
     let mut local_boundary = None;
+    let mut opening_started_at = None;
     let mut world_revision = 0u64;
     // The first session records shared world events and owns the map fit and capture rollover;
     // every session detects boundaries itself for its own targeting state and firing pause.
@@ -536,8 +538,9 @@ fn run_session(
                         pending_energy = None;
                     }
                     if let Some(source) = boundary {
-                        if routes.is_some() {
+                        if aiming {
                             local_boundary = Some(map_change.boundary_positions().to_vec());
+                            opening_started_at = Some(received_at);
                         }
                         // Shots, coverage and the belief of the old map no longer apply.
                         bot_state.start_new_map();
@@ -561,6 +564,15 @@ fn run_session(
                                 map_change.boundary_positions(),
                             )?;
                         }
+                    } else if let ServerEvent::PlayerPosition { player_id, x, y } = &event
+                        && opening_started_at.is_some_and(|start| {
+                            received_at.duration_since(start) < OPENING_MAP_BYPASS
+                        })
+                        && let Some(positions) = &mut local_boundary
+                        && !positions.iter().any(|(id, _, _)| id == player_id)
+                    {
+                        // A Planets boundary can arrive before the rest of the position burst.
+                        positions.push((*player_id, *x, *y));
                     }
                     if oracle_map_for_policy {
                         if let ServerEvent::Planets { planets } = &event {
@@ -788,10 +800,20 @@ fn run_session(
                         ))
                     } else {
                         map_feed.snapshot_when(|progress, belief| {
-                            let tier = MapWaitTier::online(
-                                staged_map_wait,
-                                belief.and_then(|b| b.paths_fitted),
-                            );
+                            let tier = if opening_map_ready(
+                                opening_started_at,
+                                now,
+                                local_boundary.as_deref(),
+                                &bot_state,
+                                progress,
+                            ) {
+                                MapWaitTier::Opening
+                            } else {
+                                MapWaitTier::online(
+                                    staged_map_wait,
+                                    belief.and_then(|b| b.paths_fitted),
+                                )
+                            };
                             let (ready, fallback) = pending.map_wait_status(progress, now, tier);
                             (pending.full_search_only || ready || fallback)
                                 .then_some((tier, fallback))
@@ -1009,7 +1031,27 @@ enum MapWaitTier {
     Standard,
     Shortened,
     Immediate,
+    Opening,
     Oracle,
+}
+
+fn opening_map_ready(
+    started_at: Option<Instant>,
+    now: Instant,
+    local_boundary: Option<&[(u32, f32, f32)]>,
+    state: &BotState,
+    progress: MapProgress,
+) -> bool {
+    started_at.is_some_and(|start| now.duration_since(start) < OPENING_MAP_BYPASS)
+        && local_boundary.is_some_and(|boundary| {
+            let players = state.player_positions();
+            players.len() > 1
+                && state.own_id().is_some_and(|id| players.contains_key(&id))
+                && players
+                    .keys()
+                    .all(|id| boundary.iter().any(|(seen, _, _)| seen == id))
+                && progress.matches_boundary(Some(boundary))
+        })
 }
 
 impl MapWaitTier {
@@ -1035,7 +1077,9 @@ impl PendingEnergy {
         let wait_limit = match tier {
             MapWaitTier::Standard => MAX_MAP_WAIT,
             MapWaitTier::Shortened => Duration::from_millis(150),
-            MapWaitTier::Immediate | MapWaitTier::Oracle => return (true, false),
+            MapWaitTier::Immediate | MapWaitTier::Opening | MapWaitTier::Oracle => {
+                return (true, false);
+            }
         };
         let ready = progress.processed >= progress.submitted
             && now.duration_since(self.last_map_event) >= MAP_QUIET_PERIOD;
@@ -1795,21 +1839,66 @@ mod tests {
     }
 
     #[test]
+    fn opening_wait_requires_fresh_positions_and_matching_boundary_for_five_seconds() {
+        let start = Instant::now();
+        let positions = [(1, 100.0f32, 100.0f32), (2, 200.0, 100.0)];
+        let mut state = BotState::default();
+        state.observe_at(&ServerEvent::OwnId { player_id: 1 }, 0);
+        for (player_id, x, y) in positions {
+            state.observe_at(&ServerEvent::PlayerPosition { player_id, x, y }, 0);
+        }
+        let current = MapProgress {
+            epoch: 1,
+            boundary_anchor: Some((1, 100.0f32.to_bits(), 100.0f32.to_bits())),
+            ..MapProgress::default()
+        };
+        let just_before_expiry = start + OPENING_MAP_BYPASS - Duration::from_millis(1);
+        let ready = |timer, now, boundary, progress| {
+            opening_map_ready(timer, now, boundary, &state, progress)
+        };
+        assert!(ready(
+            Some(start),
+            just_before_expiry,
+            Some(&positions),
+            current
+        ));
+        assert!(!ready(
+            Some(start),
+            start + OPENING_MAP_BYPASS,
+            Some(&positions),
+            current
+        ));
+        assert!(!ready(None, start, Some(&positions), current));
+        assert!(!ready(Some(start), start, Some(&positions[..1]), current));
+        assert!(!ready(
+            Some(start),
+            start,
+            Some(&positions),
+            MapProgress::default()
+        ));
+    }
+
+    #[test]
     fn targeting_fires_with_the_latest_belief_after_a_bounded_map_wait() {
-        check_targeting_while_map_work_is_pending(false, false);
+        check_targeting_while_map_work_is_pending(false, false, false);
+    }
+
+    #[test]
+    fn targeting_skips_queued_map_work_after_a_matching_opening_boundary() {
+        check_targeting_while_map_work_is_pending(false, false, true);
     }
 
     #[test]
     fn staged_targeting_dispatches_from_a_mature_publication_during_pending_work() {
-        check_targeting_while_map_work_is_pending(true, false);
+        check_targeting_while_map_work_is_pending(true, false, false);
     }
 
     #[test]
     fn targeting_uses_a_newton_batch_prepared_before_the_energy_reply() {
-        check_targeting_while_map_work_is_pending(true, true);
+        check_targeting_while_map_work_is_pending(true, true, false);
     }
 
-    fn check_targeting_while_map_work_is_pending(staged: bool, prepared: bool) {
+    fn check_targeting_while_map_work_is_pending(staged: bool, prepared: bool, opening: bool) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -1825,6 +1914,10 @@ mod tests {
             release_rx.recv().unwrap();
             None
         });
+        let new_positions = [(1u32, 110.0f32, 110.0f32), (2, 210.0, 110.0)];
+        if opening {
+            feed.reset(&new_positions);
+        }
         if staged {
             feed.observe(&ServerEvent::PlayerLeave { player_id: 98 })
                 .unwrap();
@@ -1860,6 +1953,14 @@ mod tests {
                 frames.extend(id.to_ne_bytes());
                 frames.extend(x.to_ne_bytes());
                 frames.extend(y.to_ne_bytes());
+            }
+            if opening {
+                for (id, x, y) in new_positions {
+                    frames.extend(3u32.to_ne_bytes());
+                    frames.extend(id.to_ne_bytes());
+                    frames.extend(x.to_ne_bytes());
+                    frames.extend(y.to_ne_bytes());
+                }
             }
             if prepared {
                 socket.write_all(&frames).unwrap();
@@ -1899,7 +2000,7 @@ mod tests {
         let worker_running = Arc::clone(&running);
         let worker_feed = feed.clone();
         let path = std::env::temp_dir().join(format!(
-            "einsteinbot-diagnostic-{staged}-{prepared}-{}-{}.sqlite",
+            "einsteinbot-diagnostic-{staged}-{prepared}-{opening}-{}-{}.sqlite",
             std::process::id(),
             now_unix_ms().unwrap()
         ));
@@ -1945,7 +2046,7 @@ mod tests {
         // The pending fit has not finished when either policy fires.
         let (shots, elapsed) = shots_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(shots, 2);
-        if !staged {
+        if !staged && !opening {
             assert!(elapsed >= MAX_MAP_WAIT, "fired after {elapsed:?}");
         }
         release_tx.send(()).unwrap();
@@ -1984,21 +2085,27 @@ mod tests {
                 .unwrap()
                 .contains_key("map_update_report")
         );
-        assert_eq!(decision["map_wait_fallback"], !staged);
+        assert_eq!(decision["map_wait_fallback"], !staged && !opening);
         assert_eq!(
             decision["map_wait_policy"],
             if staged { "staged" } else { "legacy" }
         );
         assert_eq!(
             decision["map_wait_tier"],
-            if staged { "immediate" } else { "standard" }
+            if opening {
+                "opening"
+            } else if staged {
+                "immediate"
+            } else {
+                "standard"
+            }
         );
         assert_eq!(decision["map_belief_version"].as_u64(), staged.then_some(1));
         assert_eq!(
             decision["map_belief"]["paths_fitted"].as_u64(),
             staged.then_some(192)
         );
-        if !staged {
+        if !staged && !opening {
             assert!(decision["map_wait_ms"].as_u64().unwrap() >= 500);
         }
         drop(db);
