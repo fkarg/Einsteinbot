@@ -218,10 +218,11 @@ struct CompletedShots {
 
 impl CompletedShots {
     fn push(&mut self, shot: KnownShot) {
+        if crate::players::is_debris(shot.angle_degrees, shot.velocity) {
+            return;
+        }
         let velocity = shot.velocity as i32;
-        if f64::from(velocity) == shot.velocity
-            && !crate::players::is_debris(shot.angle_degrees, shot.velocity)
-        {
+        if f64::from(velocity) == shot.velocity {
             self.by_launch
                 .entry(launch_key(&shot.launch))
                 .or_default()
@@ -415,8 +416,7 @@ impl BotState {
                 if let Some(now_ms) = now_ms {
                     self.round_clock.shot_finished(now_ms);
                 }
-                // Every connection receives every ShotFin broadcast, so each bot sees all
-                // completed trajectories and remembers their exact inputs and launch point.
+                // All paths contribute to coverage. The shot cache keeps deliberate launches.
                 self.covered_cells
                     .extend(path_cells(&points[..points.len().saturating_sub(1)]));
                 if let Some(launch) = points.first() {
@@ -460,8 +460,8 @@ impl BotState {
         self.clock_ms = Some(now_ms);
     }
 
-    /// Whether a trajectory with exactly this launch point, velocity and angle is already known
-    /// — either completed or still in flight. Launch coordinates match exactly because the
+    /// Whether a deliberate shot with these launch coordinates, velocity and angle is already
+    /// known, either completed or still in flight. Launch coordinates match exactly because the
     /// trajectory's first point, `PlayerPosition`, and the launch captured at `ShotBegin` are
     /// the same f32 rounding of the server's launch position.
     pub fn is_known_shot(
@@ -471,6 +471,9 @@ impl BotState {
         angle_degrees: impl Into<f64>,
     ) -> bool {
         let angle = angle_degrees.into();
+        if crate::players::is_debris(angle, f64::from(velocity)) {
+            return false;
+        }
         self.known_shots
             .by_launch
             .get(&launch_key(launch))
@@ -1523,6 +1526,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(trajectory.termination, Termination::PlayerCollision(2));
+    }
+
+    #[test]
+    fn debris_is_kept_out_of_known_shots_during_flight_and_after_completion() {
+        let mut state = flat_field_state();
+        let launch = state.player_positions()[&1].clone();
+        for angle in [0.125, 15.0] {
+            state.observe(&ServerEvent::ShotBegin {
+                player_id: 1,
+                angle,
+                velocity: 3.0,
+            });
+        }
+        assert!(!state.is_known_shot(&launch, 3, 0.125));
+        assert!(state.is_known_shot(&launch, 3, 15.0));
+
+        for angle in [0.125, 15.0] {
+            state.observe(&ServerEvent::ShotFin {
+                player_id: 1,
+                angle,
+                velocity: 3.0,
+                points: vec![launch.clone()],
+            });
+        }
+        let mut snapshot = state.diagnostic_snapshot();
+        let deliberate = serde_json::json!({
+            "launch": launch,
+            "velocity": 3.0,
+            "angle_degrees": 15.0
+        });
+        assert_eq!(snapshot["in_flight"], serde_json::json!([]));
+        assert_eq!(snapshot["known_shots"], serde_json::json!([deliberate]));
+
+        snapshot["known_shots"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "launch": launch,
+                "velocity": 3.0,
+                "angle_degrees": 0.125
+            }));
+        let restored = BotState::from_diagnostic_snapshot(&snapshot).unwrap();
+        assert!(restored.is_known_shot(&launch, 3, 15.0));
+        assert_eq!(
+            restored.diagnostic_snapshot()["known_shots"],
+            serde_json::json!([deliberate])
+        );
     }
 
     #[test]

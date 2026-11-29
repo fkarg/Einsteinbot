@@ -7,6 +7,7 @@
 
 use crate::estimator::ResidualCorrection;
 use crate::map::{PlanetMap, Vec2};
+use crate::players::is_debris;
 use crate::protocol::Point;
 use crate::simulation::{
     ProjectilePath, ShotObservation, Termination, WorldParameters,
@@ -90,6 +91,9 @@ struct FlightKey {
 
 impl FlightKey {
     fn of(shot: &InFlightShot) -> Option<Self> {
+        if is_debris(shot.angle_degrees, shot.velocity) {
+            return None;
+        }
         let launch = shot.launch.as_ref()?;
         Some(Self {
             launch: [launch.x.to_bits(), launch.y.to_bits()],
@@ -110,7 +114,7 @@ impl FlightPaths {
         self.paths.get(&FlightKey::of(shot)?).map(Arc::as_ref)
     }
 
-    /// Fill a short batch from the current launches, favouring the newest.
+    /// Fill a short batch from the current deliberate launches, favouring the newest.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh(
         &mut self,
@@ -128,12 +132,14 @@ impl FlightPaths {
         let ms_per_tick = 1000.0 / step_rate;
         let mut built = 0;
         for shot in shots.iter().rev() {
-            let (Some(launch), Some(begun_ms)) = (&shot.launch, shot.begun_ms) else {
+            let (Some(key), Some(launch), Some(begun_ms)) =
+                (FlightKey::of(shot), &shot.launch, shot.begun_ms)
+            else {
                 continue;
             };
             let elapsed = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
             let needed = (elapsed + horizon_ticks + 2).min(2000);
-            if self.get(shot).is_some_and(|path| path.covers(needed)) {
+            if self.paths.get(&key).is_some_and(|path| path.covers(needed)) {
                 continue;
             }
             if needed > MAX_CACHED_SAMPLES {
@@ -147,8 +153,7 @@ impl FlightPaths {
                 world,
                 samples,
             ) {
-                self.paths
-                    .insert(FlightKey::of(shot).unwrap(), Arc::new(path));
+                self.paths.insert(key, Arc::new(path));
             }
             built += 1;
             if built == max_paths {
@@ -322,6 +327,40 @@ mod tests {
             begun_ms,
             ordinal: 1,
         }
+    }
+
+    #[test]
+    fn debris_does_not_use_the_flight_cache_budget_but_can_still_threaten_a_player() {
+        let map = PlanetMap { planets: vec![] };
+        let world = WorldParameters::default();
+        let deliberate = InFlightShot {
+            velocity: 3.0,
+            ..straight_shot(Some(0))
+        };
+        let debris = InFlightShot {
+            angle_degrees: 0.125,
+            ordinal: 2,
+            ..deliberate.clone()
+        };
+        let shots = [deliberate, debris];
+        let mut paths = FlightPaths::default();
+        paths.refresh(&shots, &map, None, 0, 30.0, world, 70, 1);
+        // The newer debris would take the only slot in this batch.
+        assert!(paths.get(&shots[0]).is_some());
+        assert_eq!(paths.paths.len(), 1);
+        let players = [(1, Vec2::new(100.0, 100.0)), (2, Vec2::new(310.0, 100.0))];
+        let predict = |paths| {
+            predict_kills_with_paths(&map, None, &shots, &players, 0, 30.0, world, 70, 4.0, paths)
+        };
+        let kills = predict(Some(&paths));
+        assert_eq!(kills, predict(None));
+        assert_eq!(
+            kills
+                .iter()
+                .map(|kill| (kill.angle_degrees, kill.victim))
+                .collect::<Vec<_>>(),
+            [(0.0, 2), (0.125, 2)]
+        );
     }
 
     #[test]
