@@ -375,6 +375,24 @@ Caveats:
 ![One decision with its shot review: predicted versus observed path](docs/images/viewer-57-d937.jpg)
 *Decision #937 on capture 57: the bot predicted a hit on player 6 (dashed path, simulated on its map). The observed shot (white) leaves that prediction after 19 ticks and ends on a planet surface. Six true planets were still missing at this point (dashed red rings, several near the launch). The inspector exists to show this gap between prediction and reality.*
 
+### Long-round compute
+
+Targeting now ranks predicted hits before checking old planet impacts. The chosen shot's diagnostic and the fallback policy query a shared spatial index. SQLite stores append-only history chunks and each decision's dispatch-time prefixes.
+
+A local headless referee on Apple M4 ran one seeded round per workload for release build `06764a0` and this change. Each pair used the same disclosed planet layout and an eight-player lobby, filled with dummy clients as needed. These timings cover recorded aims and referee kills in the final 15 seconds of play.
+
+| Targeting clients | Round length | Aim p95 before → after | Non-self kills by targeting clients before → after |
+|---:|---:|---:|---:|
+| 1 | 36 s | 198 → 93 ms | 14 → 15 |
+| 4 | 36 s | 618 → 136 ms | 34 → 39 |
+| 8 | 105 s | 4,509 → 245 ms | 15 → 62 |
+
+The eight-client candidate's opening aim p95 was 212 ms. The capture recorded 3,941 completed paths, up from 2,108, and late median pending paths rose from 4 to 12. The median late decision row shrank from 349 KiB to 70 KiB, excluding the separately stored history chunks. The matches generate different trajectories, so the results measure the combined change under live load. Game strength and the contribution of each individual optimization need separate comparisons.
+
+Search maintains the best two rows per cell as paths arrive. On local capture 96, preparing the same 1,000 rows after 2,000 paths (121,625 observed rows) took **4.59 ms before and 0.31 ms after**, medians of alternating release-build measurements against `06764a0`. All five checkpoints retained the same rows and order. The search keeps every surface likelihood term.
+
+Full-row polish and residual correction retain all fitted paths and still grow with the accumulated evidence. An isolated five-worker replay across 14 hit decisions on eight local maps held the planet geometry and noise mask fixed. A 12,000-row budget for residual smoothing kept all 14 shot choices and reduced late median smoothing from about 19 ms to 3.7 ms. That experiment measured aiming on a frozen map with a stratified sample of whole paths. Fit quality and covariance still need evaluation with a bounded evidence set.
+
 ### Map changes
 
 Detection of map boundaries and end cards (P19, section 7), tested on recorded captures with the `Planets` messages hidden:

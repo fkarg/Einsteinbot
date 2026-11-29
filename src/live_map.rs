@@ -5,7 +5,7 @@ use crate::protocol::{Planet, ServerEvent};
 use crate::strategy::MapBelief;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ struct Published {
     report: Option<UpdateReport>,
     pending: usize,
     /// Queued or in-progress paths (`ShotFin`) that `belief` has not seen yet.
-    pending_paths: usize,
+    pending_path_arrivals: VecDeque<Instant>,
     fit_cancel: Arc<AtomicBool>,
     /// The recent map epochs, the current one last (for the stop-time statistics).
     maps: VecDeque<MapRecord>,
@@ -77,12 +77,31 @@ impl Published {
 const BOOST_AFTER: Duration = Duration::from_secs(15);
 const BOOST_MIN_FITTED_PATHS: usize = 48;
 const BOOST_MAX_PENDING_PATHS: usize = 4;
+const BOOST_MAX_PATH_AGE: Duration = Duration::from_millis(250);
+const RECLAIM_PENDING_PATHS: usize = 8;
+const RECLAIM_PATH_AGE: Duration = Duration::from_millis(500);
+const AIM_QUEUE_PRESSURE: Duration = Duration::from_millis(10);
+const AIM_DEMAND_WINDOW: Duration = Duration::from_secs(3);
+
+/// Only work already queued is batched. This caps the number of local refits between publications.
+const MAX_LIVE_BATCH_EVENTS: usize = 8;
+
+#[derive(Default)]
+struct AimDemand {
+    last_aim: Option<Instant>,
+    reclaimed_at: Option<Instant>,
+    /// Two slow starts in the demand window distinguish pressure from a single delayed aim.
+    slow_starts: [Option<Instant>; 2],
+}
 
 /// A decision holds a read lease until its search finishes. Only the estimator changes
 /// the split, between work calls, and it keeps working if a decision holds a lease.
 pub(crate) struct TargetBoost {
     pub(crate) pool: Arc<rayon::ThreadPool>,
     mode: RwLock<bool>,
+    draining: Mutex<bool>,
+    ready: Condvar,
+    demand: Mutex<AimDemand>,
 }
 
 impl TargetBoost {
@@ -90,15 +109,55 @@ impl TargetBoost {
         Self {
             pool,
             mode: RwLock::new(false),
+            draining: Mutex::default(),
+            ready: Condvar::new(),
+            demand: Mutex::default(),
         }
     }
 
     pub(crate) fn lease(&self) -> std::sync::RwLockReadGuard<'_, bool> {
+        let admission = self.draining.lock().unwrap();
+        let _admission = self
+            .ready
+            .wait_while(admission, |draining| *draining)
+            .unwrap();
         self.mode.read().unwrap()
     }
 
+    fn draining(&self) -> bool {
+        *self.draining.lock().unwrap()
+    }
+
+    /// Record the delay at the moment an aim enters its pool, before running its search.
+    pub(crate) fn record_aim_queue_delay(&self, delay: Duration) {
+        let mut demand = self.demand.lock().unwrap();
+        let now = Instant::now();
+        demand.last_aim = Some(now);
+        if delay >= AIM_QUEUE_PRESSURE {
+            demand.slow_starts = [demand.slow_starts[1], Some(now)];
+        }
+    }
+
     fn update(&self, active_epoch: &mut Option<u64>, state: &Published) -> bool {
-        let ready = state.pending_paths <= BOOST_MAX_PENDING_PATHS
+        let now = Instant::now();
+        let pending = state.pending_path_arrivals.len();
+        let oldest_age = state
+            .pending_path_arrivals
+            .front()
+            .map_or(Duration::ZERO, |arrived| {
+                now.saturating_duration_since(*arrived)
+            });
+        let recent = |t| now.saturating_duration_since(t) < AIM_DEMAND_WINDOW;
+        let (has_aims, queue_pressure) = {
+            let demand = self.demand.lock().unwrap();
+            (
+                demand.last_aim.is_some_and(recent),
+                demand.slow_starts[0].is_some_and(recent)
+                    && demand.reclaimed_at.is_none_or(|t| !recent(t)),
+            )
+        };
+        let ready = pending <= BOOST_MAX_PENDING_PATHS
+            && oldest_age < BOOST_MAX_PATH_AGE
             && state
                 .maps
                 .back()
@@ -109,12 +168,25 @@ impl TargetBoost {
                 .as_ref()
                 .and_then(|belief| belief.paths_fitted)
                 .is_some_and(|paths| paths >= BOOST_MIN_FITTED_PATHS);
-        let desired = (*active_epoch == Some(state.epoch) || ready).then_some(state.epoch);
-        if desired != *active_epoch
-            && let Ok(mut mode) = self.mode.try_write()
-        {
+        let hold = pending <= RECLAIM_PENDING_PATHS && oldest_age < RECLAIM_PATH_AGE && has_aims;
+        let boosted = if *active_epoch == Some(state.epoch) {
+            hold
+        } else {
+            ready && queue_pressure
+        };
+        let desired = boosted.then_some(state.epoch);
+        let mut draining = self.draining.lock().unwrap();
+        *draining = desired != *active_epoch;
+        if *draining && let Ok(mut mode) = self.mode.try_write() {
             *mode = desired.is_some();
+            if !*mode && *active_epoch == Some(state.epoch) {
+                self.demand.lock().unwrap().reclaimed_at = Some(now);
+            }
             *active_epoch = desired;
+            *draining = false;
+        }
+        if !*draining {
+            self.ready.notify_all();
         }
         active_epoch.is_some()
     }
@@ -193,25 +265,47 @@ impl LiveMap {
                 None,
             );
         }
-        let (feed, worker) =
-            Self::spawn_with_boost(settings, target_boost, |estimator, event, cancelled| {
-                estimator.observe(event, cancelled)
-            });
+        let (feed, worker) = Self::spawn_with_boost(
+            settings,
+            target_boost,
+            MAX_LIVE_BATCH_EVENTS,
+            Estimator::observe_batch_with_paths,
+        );
         (feed, Some(worker))
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_with(
         settings: Settings,
-        fit: impl FnMut(&mut Estimator, &ServerEvent, &AtomicBool) -> Option<MapBelief> + Send + 'static,
+        mut fit: impl FnMut(&mut Estimator, &ServerEvent, &AtomicBool) -> Option<MapBelief>
+        + Send
+        + 'static,
     ) -> (Self, JoinHandle<()>) {
-        Self::spawn_with_boost(settings, None, fit)
+        Self::spawn_with_boost(
+            settings,
+            None,
+            1,
+            move |estimator, events, cancelled, paths| {
+                let event = &events[0];
+                let belief = fit(estimator, event, cancelled);
+                if belief.is_some() && is_path(event) {
+                    paths.push(0);
+                }
+                belief
+            },
+        )
     }
 
     fn spawn_with_boost(
         settings: Settings,
         target_boost: Option<Arc<TargetBoost>>,
-        mut fit: impl FnMut(&mut Estimator, &ServerEvent, &AtomicBool) -> Option<MapBelief>
+        batch_limit: usize,
+        mut fit: impl FnMut(
+            &mut Estimator,
+            &[ServerEvent],
+            &AtomicBool,
+            &mut Vec<usize>,
+        ) -> Option<MapBelief>
         + Send
         + 'static,
     ) -> (Self, JoinHandle<()>) {
@@ -254,9 +348,13 @@ impl LiveMap {
                 }
                 *estimator_epoch = epoch;
             };
+            // Retain a stop marker or new-epoch event encountered while draining a batch.
+            let mut deferred = None;
             loop {
                 // With search work left, events still go first; the work runs while none waits.
-                let item = if estimator.search_pending() {
+                let item = if let Some(item) = deferred.take() {
+                    item
+                } else if estimator.search_pending() {
                     // Clear the flag and look at the queue under the lock `observe` holds while it
                     // sends and sets the flag: a path sent after the look always pre-empts.
                     let (next, epoch, cancelled) = {
@@ -290,6 +388,16 @@ impl LiveMap {
                         }
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
+                } else if boost.as_ref().is_some_and(|boost| boost.draining()) {
+                    // An idle estimator must still complete a handoff after the old aims drain.
+                    match receiver.recv_timeout(Duration::from_millis(20)) {
+                        Ok(item) => item,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            update_threads(&mut estimator);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 } else if estimator.audit_running() {
                     // A finished audit is adopted even if no event comes.
                     match receiver.recv_timeout(Duration::from_millis(200)) {
@@ -302,7 +410,7 @@ impl LiveMap {
                 } else {
                     break;
                 };
-                let (epoch, watermark, event, arrived) = match item {
+                let (epoch, mut watermark, event, arrived) = match item {
                     WorkItem::Event {
                         epoch,
                         watermark,
@@ -335,20 +443,49 @@ impl LiveMap {
                     // after reset; old queued leave events may have been discarded.
                     new_epoch(&mut estimator, &mut estimator_epoch, &mut retired, epoch);
                 }
+                let first_is_boundary = matches!(event, ServerEvent::Planets { .. });
+                let mut events = vec![event];
+                let mut arrivals = vec![arrived];
+                if !first_is_boundary {
+                    while events.len() < batch_limit {
+                        match receiver.try_recv() {
+                            Ok(WorkItem::Event {
+                                epoch: next_epoch,
+                                watermark: next,
+                                event,
+                                arrived,
+                            }) if next_epoch == epoch
+                                && !matches!(event, ServerEvent::Planets { .. }) =>
+                            {
+                                watermark = next;
+                                events.push(event);
+                                arrivals.push(arrived);
+                            }
+                            Ok(next) => {
+                                deferred = Some(next);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 update_threads(&mut estimator);
-                let belief = fit(&mut estimator, &event, &cancelled);
+                let mut accepted_paths = Vec::new();
+                let belief = fit(&mut estimator, &events, &cancelled, &mut accepted_paths);
                 let mut state = worker_state.lock().unwrap();
                 if state.epoch == epoch {
-                    state.pending -= 1;
-                    state.pending_paths -= usize::from(is_path(&event));
+                    state.pending -= events.len();
+                    let paths = events.iter().filter(|event| is_path(event)).count();
+                    state.pending_path_arrivals.drain(..paths);
                     state.processed = watermark;
                     if let Some(belief) = belief {
                         state.publish(belief, &estimator);
-                        if is_path(&event) {
-                            state
-                                .current()
-                                .lag
-                                .add(arrived.elapsed().as_secs_f64() * 1e3);
+                        let published_at = Instant::now();
+                        let lag = &mut state.current().lag;
+                        for index in accepted_paths {
+                            lag.add(
+                                published_at.duration_since(arrivals[index]).as_secs_f64() * 1e3,
+                            );
                         }
                     }
                 }
@@ -376,7 +513,7 @@ impl LiveMap {
         state.belief = None;
         state.report = None;
         state.pending = 0;
-        state.pending_paths = 0;
+        state.pending_path_arrivals.clear();
         state.current();
     }
 
@@ -395,26 +532,24 @@ impl LiveMap {
         // producers can enqueue watermark 2 before 1 and make `processed` regress.
         let mut state = self.published.lock().unwrap();
         state.pending += 1;
-        state.pending_paths += usize::from(is_path(event));
         state.submitted += 1;
         let (epoch, watermark) = (state.epoch, state.submitted);
+        let arrived = Instant::now();
         match self.sender.send(WorkItem::Event {
             epoch,
             watermark,
             event: event.clone(),
-            arrived: Instant::now(),
+            arrived,
         }) {
             Ok(()) => {
                 if is_path(event) {
+                    state.pending_path_arrivals.push_back(arrived);
                     self.preempt.store(true, Ordering::SeqCst);
                 }
                 Ok(watermark)
             }
             Err(error) => {
                 state.pending = state.pending.saturating_sub(1);
-                state.pending_paths = state
-                    .pending_paths
-                    .saturating_sub(usize::from(is_path(event)));
                 state.submitted = state.submitted.saturating_sub(1);
                 Err(error)
             }
@@ -424,7 +559,7 @@ impl LiveMap {
     /// The records of the recent map epochs as they are now, the current one with its queue.
     pub(crate) fn maps(&self) -> Vec<MapRecord> {
         let mut state = self.published.lock().unwrap();
-        let pending_paths = state.pending_paths;
+        let pending_paths = state.pending_path_arrivals.len();
         state.current().pending_paths = pending_paths;
         state.maps.iter().cloned().collect()
     }
@@ -432,7 +567,7 @@ impl LiveMap {
     /// The current epoch's small live figures (no belief or truth copied), for the live view.
     pub(crate) fn status(&self) -> MapStatus {
         let mut state = self.published.lock().unwrap();
-        let pending_paths = state.pending_paths;
+        let pending_paths = state.pending_path_arrivals.len();
         let record = state.current();
         MapStatus {
             epoch: record.epoch,
@@ -482,7 +617,7 @@ impl Published {
             submitted: self.submitted,
             processed: self.processed,
             pending: self.pending,
-            pending_paths: self.pending_paths,
+            pending_paths: self.pending_path_arrivals.len(),
         }
     }
 }
@@ -506,20 +641,74 @@ mod tests {
         let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
         belief.paths_fitted = Some(BOOST_MIN_FITTED_PATHS);
         state.belief = Some(belief);
-        state.pending_paths = BOOST_MAX_PENDING_PATHS + 1;
+        state.pending_path_arrivals =
+            VecDeque::from(vec![Instant::now(); BOOST_MAX_PENDING_PATHS + 1]);
         assert!(!boost.update(&mut epoch, &state));
-        state.pending_paths = BOOST_MAX_PENDING_PATHS;
+        assert!(state.pending_path_arrivals.pop_back().is_some());
+        assert!(
+            !boost.update(&mut epoch, &state),
+            "a ready map is insufficient without aim demand"
+        );
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
+        assert!(
+            !boost.update(&mut epoch, &state),
+            "one delayed aim is insufficient"
+        );
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
         let opening = boost.lease();
         assert!(!boost.update(&mut epoch, &state));
         assert!(!*opening);
         drop(opening);
         assert!(boost.update(&mut epoch, &state));
 
-        state.pending_paths += 1;
+        state.pending_path_arrivals.push_back(Instant::now());
         assert!(
             boost.update(&mut epoch, &state),
-            "hold the split on the same map"
+            "small queues hold the split"
         );
+        *state.pending_path_arrivals.front_mut().unwrap() = Instant::now() - RECLAIM_PATH_AGE;
+        let searching = boost.lease();
+        assert!(boost.update(&mut epoch, &state));
+        assert!(*searching);
+        thread::scope(|scope| {
+            let (admitted, admission) = mpsc::channel();
+            let boost = &boost;
+            scope.spawn(move || admitted.send(*boost.lease()).unwrap());
+            assert_eq!(
+                admission.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(searching);
+            assert!(
+                !boost.update(&mut epoch, &state),
+                "a path waiting too long returns the worker"
+            );
+            assert!(!admission.recv_timeout(Duration::from_secs(1)).unwrap());
+        });
+        state.pending_path_arrivals.clear();
+        assert!(
+            !boost.update(&mut epoch, &state),
+            "do not borrow again as soon as the queue drains"
+        );
+        boost.demand.lock().unwrap().reclaimed_at = Some(Instant::now() - AIM_DEMAND_WINDOW);
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
+        assert!(boost.update(&mut epoch, &state));
+        state.pending_path_arrivals =
+            VecDeque::from(vec![Instant::now(); RECLAIM_PENDING_PATHS + 1]);
+        assert!(
+            !boost.update(&mut epoch, &state),
+            "a growing backlog returns the worker"
+        );
+        state.pending_path_arrivals.clear();
+        assert!(
+            !boost.update(&mut epoch, &state),
+            "do not borrow again as soon as the queue drains"
+        );
+        boost.demand.lock().unwrap().reclaimed_at = Some(Instant::now() - AIM_DEMAND_WINDOW);
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
+        boost.record_aim_queue_delay(AIM_QUEUE_PRESSURE);
+        assert!(boost.update(&mut epoch, &state));
         let late = boost.lease();
         state.epoch += 1;
         state.belief = None;
@@ -534,6 +723,106 @@ mod tests {
     use super::*;
     use crate::map::PlanetMap;
     use std::time::Duration;
+
+    #[test]
+    fn queued_observations_are_fitted_in_bounded_ordered_batches() {
+        let (batches, fitted) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let mut first = true;
+        let (feed, worker) = LiveMap::spawn_with_boost(
+            Settings::default(),
+            None,
+            MAX_LIVE_BATCH_EVENTS,
+            move |_, events, _, _| {
+                let ids: Vec<_> = events
+                    .iter()
+                    .map(|event| match event {
+                        ServerEvent::PlayerLeave { player_id } => *player_id,
+                        other => panic!("unexpected event {other:?}"),
+                    })
+                    .collect();
+                batches.send(ids).unwrap();
+                if first {
+                    first = false;
+                    wait.recv().unwrap();
+                }
+                None
+            },
+        );
+        feed.observe(&ServerEvent::PlayerLeave { player_id: 0 })
+            .unwrap();
+        assert_eq!(
+            fitted.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![0]
+        );
+        let last = MAX_LIVE_BATCH_EVENTS as u32 + 2;
+        for player_id in 1..=last {
+            feed.observe(&ServerEvent::PlayerLeave { player_id })
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            fitted.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (1..=last - 2).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fitted.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![last - 1, last]
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.progress().pending > 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(feed.progress().processed, u64::from(last) + 1);
+        drop(feed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn coalesced_shots_count_only_paths_the_belief_accepted() {
+        let (started, wait_started) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let (feed, worker) = LiveMap::spawn_with_boost(
+            Settings::default(),
+            None,
+            MAX_LIVE_BATCH_EVENTS,
+            move |estimator, events, cancelled, accepted_paths| {
+                if matches!(events[0], ServerEvent::PlayerLeave { player_id: 9 }) {
+                    started.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                }
+                estimator.observe_batch_with_paths(events, cancelled, accepted_paths)
+            },
+        );
+        feed.observe(&ServerEvent::PlayerLeave { player_id: 9 })
+            .unwrap();
+        wait_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let shot = |y| ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 0.0,
+            velocity: 2.0,
+            points: (95..=100)
+                .map(|x| crate::protocol::Point { x: x as f32, y })
+                .collect(),
+        };
+        for y in [100.0, 100.0, 200.0] {
+            feed.observe(&shot(y)).unwrap();
+        }
+        assert_eq!(feed.progress().pending_paths, 3);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.progress().pending > 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let (progress, belief, _) = feed.snapshot_with_progress();
+        assert_eq!((progress.processed, progress.pending_paths), (4, 0));
+        assert_eq!(belief.unwrap().paths_fitted, Some(2));
+        assert_eq!(feed.status().lag.paths, 2);
+        drop(feed);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn latest_belief_remains_available_while_next_fit_runs_and_reset_clears_it() {
@@ -696,7 +985,7 @@ mod tests {
                 .belief
                 .as_ref()
                 .unwrap()
-                .contact_points
+                .contact_points()
                 .len(),
             1
         );

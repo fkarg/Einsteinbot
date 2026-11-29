@@ -1,3 +1,6 @@
+pub(crate) mod contact_grid;
+use contact_grid::ContactGrid;
+
 use crate::coverage::path_cells;
 use crate::estimator::{ResidualCorrection, ResidualGate, ResidualModel};
 use crate::in_flight::{
@@ -44,7 +47,7 @@ pub struct MapBelief {
     /// Per planet of `map`, whether the data determine it (empty without a covariance).
     pub planet_identifiability: Vec<crate::estimator::Identifiability>,
     /// Terminal points classified as possible planet surface contacts.
-    pub contact_points: Vec<Point>,
+    pub(crate) contacts: Arc<ContactGrid>,
     /// Possible contacts farther than 15 units from the surface
     /// of every planet in `map` (a model mismatch, or planets this slice does not model). With an
     /// empty map this is all of them.
@@ -91,7 +94,7 @@ impl MapBelief {
             parameter_covariance,
             covariance_unavailable_reason,
             planet_identifiability: Vec::new(),
-            contact_points: Vec::new(),
+            contacts: Arc::default(),
             unmatched_contacts: 0,
             model_position_rmse: None,
             search_limit: None,
@@ -132,12 +135,29 @@ impl MapBelief {
             .map(|correction| correction.at(position))
     }
 
+    pub fn contact_points(&self) -> &[Point] {
+        self.contacts.points()
+    }
+
+    pub fn set_contact_points(&mut self, points: Vec<Point>) {
+        let mut contacts = ContactGrid::default();
+        for point in points {
+            contacts.insert(point);
+        }
+        self.contacts = Arc::new(contacts);
+    }
+
     /// The belief as recorded in capture diagnostics (`map_belief`). Dropped fields are simply
     /// absent; consumers must treat absent as unavailable, never zero.
     pub fn diagnostic_json(&self) -> serde_json::Value {
+        let mut diagnostic = self.compact_diagnostic_json();
+        diagnostic["contact_points"] = serde_json::json!(self.contact_points());
+        diagnostic
+    }
+
+    pub(crate) fn compact_diagnostic_json(&self) -> serde_json::Value {
         serde_json::json!({
             "planets": self.map.planets,
-            "contact_points": self.contact_points,
             "covariance": self.parameter_covariance.as_ref().map(|matrix| {
                 (0..matrix.nrows())
                     .map(|row| (0..matrix.ncols()).map(|col| matrix[(row, col)]).collect::<Vec<_>>())
@@ -169,10 +189,78 @@ impl MapBelief {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-struct KnownShot {
+pub(crate) struct KnownShot {
     launch: Point,
     velocity: f64,
     angle_degrees: f64,
+}
+
+type LaunchKey = (u32, u32);
+type ShotInputs = BTreeSet<(i32, i32)>;
+
+fn launch_key(point: &Point) -> LaunchKey {
+    // Preserve f32 equality for signed zero.
+    let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+    (bits(point.x), bits(point.y))
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(from = "Vec<KnownShot>")]
+struct CompletedShots {
+    ordered: Vec<KnownShot>,
+    by_launch: BTreeMap<LaunchKey, ShotInputs>,
+}
+
+impl CompletedShots {
+    fn push(&mut self, shot: KnownShot) {
+        let (v, a) = (shot.velocity as i32, shot.angle_degrees as i32);
+        if f64::from(v) == shot.velocity && f64::from(a) == shot.angle_degrees {
+            self.by_launch
+                .entry(launch_key(&shot.launch))
+                .or_default()
+                .insert((v, a));
+        }
+        self.ordered.push(shot);
+    }
+}
+
+impl From<Vec<KnownShot>> for CompletedShots {
+    fn from(shots: Vec<KnownShot>) -> Self {
+        let mut history = Self::default();
+        for shot in shots {
+            history.push(shot);
+        }
+        history
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(from = "Vec<Point>")]
+struct SpawnLocations {
+    ordered: Vec<Point>,
+    seen: BTreeSet<LaunchKey>,
+}
+
+impl SpawnLocations {
+    fn observe(&mut self, point: &Point) {
+        if self.seen.insert(launch_key(point)) {
+            self.ordered.push(point.clone());
+        }
+    }
+}
+
+impl From<Vec<Point>> for SpawnLocations {
+    fn from(ordered: Vec<Point>) -> Self {
+        let seen = ordered.iter().map(launch_key).collect();
+        Self { ordered, seen }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HistoryPrefix {
+    generation: u64,
+    shots: usize,
+    spawns: usize,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -182,10 +270,12 @@ pub struct BotState {
     /// Distinct spawn-like positions reported in this map epoch. These are observed
     /// possibilities, not a complete catalogue; a later spawn may be somewhere new.
     #[serde(default)]
-    observed_spawn_locations: Vec<Point>,
+    observed_spawn_locations: SpawnLocations,
     #[serde(skip)]
     map_belief: Option<MapBelief>,
-    known_shots: Vec<KnownShot>,
+    known_shots: CompletedShots,
+    #[serde(skip)]
+    history_generation: u64,
     covered_cells: BTreeSet<(i32, i32)>,
     in_flight: Vec<InFlightShot>,
     /// Local time (unix ms) of the latest observed event, or set for a decision; `None` when
@@ -224,18 +314,19 @@ impl BotState {
             self.players
                 .new_map(self.player_positions.keys().copied(), now_ms);
         }
-        self.known_shots.clear();
+        self.known_shots = CompletedShots::default();
+        self.history_generation += 1;
         self.covered_cells.clear();
         self.map_belief = None;
         self.in_flight.clear();
         // During map reinitialization, NewtonWars sends each player's new position
         // immediately before that player's Planets message. Other entries may still
         // be stale because those players' updates can arrive after this boundary.
-        self.observed_spawn_locations.clear();
+        self.observed_spawn_locations = SpawnLocations::default();
         if let Some(own_id) = self.own_id
             && let Some(position) = self.player_positions.get(&own_id)
         {
-            self.observed_spawn_locations.push(position.clone());
+            self.observed_spawn_locations.observe(position);
         }
     }
 
@@ -262,9 +353,7 @@ impl BotState {
                 {
                     self.players.repositioned(*player_id, old.as_ref(), now_ms);
                 }
-                if !self.observed_spawn_locations.contains(&position) {
-                    self.observed_spawn_locations.push(position.clone());
-                }
+                self.observed_spawn_locations.observe(&position);
                 self.set_player_position(*player_id, position);
             }
             ServerEvent::PlayerLeave { player_id } => {
@@ -324,11 +413,12 @@ impl BotState {
                 self.covered_cells
                     .extend(path_cells(&points[..points.len().saturating_sub(1)]));
                 if let Some(launch) = points.first() {
-                    self.known_shots.push(KnownShot {
+                    let shot = KnownShot {
                         launch: launch.clone(),
                         velocity: *velocity,
                         angle_degrees: *angle,
-                    });
+                    };
+                    self.known_shots.push(shot);
                 }
             }
             ServerEvent::OwnEnergy { player_id, energy } => {
@@ -368,28 +458,86 @@ impl BotState {
     /// trajectory's first point, `PlayerPosition`, and the launch captured at `ShotBegin` are
     /// the same f32 rounding of the server's launch position.
     pub fn is_known_shot(&self, launch: &Point, velocity: i32, angle_degrees: i32) -> bool {
-        let velocity = f64::from(velocity);
-        let angle_degrees = f64::from(angle_degrees);
-        self.known_shots.iter().any(|shot| {
-            shot.launch.x == launch.x
-                && shot.launch.y == launch.y
-                && shot.velocity == velocity
-                && shot.angle_degrees == angle_degrees
-        }) || self.in_flight.iter().any(|shot| {
-            shot.launch.as_ref().is_some_and(|known| known == launch)
-                && shot.velocity == velocity
-                && shot.angle_degrees == angle_degrees
+        self.known_shots
+            .by_launch
+            .get(&launch_key(launch))
+            .is_some_and(|shots| shots.contains(&(velocity, angle_degrees)))
+            || self.in_flight.iter().any(|shot| {
+                shot.launch.as_ref().is_some_and(|known| known == launch)
+                    && shot.velocity == f64::from(velocity)
+                    && shot.angle_degrees == f64::from(angle_degrees)
+            })
+    }
+
+    /// Aim only needs knowledge for its own launch. The session owns the full event history.
+    pub(crate) fn snapshot_for_aim(&self) -> Self {
+        let completed_by_launch = self
+            .own_id
+            .and_then(|id| self.player_positions.get(&id))
+            .map(launch_key)
+            .and_then(|key| {
+                self.known_shots
+                    .by_launch
+                    .get(&key)
+                    .map(|shots| (key, shots.clone()))
+            })
+            .into_iter()
+            .collect();
+        Self {
+            own_id: self.own_id,
+            player_positions: self.player_positions.clone(),
+            known_shots: CompletedShots {
+                by_launch: completed_by_launch,
+                ..Default::default()
+            },
+            covered_cells: self.covered_cells.clone(),
+            in_flight: self.in_flight.clone(),
+            clock_ms: self.clock_ms,
+            step_rate: self.step_rate,
+            begin_counts: self.begin_counts.clone(),
+            round_clock: self.round_clock.clone(),
+            players: self.players.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn history_prefix(&self) -> HistoryPrefix {
+        HistoryPrefix {
+            generation: self.history_generation,
+            shots: self.known_shots.ordered.len(),
+            spawns: self.observed_spawn_locations.ordered.len(),
+        }
+    }
+
+    pub(crate) fn decision_history<'a>(
+        &'a self,
+        prefix: HistoryPrefix,
+        contacts: &'a [Point],
+    ) -> Option<crate::event_store::DecisionHistory<'a, KnownShot>> {
+        (prefix.generation == self.history_generation).then(|| {
+            crate::event_store::DecisionHistory {
+                generation: prefix.generation,
+                known_shots: &self.known_shots.ordered[..prefix.shots],
+                spawns: &self.observed_spawn_locations.ordered[..prefix.spawns],
+                contacts,
+            }
         })
     }
 
     pub fn diagnostic_snapshot(&self) -> serde_json::Value {
+        let mut snapshot = self.compact_diagnostic_snapshot();
+        snapshot["known_shots"] = serde_json::json!(self.known_shots.ordered);
+        snapshot["observed_spawn_locations"] =
+            serde_json::json!(self.observed_spawn_locations.ordered);
+        snapshot
+    }
+
+    pub(crate) fn compact_diagnostic_snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "own_id": self.own_id,
             "player_positions": self.player_positions,
-            "observed_spawn_locations": self.observed_spawn_locations,
             "spawn_locations_complete": false,
             "new_spawn_locations_possible": true,
-            "known_shots": self.known_shots,
             "in_flight": self.in_flight,
             "covered_cells": self.covered_cells,
             "clock_ms": self.clock_ms,
@@ -411,7 +559,7 @@ impl BotState {
 
     /// Distinct positions reported during the current map epoch. More locations may exist.
     pub fn observed_spawn_locations(&self) -> &[Point] {
-        &self.observed_spawn_locations
+        &self.observed_spawn_locations.ordered
     }
 
     pub fn own_id(&self) -> Option<u32> {
@@ -612,12 +760,16 @@ impl Decision {
 
 /// Return the live targeting and estimator worker budgets. Leave a core for session I/O
 /// when possible, and give the estimator most of the remaining capacity.
-pub(crate) fn live_compute_workers(cores: usize, estimating: bool) -> (usize, usize) {
+pub(crate) fn live_compute_workers(
+    cores: usize,
+    clients: usize,
+    estimating: bool,
+) -> (usize, usize) {
     if !estimating {
         return (cores.saturating_sub(1).max(1), 0);
     }
     let compute = cores.saturating_sub(1).max(2);
-    let targeting = (compute / 3).max(1);
+    let targeting = (compute / 3).clamp(1, clients.saturating_add(1));
     (targeting, compute - targeting)
 }
 
@@ -661,9 +813,22 @@ impl TargetingPolicy {
         energy: f64,
         running: &std::sync::atomic::AtomicBool,
     ) -> Decision {
-        self.choose_with_check(state, energy, || {
-            running.load(std::sync::atomic::Ordering::Relaxed)
-        })
+        self.decide_on_worker(state, energy, running, || {})
+    }
+
+    pub(crate) fn decide_on_worker(
+        &self,
+        state: &BotState,
+        energy: f64,
+        running: &std::sync::atomic::AtomicBool,
+        on_start: impl FnOnce() + Send,
+    ) -> Decision {
+        self.choose_with_start(
+            state,
+            energy,
+            || running.load(std::sync::atomic::Ordering::Relaxed),
+            on_start,
+        )
     }
 
     fn choose_with_check(
@@ -672,7 +837,20 @@ impl TargetingPolicy {
         energy: f64,
         running: impl Fn() -> bool + Sync,
     ) -> Decision {
-        let choose = || self.choose_candidates(state, energy, &running);
+        self.choose_with_start(state, energy, running, || {})
+    }
+
+    fn choose_with_start(
+        &self,
+        state: &BotState,
+        energy: f64,
+        running: impl Fn() -> bool + Sync,
+        on_start: impl FnOnce() + Send,
+    ) -> Decision {
+        let choose = || {
+            on_start();
+            self.choose_candidates(state, energy, &running)
+        };
         match &self.pool {
             Some(pool) => pool.install(choose),
             None => choose(),
@@ -756,14 +934,14 @@ impl TargetingPolicy {
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         }
-        let evaluate = |velocity: i32, angle: i32| -> Option<ShotChoice> {
+        let simulate = |velocity: i32, angle: i32| {
             let shot = ShotObservation {
                 player_id: own_id,
                 angle_degrees: f64::from(angle),
                 velocity: f64::from(velocity),
                 points: vec![start.clone()],
             };
-            let result = simulate_corrected_targeting_shot(
+            simulate_corrected_targeting_shot(
                 map,
                 correction,
                 &shot,
@@ -771,35 +949,32 @@ impl TargetingPolicy {
                 self.settings.max_simulation_ticks.max(2),
                 &players,
                 self.settings.target_radius,
-            );
-            let Ok(trajectory) = result else {
-                return None;
-            };
-            let (miss_distance, contact_before_target) = targets
+            )
+            .ok()
+        };
+        let closest_passage = |points: &[Point]| {
+            targets
                 .iter()
-                .map(|target| {
-                    let (miss, passage) = closest_path_passage(
-                        target,
-                        &trajectory.points,
-                        self.settings.target_radius,
-                    );
-                    let blocked =
-                        map.planets.iter().any(|planet| {
-                            contact_before_target(planet, &trajectory.points, passage)
-                        }) || state.map_belief.as_ref().is_some_and(|belief| {
-                            belief.contact_points.iter().any(|contact| {
-                                first_circle_entry(
-                                    &Vec2::new(f64::from(contact.x), f64::from(contact.y)),
-                                    5.0,
-                                    &trajectory.points,
-                                )
-                                .is_some_and(|entry| entry < passage)
-                            })
-                        });
-                    (miss, blocked)
-                })
+                .map(|target| closest_path_passage(target, points, self.settings.target_radius))
                 .min_by(|left, right| left.0.total_cmp(&right.0))
-                .unwrap();
+                .unwrap()
+        };
+        let contact_for = |shot: &ShotChoice| {
+            let Some(trajectory) = simulate(shot.velocity, shot.angle_degrees) else {
+                return false;
+            };
+            let (_, passage) = closest_passage(&trajectory.points);
+            map.planets
+                .iter()
+                .any(|planet| contact_before_target(planet, &trajectory.points, passage))
+                || state
+                    .map_belief
+                    .as_ref()
+                    .is_some_and(|belief| belief.contacts.any_before(&trajectory.points, passage))
+        };
+        let evaluate = |velocity: i32, angle: i32| -> Option<ShotChoice> {
+            let trajectory = simulate(velocity, angle)?;
+            let (miss_distance, _) = closest_passage(&trajectory.points);
             let cells = path_cells(&trajectory.points);
             let covered = cells.intersection(&state.covered_cells).count();
             let covered_fraction = if cells.is_empty() {
@@ -840,7 +1015,7 @@ impl TargetingPolicy {
                 information_score: (cells.len() - covered) as f64,
                 uncertainty_available: covariance_available,
                 covered_fraction,
-                contact_before_target,
+                contact_before_target: false,
                 reason: ShotReason::Approach,
                 predicted_hit,
                 predicted_victim: match trajectory.termination {
@@ -1014,51 +1189,63 @@ impl TargetingPolicy {
                 hit.doomed_hits_skipped = skipped;
             }
         }
-        if let Some(best_hit) = hits.first().copied() {
-            return decision.firing(ShotChoice {
-                reason: ShotReason::Hit,
-                ..best_hit
-            });
+        if let Some(mut best_hit) = hits.first().copied() {
+            best_hit.contact_before_target = contact_for(&best_hit);
+            best_hit.reason = ShotReason::Hit;
+            return decision.firing(best_hit);
         }
 
-        if let Some(best_information) = pool
+        // Score first and only check the candidates that could win. Reverse the input to
+        // preserve max_by's last-wins tie order for information shots.
+        let mut probes: Vec<_> = pool
             .iter()
+            .rev()
             .filter(|candidate| {
-                !candidate.contact_before_target
-                    && candidate.miss_distance < 1.0e9
+                candidate.miss_distance < 1.0e9
                     && candidate.information_score >= self.settings.information_threshold
             })
-            .max_by(|left, right| {
-                (left.information_score / f64::from(left.velocity))
-                    .total_cmp(&(right.information_score / f64::from(right.velocity)))
-            })
-        {
-            return decision.firing(ShotChoice {
-                reason: ShotReason::Information,
-                ..*best_information
-            });
+            .copied()
+            .collect();
+        probes.sort_by(|left, right| {
+            (right.information_score / f64::from(right.velocity))
+                .total_cmp(&(left.information_score / f64::from(left.velocity)))
+        });
+        for mut probe in probes {
+            if !running() {
+                return decision.waiting(WaitReason::Cancelled);
+            }
+            if !contact_for(&probe) {
+                probe.reason = ShotReason::Information;
+                return decision.firing(probe);
+            }
         }
 
-        // A cheap shot without a predicted hit rarely hits (capture 55: 5 of 58 at a median
-        // energy of 3.6); saving energy until a hit is predicted pays off more (also when
-        // our death or the round end is near: P24 replays found no gain in firing anyway).
+        // A cheap shot without a predicted hit rarely hits. Save energy until a hit is
+        // predicted or there is enough energy for a fallback approach.
         if energy < APPROACH_MIN_ENERGY {
             return decision.waiting(WaitReason::LowEnergy);
         }
-        let approach = pool.into_iter().min_by(|left, right| {
-            left.contact_before_target
-                .cmp(&right.contact_before_target)
-                .then_with(|| {
-                    (left.miss_distance + self.settings.coverage_penalty * left.covered_fraction)
-                        .total_cmp(
-                            &(right.miss_distance
-                                + self.settings.coverage_penalty * right.covered_fraction),
-                        )
-                })
+        pool.sort_by(|left, right| {
+            (left.miss_distance + self.settings.coverage_penalty * left.covered_fraction)
+                .total_cmp(
+                    &(right.miss_distance
+                        + self.settings.coverage_penalty * right.covered_fraction),
+                )
                 .then_with(|| left.velocity.cmp(&right.velocity))
         });
-        match approach {
-            Some(choice) => decision.firing(choice),
+        for shot in &pool {
+            if !running() {
+                return decision.waiting(WaitReason::Cancelled);
+            }
+            if !contact_for(shot) {
+                return decision.firing(*shot);
+            }
+        }
+        match pool.first() {
+            Some(shot) => decision.firing(ShotChoice {
+                contact_before_target: true,
+                ..*shot
+            }),
             None => decision.waiting(WaitReason::NoCandidate),
         }
     }
@@ -1177,7 +1364,7 @@ mod tests {
 
         assert_eq!(restored.own_id, state.own_id);
         assert_eq!(restored.player_positions, state.player_positions);
-        assert_eq!(restored.known_shots, state.known_shots);
+        assert_eq!(restored.known_shots.ordered, state.known_shots.ordered);
         assert_eq!(restored.covered_cells, state.covered_cells);
         assert_eq!(restored.in_flight, state.in_flight);
         assert_eq!(
@@ -1359,6 +1546,32 @@ mod tests {
     }
 
     #[test]
+    fn an_aim_uses_its_launch_and_records_the_dispatch_history() {
+        let mut state = flat_field_state();
+        let launch = state.player_positions()[&1].clone();
+        state.observe(&observed_shot((launch.x, launch.y), 8.0, 4));
+        state.observe(&observed_shot((300.0, 400.0), 8.0, 4));
+        let prefix = state.history_prefix();
+        let snapshot = state.snapshot_for_aim();
+
+        state.observe(&observed_shot((launch.x, launch.y), 8.0, 5));
+        assert!(snapshot.is_known_shot(&launch, 8, 4));
+        assert!(!snapshot.is_known_shot(&launch, 8, 5));
+        assert!(state.is_known_shot(&launch, 8, 5));
+        let recorded = state.decision_history(prefix, &[]).unwrap();
+        assert_eq!(
+            recorded
+                .known_shots
+                .iter()
+                .map(|shot| (&shot.launch, shot.angle_degrees))
+                .collect::<Vec<_>>(),
+            vec![(&launch, 4.0), (&Point { x: 300.0, y: 400.0 }, 4.0)]
+        );
+        state.start_new_map();
+        assert!(state.decision_history(prefix, &[]).is_none());
+    }
+
+    #[test]
     fn an_early_target_entry_precedes_a_later_obstacle_and_closer_passage() {
         let points = vec![
             Point { x: 0.0, y: 3.0 },
@@ -1382,10 +1595,11 @@ mod tests {
 
     #[test]
     fn a_live_estimator_gets_most_of_the_available_compute_workers() {
-        assert_eq!(live_compute_workers(1, true), (1, 1));
-        assert_eq!(live_compute_workers(2, true), (1, 1));
-        assert_eq!(live_compute_workers(10, true), (3, 6));
-        assert_eq!(live_compute_workers(10, false), (9, 0));
+        assert_eq!(live_compute_workers(1, 8, true), (1, 1));
+        assert_eq!(live_compute_workers(2, 8, true), (1, 1));
+        assert_eq!(live_compute_workers(10, 8, true), (3, 6));
+        assert_eq!(live_compute_workers(10, 1, true), (2, 7));
+        assert_eq!(live_compute_workers(10, 8, false), (9, 0));
     }
 
     #[test]

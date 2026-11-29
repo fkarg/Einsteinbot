@@ -55,7 +55,8 @@ use audit::{Audit, Stage};
 use fit::{CONTACT_MATCH, Evidence, Fit, planet_at};
 use noise::{ModelError, Noise, TickMask};
 use search::{Search, Slice};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use window::PathData;
@@ -186,6 +187,23 @@ impl Shot {
     }
 }
 
+/// Hash finite observations for lookup. Equality still decides collisions, including
+/// signed zero, so the same capture keeps exactly the same evidence.
+fn observation_hash(observation: &ShotObservation) -> u64 {
+    let mut state = DefaultHasher::new();
+    observation.player_id.hash(&mut state);
+    for value in [observation.angle_degrees, observation.velocity] {
+        (if value == 0.0 { 0 } else { value.to_bits() }).hash(&mut state);
+    }
+    observation.points.len().hash(&mut state);
+    for point in &observation.points {
+        for value in [point.x, point.y] {
+            (if value == 0.0 { 0 } else { value.to_bits() }).hash(&mut state);
+        }
+    }
+    state.finish()
+}
+
 /// Limits and switches of an estimator. Loadable from JSON (`devtool eval --config`): missing keys
 /// take the defaults, unknown keys are errors; `threads` and `ceilings` are not configurable there.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -280,6 +298,8 @@ pub struct Estimator {
     /// Every path of the map epoch. Their noise is whatever the last polish set; every user sets
     /// the noise it needs (`noise::apply`, `with_noise`).
     shots: Vec<Shot>,
+    shots_by_hash: HashMap<u64, Vec<usize>>,
+    impact_contacts: std::sync::Arc<crate::strategy::contact_grid::ContactGrid>,
     /// The ticks of the first paths of `shots` stamped on the candidate-centre raster (extended
     /// path by path; every noise of the epoch starts from it).
     mask: TickMask,
@@ -387,6 +407,8 @@ impl Default for Estimator {
         Self {
             players: BTreeMap::new(),
             shots: Vec::new(),
+            shots_by_hash: HashMap::new(),
+            impact_contacts: Default::default(),
             mask: TickMask::new(WorldParameters::default()),
             series: Vec::new(),
             model: ModelError::PRIOR,
@@ -422,14 +444,24 @@ impl Estimator {
         events: &[ServerEvent],
         cancelled: &AtomicBool,
     ) -> Option<MapBelief> {
+        self.observe_batch_with_paths(events, cancelled, &mut Vec::new())
+    }
+
+    pub(crate) fn observe_batch_with_paths(
+        &mut self,
+        events: &[ServerEvent],
+        cancelled: &AtomicBool,
+        accepted_paths: &mut Vec<usize>,
+    ) -> Option<MapBelief> {
         let world = WorldParameters::default();
-        for event in events {
+        for (event_index, event) in events.iter().enumerate() {
             if cancelled.load(Ordering::SeqCst) {
                 return None;
             }
             match event {
                 ServerEvent::Planets { .. } => {
                     self.reset();
+                    accepted_paths.clear();
                 }
                 ServerEvent::PlayerPosition { player_id, x, y } => {
                     self.players.insert(*player_id, Point { x: *x, y: *y });
@@ -448,10 +480,15 @@ impl Estimator {
                             .points
                             .iter()
                             .all(|point| point.x.is_finite() && point.y.is_finite())
-                        || self.shots.iter().any(|shot| shot.obs == obs)
                     {
                         continue;
                     }
+                    let hash = observation_hash(&obs);
+                    let indices = self.shots_by_hash.entry(hash).or_default();
+                    if indices.iter().any(|&index| self.shots[index].obs == obs) {
+                        continue;
+                    }
+                    indices.push(self.shots.len());
                     let players = self.players.values().cloned().collect::<Vec<_>>();
                     let started = Instant::now();
                     let contact = contacts::classify(&obs.points, &players, world);
@@ -459,6 +496,7 @@ impl Estimator {
                         .push((Part::Contacts, started.elapsed()));
                     let started = Instant::now();
                     self.shots.push(Shot::new(obs, contact, world));
+                    accepted_paths.push(event_index);
                     self.pending_timings
                         .push((Part::WindowBuild, started.elapsed()));
                 }
@@ -501,6 +539,9 @@ impl Estimator {
             let never = AtomicBool::new(false);
             let slice = self.settings.slice(cancelled, &never, &self.stats, &noise);
             self.search.add_path(&self.shots[self.searched], &slice);
+            if let Some(contact) = &self.shots[self.searched].contact {
+                std::sync::Arc::make_mut(&mut self.impact_contacts).insert(contact.point.clone());
+            }
             self.searched += 1;
             self.paths_since_polish += 1;
             if cancelled.load(Ordering::SeqCst) {
@@ -854,15 +895,11 @@ impl Estimator {
         } else {
             self.limit
         };
-        for contact in self.shots.iter().filter_map(|shot| shot.contact.as_ref()) {
-            if !belief.contact_points.contains(&contact.point) {
-                belief.contact_points.push(contact.point.clone());
-            }
-        }
+        belief.contacts = self.impact_contacts.clone();
         // Contacts farther than `CONTACT_MATCH` from every planet surface: no found planet near
         // them (a planet not found yet, or a model mismatch).
         belief.unmatched_contacts = belief
-            .contact_points
+            .contact_points()
             .iter()
             .filter(|point| {
                 !belief.map.planets.iter().any(|planet| {

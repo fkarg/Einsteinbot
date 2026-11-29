@@ -259,7 +259,7 @@ fn observed_contact_does_not_veto_a_shot_aimed_at_an_opponent() {
     use einsteinbot::protocol::Point;
     let mut state = state_with_enemy(100.0, 0.0);
     let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
-    belief.contact_points.push(Point { x: 50.0, y: 0.0 });
+    belief.set_contact_points(vec![Point { x: 50.0, y: 0.0 }]);
     state.set_map_belief(Some(belief));
     let choice = TargetingPolicy::default().choose(&state, 2.0).unwrap();
     assert!(choice.contact_before_target);

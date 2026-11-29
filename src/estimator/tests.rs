@@ -277,7 +277,7 @@ fn a_hit_is_recovered_from_one_path_through_the_estimator() {
     assert!(error < 2.0, "{planet:?}");
     assert!((planet.radius - 30.0).abs() < 1.0, "{planet:?}");
     assert_eq!(belief.unmatched_contacts, 0);
-    assert_eq!(belief.contact_points.len(), 1);
+    assert_eq!(belief.contact_points().len(), 1);
     let covariance = belief.parameter_covariance.as_ref().expect("identified");
     let sd = covariance[(0, 0)].sqrt().max(covariance[(1, 1)].sqrt());
     assert!(sd < 10.0 && error < 3.0 * sd, "error {error} sd {sd}");
@@ -315,7 +315,7 @@ fn contacts_from_several_directions_give_one_sharper_planet() {
     }
     assert!(errors.iter().all(|e| *e < 2.0), "{errors:?}");
     let belief = estimator.belief().unwrap();
-    assert_eq!(belief.contact_points.len(), 3);
+    assert_eq!(belief.contact_points().len(), 3);
     assert_eq!(belief.unmatched_contacts, 0);
 }
 
@@ -377,7 +377,10 @@ fn constant_acceleration_contact_is_kept_as_a_contact_but_creates_no_planet() {
     };
     let belief = estimator.observe_settled(&event, &cancelled).unwrap();
     assert!(belief.map.planets.is_empty());
-    assert_eq!(belief.contact_points, vec![points.last().unwrap().clone()]);
+    assert_eq!(
+        belief.contact_points(),
+        vec![points.last().unwrap().clone()]
+    );
     assert_eq!(belief.unmatched_contacts, 1);
 }
 
@@ -395,7 +398,7 @@ fn a_contact_outside_the_battlefield_cannot_create_a_planet_there() {
             && p.y <= world.battlefield_height - p.radius
     }));
     assert!(belief.map.planets.is_empty());
-    assert_eq!(belief.contact_points.len(), 1);
+    assert_eq!(belief.contact_points().len(), 1);
 }
 
 #[test]
@@ -416,7 +419,7 @@ fn contacts_are_classified_with_the_players_known_at_each_shot() {
     let belief = estimator.observe_batch(&events, &cancelled).unwrap();
     assert_eq!(estimator.shots.len(), 2);
     // The first ended on a known player; only the second is a possible contact.
-    assert_eq!(belief.contact_points, vec![end(&second)]);
+    assert_eq!(belief.contact_points(), vec![end(&second)]);
 }
 
 #[test]
@@ -432,7 +435,7 @@ fn player_positions_survive_a_map_reset_for_contact_classification() {
     let belief = estimator
         .observe_settled(&ended_on_player, &cancelled)
         .unwrap();
-    assert!(belief.contact_points.is_empty());
+    assert!(belief.contact_points().is_empty());
     assert!(belief.map.planets.is_empty());
 }
 
@@ -447,7 +450,7 @@ fn unknown_players_and_the_world_margin_create_no_contact() {
         unknown
             .observe_settled(&near_end, &cancelled)
             .unwrap()
-            .contact_points
+            .contact_points()
             .is_empty()
     );
     // Ended at the world margin.
@@ -455,9 +458,9 @@ fn unknown_players_and_the_world_margin_create_no_contact() {
     let margin = shot_in(&flat, (300.0, 300.0), 0.0, 10.0);
     let belief = estimator.observe_settled(&margin, &cancelled).unwrap();
     assert!(
-        belief.contact_points.is_empty(),
+        belief.contact_points().is_empty(),
         "{:?}",
-        belief.contact_points
+        belief.contact_points()
     );
 }
 
@@ -554,7 +557,7 @@ fn separate_hits_give_separate_planets_with_no_unmatched_contact() {
         .observe_settled(&shot_in(&truth, (1050.0, 700.0), 0.0, 4.0), &cancelled)
         .unwrap();
     assert_eq!(belief.map.planets.len(), 2, "{:?}", belief.map);
-    assert_eq!(belief.contact_points.len(), 2);
+    assert_eq!(belief.contact_points().len(), 2);
     assert_eq!(belief.unmatched_contacts, 0);
 }
 

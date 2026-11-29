@@ -230,16 +230,20 @@ fn analyse(
             "alternatives": alternatives,
         }));
     }
-    let state =
-        BotState::from_diagnostic_snapshot(&data["bot_state"]).map_err(|e| e.to_string())?;
-    let own = state.own_id().ok_or("decision has no own player id")?;
-    let start = state
-        .player_positions()
+    // Post-mortems only need these positions. Bulk analysis can read compact decisions without
+    // loading either earlier dispatch history or the accepted contact archive.
+    let state = &data["bot_state"];
+    let own = state["own_id"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or("decision has no own player id")?;
+    let positions: BTreeMap<u32, Point> =
+        serde_json::from_value(state["player_positions"].clone()).map_err(|e| e.to_string())?;
+    let start = positions
         .get(&own)
         .cloned()
         .ok_or("decision has no own position")?;
-    let players: Vec<(u32, Vec2)> = state
-        .player_positions()
+    let players: Vec<(u32, Vec2)> = positions
         .iter()
         .map(|(&id, p)| (id, Vec2::new(f64::from(p.x), f64::from(p.y))))
         .collect();

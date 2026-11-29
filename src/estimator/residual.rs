@@ -208,8 +208,8 @@ pub(super) fn build(
         return Err(ResidualGate::NoEvidence);
     }
     let mut lengths: Vec<f64> = rows.iter().map(|r| r.length).collect();
-    lengths.sort_by(f64::total_cmp);
-    let length = lengths[lengths.len() / 2];
+    let middle = lengths.len() / 2;
+    let (_, &mut length, _) = lengths.select_nth_unstable_by(middle, f64::total_cmp);
     let correction = spread(
         &rows,
         length,

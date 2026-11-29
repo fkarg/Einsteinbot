@@ -1,6 +1,7 @@
-use crate::protocol::{RecordedEvent, ServerEvent};
+use crate::protocol::{Point, RecordedEvent, ServerEvent};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
@@ -44,8 +45,32 @@ pub struct EventLog {
     connection: Connection,
     capture_id: i64,
     next_sequence: i64,
+    written_contacts: usize,
+    written_bot_history: BTreeMap<String, WrittenBotHistory>,
     /// Present for live recordings with one capture per map (`create_session`).
     session: Option<Session>,
+}
+
+/// Append-only prefixes from the decision's dispatch snapshot.
+pub(crate) struct DecisionHistory<'a, T> {
+    pub generation: u64,
+    pub known_shots: &'a [T],
+    pub spawns: &'a [Point],
+    pub contacts: &'a [Point],
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct WrittenBotHistory {
+    generation: u64,
+    known_shots: usize,
+    spawns: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DecisionHistoryRef {
+    #[serde(flatten)]
+    bot: WrittenBotHistory,
+    contacts: Option<usize>,
 }
 
 /// How one closed per-map capture was handled.
@@ -157,6 +182,15 @@ impl EventLog {
                  kind TEXT NOT NULL,
                  data_json TEXT NOT NULL,
                  PRIMARY KEY(capture_id, sequence)
+             );
+             CREATE TABLE IF NOT EXISTS decision_history (
+                 capture_id INTEGER NOT NULL REFERENCES captures(id),
+                 bot_name TEXT NOT NULL,
+                 stream TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 data_json TEXT NOT NULL,
+                 PRIMARY KEY(capture_id, bot_name, stream, generation, ordinal)
              );",
         )?;
         let has_bot_name = {
@@ -190,6 +224,8 @@ impl EventLog {
             connection,
             capture_id,
             next_sequence: 0,
+            written_contacts: 0,
+            written_bot_history: BTreeMap::new(),
             session: None,
         })
     }
@@ -249,6 +285,8 @@ impl EventLog {
         )?;
         self.capture_id = self.connection.last_insert_rowid();
         self.next_sequence = 0;
+        self.written_contacts = 0;
+        self.written_bot_history.clear();
         if !closed.kept {
             self.delete_capture(closed.capture_id)?;
         }
@@ -332,7 +370,7 @@ impl EventLog {
 
     fn delete_capture(&self, capture_id: i64) -> StoreResult<()> {
         let transaction = self.connection.unchecked_transaction()?;
-        for table in ["events", "diagnostics"] {
+        for table in ["events", "diagnostics", "decision_history"] {
             transaction.execute(
                 &format!("DELETE FROM {table} WHERE capture_id = ?1"),
                 [capture_id],
@@ -405,6 +443,92 @@ impl EventLog {
         Ok(sequence)
     }
 
+    /// Store the decision and new suffixes atomically. Shared contacts can go back to an older
+    /// prefix when another bot finishes a slower aim, so only their high-water mark advances.
+    pub(crate) fn append_target_decision<T: Serialize>(
+        &mut self,
+        timestamp_unix_ms: i64,
+        name: &str,
+        data: &mut Value,
+        history: DecisionHistory<'_, T>,
+    ) -> StoreResult<i64> {
+        let DecisionHistory {
+            generation,
+            known_shots,
+            spawns,
+            contacts,
+        } = history;
+        let previous = self
+            .written_bot_history
+            .get(name)
+            .copied()
+            .filter(|previous| previous.generation == generation)
+            .unwrap_or_default();
+        if previous.known_shots > known_shots.len() || previous.spawns > spawns.len() {
+            return Err("a bot's decision history shrank without a map reset".into());
+        }
+        let bot = WrittenBotHistory {
+            generation,
+            known_shots: known_shots.len(),
+            spawns: spawns.len(),
+        };
+        data["history_v1"] = serde_json::to_value(DecisionHistoryRef {
+            bot,
+            contacts: data["map_belief"].is_object().then_some(contacts.len()),
+        })?;
+        let capture_id = self.capture_id;
+        let sequence = self.next_sequence;
+        let sqlite_generation = i64::try_from(generation)?;
+        let tx = self.connection.transaction()?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO decision_history
+                    (capture_id, bot_name, stream, generation, ordinal, data_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            if bot.known_shots > previous.known_shots {
+                insert.execute(params![
+                    capture_id,
+                    name,
+                    "known_shots",
+                    sqlite_generation,
+                    previous.known_shots as i64,
+                    serde_json::to_string(&known_shots[previous.known_shots..])?,
+                ])?;
+            }
+            if bot.spawns > previous.spawns {
+                insert.execute(params![
+                    capture_id,
+                    name,
+                    "spawns",
+                    sqlite_generation,
+                    previous.spawns as i64,
+                    serde_json::to_string(&spawns[previous.spawns..])?,
+                ])?;
+            }
+            if contacts.len() > self.written_contacts {
+                insert.execute(params![
+                    capture_id,
+                    "",
+                    "contacts",
+                    0,
+                    self.written_contacts as i64,
+                    serde_json::to_string(&contacts[self.written_contacts..])?,
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO diagnostics (capture_id, sequence, timestamp_unix_ms, bot_name, kind, data_json)
+             VALUES (?1, ?2, ?3, ?4, 'target_decision', ?5)",
+            params![capture_id, sequence, timestamp_unix_ms, name, serde_json::to_string(data)?],
+        )?;
+        tx.commit()?;
+        self.next_sequence += 1;
+        self.written_contacts = self.written_contacts.max(contacts.len());
+        self.written_bot_history.insert(name.to_owned(), bot);
+        Ok(sequence)
+    }
+
     /// Read the ordered events from an existing capture without opening a client session.
     pub fn read_capture(path: impl AsRef<Path>, capture_id: i64) -> StoreResult<Vec<StoredEvent>> {
         let connection = Connection::open(path)?;
@@ -418,6 +542,71 @@ impl EventLog {
     ) -> StoreResult<i64> {
         self.append(timestamp_unix_ms, &RecordedEvent::Inbound(event.clone()))
     }
+}
+
+/// Read a targeting decision with its history arrays materialized. Older and scenario captures
+/// store the arrays inline and require no migration.
+pub fn read_target_decision(
+    connection: &Connection,
+    capture_id: i64,
+    sequence: i64,
+) -> StoreResult<Value> {
+    let (name, text): (String, String) = connection.query_row(
+        "SELECT bot_name, data_json FROM diagnostics
+         WHERE capture_id = ?1 AND sequence = ?2 AND kind = 'target_decision'",
+        params![capture_id, sequence],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut data = serde_json::from_str(&text)?;
+    hydrate_decision_history(connection, capture_id, &name, &mut data)?;
+    Ok(data)
+}
+
+fn hydrate_decision_history(
+    connection: &Connection,
+    capture_id: i64,
+    name: &str,
+    data: &mut Value,
+) -> StoreResult<()> {
+    let Some(reference) = data.get("history_v1") else {
+        return Ok(());
+    };
+    let DecisionHistoryRef { bot, contacts } = serde_json::from_value(reference.clone())?;
+    let mut chunks = connection.prepare_cached(
+        "SELECT ordinal, data_json FROM decision_history
+         WHERE capture_id = ?1 AND bot_name = ?2 AND stream = ?3 AND generation = ?4 AND ordinal < ?5
+         ORDER BY ordinal",
+    )?;
+    let mut load = |owner: &str, stream: &str, generation: u64, len: usize| -> StoreResult<Value> {
+        let mut values = Vec::new();
+        let mut rows = chunks.query(params![
+            capture_id,
+            owner,
+            stream,
+            i64::try_from(generation)?,
+            i64::try_from(len)?,
+        ])?;
+        while let Some(row) = rows.next()? {
+            let ordinal = usize::try_from(row.get::<_, i64>(0)?)?;
+            if ordinal != values.len() {
+                return Err(format!("capture {capture_id} has a gap in {stream} history").into());
+            }
+            let text: String = row.get(1)?;
+            let chunk: Vec<Value> = serde_json::from_str(&text)?;
+            values.extend(chunk.into_iter().take(len - ordinal));
+        }
+        if values.len() != len {
+            return Err(format!("capture {capture_id} is missing {stream} history").into());
+        }
+        Ok(Value::Array(values))
+    };
+    data["bot_state"]["known_shots"] = load(name, "known_shots", bot.generation, bot.known_shots)?;
+    data["bot_state"]["observed_spawn_locations"] =
+        load(name, "spawns", bot.generation, bot.spawns)?;
+    if let Some(len) = contacts {
+        data["map_belief"]["contact_points"] = load("", "contacts", 0, len)?;
+    }
+    Ok(())
 }
 
 /// The current map's capture metadata: the base (build, host, names, protocol) plus the session
@@ -476,6 +665,181 @@ fn read_capture_events(connection: &Connection, capture_id: i64) -> StoreResult<
 mod tests {
     use super::*;
     use crate::protocol::{ClientCommand, Point};
+    use serde_json::json;
+
+    #[test]
+    fn decision_history_preserves_each_bots_dispatch_prefix_and_resets() {
+        let metadata = CaptureMetadata {
+            started_at_unix_ms: 1,
+            process_id: 42,
+            host: "localhost".into(),
+            port: 3490,
+            client_name: "Curie,Turing".into(),
+            protocol_version: 8,
+        };
+        let mut log = EventLog::create_session(":memory:", &metadata).unwrap();
+        let positions = [Point { x: 1.0, y: 2.0 }, Point { x: 4.0, y: 6.0 }];
+        let shots = [json!({"velocity": 4}), json!({"velocity": 6})];
+        let record = |log: &mut EventLog,
+                      name,
+                      generation,
+                      shots: &[serde_json::Value],
+                      spawns: &[Point],
+                      contacts: &[Point]| {
+            let mut data =
+                json!({"energy": 9, "bot_state": {"covered_cells": [[1, 2]]}, "map_belief": {}});
+            let sequence = log
+                .append_target_decision(
+                    2,
+                    name,
+                    &mut data,
+                    DecisionHistory {
+                        generation,
+                        known_shots: shots,
+                        spawns,
+                        contacts,
+                    },
+                )
+                .unwrap();
+            let text: String = log
+                .connection
+                .query_row(
+                    "SELECT data_json FROM diagnostics WHERE capture_id = ?1 AND sequence = ?2",
+                    params![log.capture_id(), sequence],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(stored["bot_state"].get("known_shots").is_none());
+            assert!(
+                stored["bot_state"]
+                    .get("observed_spawn_locations")
+                    .is_none()
+            );
+            assert!(stored["map_belief"].get("contact_points").is_none());
+            let hydrated =
+                read_target_decision(&log.connection, log.capture_id(), sequence).unwrap();
+            assert_eq!(hydrated["bot_state"]["known_shots"], json!(shots));
+            assert_eq!(
+                hydrated["bot_state"]["observed_spawn_locations"],
+                json!(spawns)
+            );
+            assert_eq!(hydrated["map_belief"]["contact_points"], json!(contacts));
+            assert_eq!(hydrated["bot_state"]["covered_cells"], json!([[1, 2]]));
+        };
+        record(
+            &mut log,
+            "Curie",
+            1,
+            &shots[..1],
+            &positions[..1],
+            &positions,
+        );
+        record(
+            &mut log,
+            "Turing",
+            1,
+            &shots[1..],
+            &positions[1..],
+            &positions[..1],
+        );
+        record(&mut log, "Curie", 1, &shots, &positions, &positions);
+        record(&mut log, "Curie", 2, &[], &positions[1..], &positions);
+        let num_chunks: i64 = log
+            .connection
+            .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(num_chunks, 8);
+
+        let closed = log.start_next_map(10, "planets", &[]).unwrap();
+        assert!(!closed.kept);
+        let num_chunks: i64 = log
+            .connection
+            .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(num_chunks, 0);
+        record(
+            &mut log,
+            "Curie",
+            2,
+            &shots[1..],
+            &positions[1..],
+            &positions[1..],
+        );
+    }
+
+    #[test]
+    fn decision_history_hydration_accepts_inline_legacy_rows() {
+        // The legacy database need not even have the new table.
+        let connection = Connection::open_in_memory().unwrap();
+        let legacy = json!({
+            "bot_state": {"known_shots": [{"velocity": 5}], "observed_spawn_locations": []},
+            "map_belief": {"contact_points": [{"x": 1.0, "y": 3.0}]}
+        });
+        let mut hydrated = legacy.clone();
+        hydrate_decision_history(&connection, 42, "Curie", &mut hydrated).unwrap();
+        assert_eq!(hydrated, legacy);
+    }
+
+    #[test]
+    fn failed_decision_write_rolls_back_new_history() {
+        let metadata = CaptureMetadata {
+            started_at_unix_ms: 1,
+            process_id: 42,
+            host: "localhost".into(),
+            port: 3490,
+            client_name: "Curie".into(),
+            protocol_version: 8,
+        };
+        let mut log = EventLog::create_session(":memory:", &metadata).unwrap();
+        log.connection
+            .execute_batch(
+                "CREATE TRIGGER fail_decision BEFORE INSERT ON diagnostics
+             BEGIN SELECT RAISE(ABORT, 'database rejected the decision'); END",
+            )
+            .unwrap();
+        let known_shots = [json!({"velocity": 4})];
+        let mut data = json!({"bot_state": {}, "map_belief": null});
+        let record = |log: &mut EventLog, data: &mut Value| {
+            log.append_target_decision(
+                2,
+                "Curie",
+                data,
+                DecisionHistory {
+                    generation: 0,
+                    known_shots: &known_shots,
+                    spawns: &[],
+                    contacts: &[],
+                },
+            )
+        };
+        assert!(
+            record(&mut log, &mut data)
+                .unwrap_err()
+                .to_string()
+                .contains("database rejected")
+        );
+        let rows: i64 = log
+            .connection
+            .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        log.connection
+            .execute("DROP TRIGGER fail_decision", [])
+            .unwrap();
+        let sequence = record(&mut log, &mut data).unwrap();
+        assert_eq!(sequence, 0);
+        let hydrated = read_target_decision(&log.connection, log.capture_id(), sequence).unwrap();
+        assert_eq!(hydrated["bot_state"]["known_shots"], json!(known_shots));
+        assert!(hydrated["map_belief"].is_null());
+    }
 
     #[test]
     fn diagnostics_share_event_sequence_and_capture_build_metadata() {

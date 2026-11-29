@@ -551,14 +551,8 @@ fn capture_timeline(path: &PathBuf, parameters: &BTreeMap<&str, &str>) -> Result
 }
 
 fn read_decision(connection: &Connection, capture_id: i64, sequence: i64) -> Result<Value, String> {
-    connection
-        .query_row(
-            "SELECT data_json FROM diagnostics WHERE capture_id=?1 AND sequence=?2 AND kind='target_decision'",
-            params![capture_id, sequence],
-            |row| row.get::<_, String>(0),
-        )
+    einsteinbot::event_store::read_target_decision(connection, capture_id, sequence)
         .map_err(|error| error.to_string())
-        .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
 }
 
 fn read_events_before(
@@ -780,8 +774,16 @@ fn selected_snapshot(path: &PathBuf, parameters: &BTreeMap<&str, &str>) -> Resul
             Some(sequence),
         )
     } else {
-        connection.query_row("SELECT sequence,data_json FROM diagnostics WHERE capture_id=?1 AND kind='target_decision' AND sequence<=?2 ORDER BY sequence DESC LIMIT 1", params![capture_id,sequence], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))
-            .ok().and_then(|(seq,text)| serde_json::from_str(&text).ok().map(|data|(data,Some(seq)))).unwrap_or((Value::Null,None))
+        let latest: Option<i64> = connection.query_row(
+            "SELECT sequence FROM diagnostics WHERE capture_id=?1 AND kind='target_decision' AND sequence<=?2 ORDER BY sequence DESC LIMIT 1",
+            params![capture_id, sequence],
+            |row| row.get(0),
+        ).optional().map_err(|error| error.to_string())?;
+        let data = latest
+            .map(|seq| read_decision(&connection, capture_id, seq))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        (data, latest)
     };
     let events = read_events_before(&connection, capture_id, sequence.saturating_add(1))?;
     let actual_planets = latest_actual_planets(&events);
@@ -977,13 +979,15 @@ fn decode_belief(value: &Value) -> Result<Option<MapBelief>, String> {
     // Captures from before the residual removal may carry local_field / field_hypothesis keys; ignored.
     belief.parameter_covariance = matrix_from_json(&value["covariance"]);
     belief.model_position_rmse = value["model_position_rmse"].as_f64();
-    belief.contact_points = serde_json::from_value(
-        value
-            .get("contact_points")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-    )
-    .map_err(|error| error.to_string())?;
+    belief.set_contact_points(
+        serde_json::from_value(
+            value
+                .get("contact_points")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .map_err(|error| error.to_string())?,
+    );
     // Older captures may carry fit diagnostics, approximate covariance and field evidence; the
     // estimator no longer records them and the viewer ignores them.
     Ok(Some(belief))

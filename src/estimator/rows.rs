@@ -1,11 +1,86 @@
-//! Row thinning for the search stages: the fit stays cheap and its cost independent of the number
-//! of paths by keeping a bounded set of the most informative rows (measured in
-//! `docs/estimator-experiments.md`, E9 and P6).
+//! Row thinning keeps a bounded set of informative trajectory rows for the search stages
+//! (measured in `docs/estimator-experiments.md`, E9 and P6).
 use super::Shot;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// Rows are kept at most `PER_CELL` per `CELL`-unit cell of the battlefield.
 const CELL: f64 = 14.0;
 const PER_CELL: usize = 2;
+
+#[derive(Clone, Copy)]
+struct Row {
+    shot: usize,
+    row: usize,
+    strength: f64,
+}
+
+impl Row {
+    /// Strongest first. Ties keep the order of the original stable sort.
+    fn rank(&self, other: &Self) -> Ordering {
+        other
+            .strength
+            .total_cmp(&self.strength)
+            .then_with(|| (self.shot, self.row).cmp(&(other.shot, other.row)))
+    }
+}
+
+/// Append-only top two observed rows per 14-unit cell. The strength and cell of a row do not
+/// depend on the estimated map or noise, so this selection can survive refits.
+#[derive(Default)]
+pub(super) struct RowIndex {
+    cells: HashMap<(i64, i64), [Option<Row>; PER_CELL]>,
+}
+
+impl RowIndex {
+    pub(super) fn append(&mut self, index: usize, shot: &Shot) {
+        let Some(path) = &shot.path else { return };
+        for row in 0..path.row_count() {
+            let c = path.center(row);
+            let cell = ((c[0] / CELL).floor() as i64, (c[1] / CELL).floor() as i64);
+            let row = Row {
+                shot: index,
+                row,
+                strength: path.strength(row),
+            };
+            let [first, second] = self.cells.entry(cell).or_default();
+            if first.is_none_or(|previous| row.rank(&previous).is_lt()) {
+                *second = *first;
+                *first = Some(row);
+            } else if second.is_none_or(|previous| row.rank(&previous).is_lt()) {
+                *second = Some(row);
+            }
+        }
+    }
+
+    /// Keep the same rows as `thin_rows`, in path and row order, without materializing paths
+    /// that had no retained rows. Contacts belong to a separate ordered stream.
+    pub(super) fn compact(&self, shots: &[Shot], cap: usize) -> Vec<Shot> {
+        let mut selected: Vec<_> = self
+            .cells
+            .values()
+            .flatten()
+            .filter_map(|row| *row)
+            .collect();
+        if selected.len() > cap {
+            selected.select_nth_unstable_by(cap, Row::rank);
+            selected.truncate(cap);
+        }
+        selected.sort_unstable_by_key(|row| (row.shot, row.row));
+        selected
+            .chunk_by(|a, b| a.shot == b.shot)
+            .map(|rows| {
+                let shot = &shots[rows[0].shot];
+                let keep: Vec<_> = rows.iter().map(|row| row.row).collect();
+                Shot {
+                    obs: shot.obs.clone(),
+                    contact: None,
+                    path: shot.path.as_ref().and_then(|path| path.thinned(&keep)),
+                }
+            })
+            .collect()
+    }
+}
 
 /// The rows of `shots` to keep: at most `PER_CELL` per cell and `cap` in all, strongest observed
 /// acceleration first. Each path keeps its own noise model (and contact); a path left without rows
@@ -88,5 +163,45 @@ mod tests {
                 .or_insert(0) += 1;
         }
         assert!(cells.values().all(|&n| n <= PER_CELL));
+    }
+
+    #[test]
+    fn incremental_thinning_prefers_earlier_paths_when_strengths_tie() {
+        let world = WorldParameters::default();
+        let shots: Vec<_> = (1..=3)
+            .map(|id| {
+                Shot::new(
+                    ShotObservation {
+                        player_id: id,
+                        angle_degrees: 0.0,
+                        velocity: 4.0,
+                        points: (0..12)
+                            .map(|i| Point {
+                                // Strictly increasing second differences within each path.
+                                x: 100.0 + (i * i * i) as f32 / 16.0,
+                                y: 100.0,
+                            })
+                            .collect(),
+                    },
+                    None,
+                    world,
+                )
+            })
+            .collect();
+        let mut index = RowIndex::default();
+        for (id, shot) in shots.iter().enumerate() {
+            index.append(id, shot);
+        }
+        let selected = index.compact(&shots, 2);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|shot| shot.obs.player_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        for shot in &selected {
+            assert_eq!(shot.path.as_ref().unwrap().row_count(), 1);
+        }
     }
 }

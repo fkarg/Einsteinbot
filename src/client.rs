@@ -9,8 +9,8 @@ use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChang
 use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority};
 use crate::strategy::{
-    BotState, Decision, MapBelief, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings,
-    live_compute_workers,
+    BotState, Decision, HistoryPrefix, MapBelief, ShotChoice, ShotReason, TargetingPolicy,
+    TargetingSettings, live_compute_workers,
 };
 use crate::tui;
 use std::collections::BTreeSet;
@@ -71,7 +71,8 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     let aiming = config.targeting && !config.dummy;
     let estimating = aiming && !config.oracle_map_for_policy;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let (target_workers, estimator_workers) = live_compute_workers(cores, estimating);
+    let (target_workers, estimator_workers) =
+        live_compute_workers(cores, config.clients, estimating);
     let target_pool = if aiming {
         Some(Arc::new(
             rayon::ThreadPoolBuilder::new()
@@ -602,27 +603,52 @@ fn run_session(
                 if !running.load(Ordering::SeqCst) {
                     break 'session;
                 }
-                if !board.active()
-                    && !result.cancelled
-                    && choice.is_none_or(|shot| {
-                        latest_energy.is_some_and(|energy| energy >= f64::from(shot.velocity))
-                            && shot.predicted_victim.is_none_or(|victim| {
-                                !aim.changed_players.contains(&victim)
-                                    && bot_state.player_positions().contains_key(&victim)
-                            })
-                            && !became_known(&result.job.state, &bot_state, shot)
-                    })
-                    && commit_target_result(
-                        &result,
-                        targeting_settings.angle_step_degrees,
-                        stream,
-                        map_feed,
-                        &event_log,
-                        name,
-                        running,
-                        &mut planner,
-                    )?
-                {
+                let rejection = if board.active() {
+                    Some("board")
+                } else if result.cancelled {
+                    Some("cancelled")
+                } else if let Some(shot) = choice {
+                    if !latest_energy.is_some_and(|energy| energy >= f64::from(shot.velocity)) {
+                        Some("energy_changed")
+                    } else if shot.predicted_victim.is_some_and(|victim| {
+                        aim.changed_players.contains(&victim)
+                            || !bot_state.player_positions().contains_key(&victim)
+                    }) {
+                        Some("victim_changed")
+                    } else if became_known(&result.job.state, &bot_state, shot) {
+                        Some("already_known")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(reason) = rejection {
+                    if let Some(log) = lock_event_log(&event_log)?.as_deref_mut()
+                        && result.job.capture_id == Some(log.capture_id())
+                    {
+                        log.append_diagnostic(
+                            now_ms,
+                            name,
+                            "target_discarded",
+                            &serde_json::json!({
+                                "reason": reason,
+                                "aim_queue_delay_ms": result.queue_delay.as_millis(),
+                                "search_duration_ms": result.search_duration_ms,
+                            }),
+                        )?;
+                    }
+                } else if commit_target_result(
+                    &result,
+                    &bot_state,
+                    targeting_settings.angle_step_degrees,
+                    stream,
+                    map_feed,
+                    &event_log,
+                    name,
+                    running,
+                    &mut planner,
+                )? {
                     // Energy captured before this command cannot fund a second decision.
                     latest_energy = None;
                     pending_energy = None;
@@ -644,7 +670,7 @@ fn run_session(
                                 let wait_ms = pending.started.elapsed().as_millis() as u64;
                                 (progress, belief, report, "online", wait_ms, fallback)
                             };
-                        let mut state = bot_state.clone();
+                        let mut state = bot_state.snapshot_for_aim();
                         state.set_map_belief(belief.clone());
                         state.set_clock_ms(now_ms);
                         let capture_id = lock_event_log(&event_log)?
@@ -652,6 +678,8 @@ fn run_session(
                             .map(EventLog::capture_id);
                         aim.start(TargetJob {
                             state,
+                            history: bot_state.history_prefix(),
+                            dispatched_at: Instant::now(),
                             belief,
                             report,
                             progress,
@@ -788,6 +816,8 @@ impl PendingEnergy {
 
 struct TargetJob {
     state: BotState,
+    history: HistoryPrefix,
+    dispatched_at: Instant,
     belief: Option<MapBelief>,
     report: Option<UpdateReport>,
     progress: MapProgress,
@@ -802,6 +832,7 @@ struct TargetResult {
     job: TargetJob,
     outcome: Decision,
     search_duration_ms: u128,
+    queue_delay: Duration,
     cancelled: bool,
 }
 
@@ -830,6 +861,7 @@ impl TargetWorker {
             .spawn(move || {
                 while let Ok((job, running)) = jobs.recv() {
                     let started = Instant::now();
+                    let mut queue_delay = Duration::ZERO;
                     let outcome = {
                         let lease = boost.as_ref().map(|boost| boost.lease());
                         let policy = if lease.as_deref() == Some(&true) {
@@ -839,7 +871,13 @@ impl TargetWorker {
                         } else {
                             &policy
                         };
-                        policy.decide_while_running(&job.state, job.energy, &running)
+                        let queued_for_pool_at = Instant::now();
+                        policy.decide_on_worker(&job.state, job.energy, &running, || {
+                            queue_delay = job.dispatched_at.elapsed();
+                            if let Some(boost) = &boost {
+                                boost.record_aim_queue_delay(queued_for_pool_at.elapsed());
+                            }
+                        })
                     };
                     let search_duration_ms = started.elapsed().as_millis();
                     if completed
@@ -847,6 +885,7 @@ impl TargetWorker {
                             job,
                             outcome,
                             search_duration_ms,
+                            queue_delay,
                             cancelled: !running.load(Ordering::Relaxed),
                         })
                         .is_err()
@@ -930,6 +969,7 @@ fn became_known(snapshot: &BotState, current: &BotState, shot: ShotChoice) -> bo
 /// The capture mutex serializes the validation, decision and shot with map rollover.
 fn commit_target_result(
     result: &TargetResult,
+    live_state: &BotState,
     angle_step_degrees: u16,
     stream: &mut TcpStream,
     map_feed: &LiveMap,
@@ -942,10 +982,13 @@ fn commit_target_result(
         job,
         outcome,
         search_duration_ms,
+        queue_delay,
         ..
     } = result;
     let TargetJob {
         state: bot_state,
+        history,
+        dispatched_at: _,
         belief: map_belief,
         report: update_report,
         progress,
@@ -957,7 +1000,7 @@ fn commit_target_result(
     } = job;
     let choice = outcome.choice;
     let diagnostic = event_log.as_ref().map(|_| {
-        let belief = map_belief.as_ref().map(MapBelief::diagnostic_json);
+        let belief = map_belief.as_ref().map(MapBelief::compact_diagnostic_json);
         let decision = choice.map(|choice| {
             serde_json::json!({
                 "reason": format!("{:?}", choice.reason),
@@ -987,9 +1030,10 @@ fn commit_target_result(
                 "map_source": map_source,
                 "map_belief": belief,
                 "map_update_report": update_report,
-                "bot_state": bot_state.diagnostic_snapshot(),
+                "bot_state": bot_state.compact_diagnostic_snapshot(),
                 "angle_step_degrees": angle_step_degrees,
                 "search_duration_ms": search_duration_ms,
+                "aim_queue_delay_ms": queue_delay.as_millis(),
                 "map_wait_ms": wait_ms,
                 "map_wait_fallback": fallback,
                 "choice": decision,
@@ -1005,7 +1049,13 @@ fn commit_target_result(
     }
     if let Some((log, mut diagnostic)) = log.as_deref_mut().zip(diagnostic) {
         diagnostic["byte_budget"] = byte_budget_json(planner);
-        log.append_diagnostic(now_unix_ms()?, name, "target_decision", &diagnostic)?;
+        let contacts = map_belief
+            .as_ref()
+            .map_or(&[][..], MapBelief::contact_points);
+        let Some(history) = live_state.decision_history(*history, contacts) else {
+            return Ok(false);
+        };
+        log.append_target_decision(now_unix_ms()?, name, &mut diagnostic, history)?;
     }
     if let Some((velocity, angle, priority)) = choice.map(shot_of_choice) {
         if running.load(Ordering::SeqCst) {

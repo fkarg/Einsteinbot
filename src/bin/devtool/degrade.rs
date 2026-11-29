@@ -181,26 +181,45 @@ fn moved_state(state: &BotState, d: f64, seed: u64) -> BotState {
     moved
 }
 
-fn cases(world: &World, paths: usize, count: usize) -> Vec<Case> {
+fn cases(world: &World, paths: usize, count: usize, db: &str) -> Result<Vec<Case>, String> {
     let seed = fnv1a(world.id.as_bytes());
     if world.is_capture() {
+        let connection = world::open(db)?;
+        let capture_id: i64 = world
+            .id
+            .split(':')
+            .nth(1)
+            .expect("capture ID")
+            .parse()
+            .map_err(|_| format!("invalid capture ID in {}", world.id))?;
         let n = world.decisions.len();
         let step = (n / count.max(1)).max(1);
-        world
-            .decisions
-            .iter()
-            .step_by(step)
-            .take(count)
-            .enumerate()
-            .filter_map(|(i, d)| {
-                Some(Case {
-                    state: BotState::from_diagnostic_snapshot(&d.data["bot_state"]).ok()?,
-                    energy: d.data["energy"].as_f64()?,
+        let mut cases = Vec::new();
+        // Ordinary replay rebuilds state from events. Only this benchmark needs the dispatch
+        // histories, and only for the decisions it samples.
+        for (i, d) in world.decisions.iter().step_by(step).take(count).enumerate() {
+            let hydrated;
+            let data = if d.data.get("history_v1").is_some() {
+                hydrated =
+                    einsteinbot::event_store::read_target_decision(&connection, capture_id, d.seq)
+                        .map_err(|error| error.to_string())?;
+                &hydrated
+            } else {
+                &d.data
+            };
+            if let (Ok(state), Some(energy)) = (
+                BotState::from_diagnostic_snapshot(&data["bot_state"]),
+                data["energy"].as_f64(),
+            ) {
+                cases.push(Case {
+                    state,
+                    energy,
                     truth: world.truth.clone(),
                     seed: seed ^ i as u64,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(cases)
     } else {
         let history: Vec<ShotObservation> = world
             .paths()
@@ -208,7 +227,7 @@ fn cases(world: &World, paths: usize, count: usize) -> Vec<Case> {
             .take(paths)
             .map(|(_, o)| o)
             .collect();
-        situations(seed, &world.truth, count)
+        Ok(situations(seed, &world.truth, count)
             .into_iter()
             .enumerate()
             .map(|(i, s)| Case {
@@ -217,7 +236,7 @@ fn cases(world: &World, paths: usize, count: usize) -> Vec<Case> {
                 truth: world.truth.clone(),
                 seed: seed ^ i as u64,
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -262,7 +281,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         if world.truth.is_empty() {
             return Err(format!("{spec}: no planets to degrade"));
         }
-        let all = cases(&world, paths, count);
+        let all = cases(&world, paths, count, &db)?;
         let per_case = par_map(all.len(), threads, |i| {
             let case = &all[i];
             let truth = PlanetMap {

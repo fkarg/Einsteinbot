@@ -13,12 +13,14 @@
 //! weights built from it are heuristic rankings, not calibrated probabilities.
 use super::Identifiability;
 use super::Shot;
+use super::contacts::Contact;
 use super::lm::{self, Folder, Reduced, Triangle};
 use super::window::PathData;
 use super::work::{Part, Stats, par_map};
 use crate::protocol::{Planet, Point};
 use crate::simulation::WorldParameters;
 use nalgebra::{DMatrix, DVector};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -198,7 +200,7 @@ pub(super) struct Fit<'a> {
     preempt: Option<&'a AtomicBool>,
     /// Each `advance` makes one evaluation before the deadlines apply (`with_progress`).
     progress: bool,
-    use_contacts: bool,
+    contacts: Cow<'a, [Contact]>,
     /// Planets held fixed; the fitted planets add to their field. Evidence needs this empty.
     fixed: Vec<Planet>,
     /// Field of the fixed planets at each shot's nodes (empty arrays without a path or planets).
@@ -234,11 +236,27 @@ impl<'a> Fit<'a> {
             deadline: None,
             preempt: None,
             progress: false,
-            use_contacts,
+            contacts: if use_contacts {
+                Cow::Owned(
+                    shots
+                        .iter()
+                        .filter_map(|shot| shot.contact.clone())
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(&[])
+            },
             fixed,
             base,
             stats: None,
         }
+    }
+
+    /// The compact live selection holds only nonempty paths. Every contact still contributes
+    /// one term in arrival order, including those whose paths supplied no selected rows.
+    pub fn with_contacts(mut self, contacts: &'a [Contact]) -> Self {
+        self.contacts = Cow::Borrowed(contacts);
+        self
     }
 
     pub fn with_stats(mut self, stats: &'a Stats) -> Self {
@@ -389,17 +407,12 @@ impl<'a> Fit<'a> {
         theta: &[[f64; 3]],
         want_jacobian: bool,
     ) -> (Vec<f64>, Option<Vec<f64>>) {
+        let contacts: &[Contact] = &self.contacts;
         #[cfg(test)]
-        let use_contacts = self.use_contacts && !CONTACTS_OFF.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        let use_contacts = self.use_contacts;
-        let contacts: Vec<_> = if use_contacts {
-            self.shots
-                .iter()
-                .filter_map(|shot| shot.contact.as_ref())
-                .collect()
+        let contacts = if CONTACTS_OFF.load(Ordering::Relaxed) {
+            &[]
         } else {
-            Vec::new()
+            contacts
         };
         let rows = contacts.len();
         let mut res = vec![0.0; rows];
@@ -408,7 +421,7 @@ impl<'a> Fit<'a> {
             res.fill(unexplained_contact());
             return (res, jacobian);
         }
-        for (row, contact) in contacts.into_iter().enumerate() {
+        for (row, contact) in contacts.iter().enumerate() {
             // Each contact is explained by at most the planet whose surface it is closest to
             // (the mixture's dominant term; planets never overlap), so none is double counted.
             let (j, signed) = theta

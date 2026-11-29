@@ -17,9 +17,10 @@
 //! compare evidence. Contacts never create planets: they enter the joint fits only as gated
 //! surface constraints.
 use super::Shot;
+use super::contacts::Contact;
 use super::fit::{Budget, Evidence, Fit, any_overlap, overlapping, planet_at, theta_of};
 use super::noise::{Noise, apply};
-use super::rows::thin_rows;
+use super::rows::RowIndex;
 use super::tuning::SearchTuning;
 use super::work::{Part, PartCeilings, Stats, par_map};
 use crate::protocol::Planet;
@@ -367,6 +368,9 @@ impl Slice<'_> {
 pub(super) struct Search {
     /// Every path so far (full rows, floor noise).
     paths: Vec<Shot>,
+    rows: RowIndex,
+    /// All surface likelihood terms in arrival order, independent of which rows are selected.
+    contacts: Vec<Contact>,
     /// The current best-estimate planets.
     pub theta: Vec<[f64; 3]>,
     /// Birth (or death) work is pending.
@@ -391,9 +395,9 @@ impl Search {
         !self.pending
     }
 
-    /// The thinned rows of every path under `noise`.
+    /// The selected paths' thinned rows under `noise`.
     fn thin(&self, noise: &Noise, row_cap: usize) -> Vec<Shot> {
-        let mut shots = thin_rows(&self.paths, row_cap);
+        let mut shots = self.rows.compact(&self.paths, row_cap);
         apply(&mut shots, noise);
         shots
     }
@@ -424,7 +428,9 @@ impl Search {
     /// fits (re-scored when the next round ranks them) and the joint partials resume from where
     /// they were.
     pub(super) fn add_path(&mut self, shot: &Shot, slice: &Slice) {
+        self.rows.append(self.paths.len(), shot);
         self.paths.push(shot.clone());
+        self.contacts.extend(shot.contact.clone());
         let near = |t: &[f64; 3]| {
             shot.path.as_ref().is_some_and(|p| {
                 (0..p.row_count()).any(|r| {
@@ -492,7 +498,8 @@ impl Search {
                 self.deaths_due = true;
                 continue;
             }
-            let joint = Fit::new(&shots, world, cancelled, true, vec![])
+            let joint = Fit::new(&shots, world, cancelled, false, vec![])
+                .with_contacts(&self.contacts)
                 .with_cut(slice.deadline, slice.preempt)
                 .with_stats(stats);
             let left = slice.evaluations - (stats.evaluations() - first);
@@ -664,7 +671,8 @@ impl Search {
                 let fits = stats.time(part, || {
                     par_map(&todo, slice.threads, |&i| {
                         let counter = Stats::default();
-                        let out = Fit::new(&shots, world, cancelled, true, vec![])
+                        let out = Fit::new(&shots, world, cancelled, false, vec![])
+                            .with_contacts(&self.contacts)
                             .with_cut(slice.deadline, slice.preempt)
                             .with_stats(&counter)
                             .refine_once(&self.partials[i].theta, &budget);
@@ -794,6 +802,47 @@ mod tests {
             noise,
             tuning: Box::leak(Box::default()),
         }
+    }
+
+    #[test]
+    fn live_row_selection_compacts_paths_but_keeps_every_contact_term() {
+        use crate::estimator::rows::thin_rows;
+        let mut shots = shots();
+        for (index, shot) in shots.iter_mut().enumerate() {
+            shot.contact = Some(Contact {
+                point: Point {
+                    x: 499.0,
+                    y: 527.0 + 2.0 * index as f32,
+                },
+                allowance: 0.5,
+            });
+        }
+        let world = WorldParameters::default();
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots, Some(24));
+        let mut search = Search::new();
+        for shot in &shots {
+            search.add_path(shot, &slice(&cancelled, &stats, &noise, 20));
+        }
+        let mut historical = thin_rows(&shots, 1);
+        apply(&mut historical, &noise);
+        let compact = search.thin(&noise, 1);
+        assert_eq!(
+            compact.len(),
+            1,
+            "paths with no retained rows need no wrapper"
+        );
+        let theta = [[500.0, 500.0, 30.0]];
+        let full = Fit::new(&historical, world, &cancelled, true, vec![]);
+        let live =
+            Fit::new(&compact, world, &cancelled, false, vec![]).with_contacts(&search.contacts);
+        let without = Fit::new(&compact, world, &cancelled, false, vec![]);
+        let expected = full.evaluate(&theta, true, 1).unwrap();
+        assert_eq!(live.evaluate(&theta, true, 1).unwrap(), expected);
+        assert_eq!(
+            expected.0.len() - without.evaluate(&theta, true, 1).unwrap().0.len(),
+            shots.len()
+        );
     }
 
     /// A map holding a planet too small for its field (P18's concentric split): the unexplained
