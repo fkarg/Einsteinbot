@@ -120,7 +120,7 @@ fn fly(
     state: &BotState,
     own: u32,
     velocity: i32,
-    angle: i32,
+    angle: f64,
 ) -> Option<(
     einsteinbot::simulation::PredictedTrajectory,
     Vec<(u32, Vec2)>,
@@ -129,7 +129,7 @@ fn fly(
     let players = as_vec2(state.player_positions());
     let shot = ShotObservation {
         player_id: own,
-        angle_degrees: f64::from(angle),
+        angle_degrees: angle,
         velocity: f64::from(velocity),
         points: vec![launch],
     };

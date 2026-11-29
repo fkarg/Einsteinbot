@@ -1,4 +1,5 @@
 pub(crate) mod contact_grid;
+mod fractional;
 use contact_grid::ContactGrid;
 
 use crate::coverage::path_cells;
@@ -196,7 +197,11 @@ pub(crate) struct KnownShot {
 }
 
 type LaunchKey = (u32, u32);
-type ShotInputs = BTreeSet<(i32, i32)>;
+type ShotInputs = BTreeSet<(i32, u64)>;
+
+fn angle_key(angle: f64) -> u64 {
+    if angle == 0.0 { 0 } else { angle.to_bits() }
+}
 
 fn launch_key(point: &Point) -> LaunchKey {
     // Preserve f32 equality for signed zero.
@@ -213,12 +218,14 @@ struct CompletedShots {
 
 impl CompletedShots {
     fn push(&mut self, shot: KnownShot) {
-        let (v, a) = (shot.velocity as i32, shot.angle_degrees as i32);
-        if f64::from(v) == shot.velocity && f64::from(a) == shot.angle_degrees {
+        let velocity = shot.velocity as i32;
+        if f64::from(velocity) == shot.velocity
+            && !crate::players::is_debris(shot.angle_degrees, shot.velocity)
+        {
             self.by_launch
                 .entry(launch_key(&shot.launch))
                 .or_default()
-                .insert((v, a));
+                .insert((velocity, angle_key(shot.angle_degrees)));
         }
         self.ordered.push(shot);
     }
@@ -457,15 +464,21 @@ impl BotState {
     /// — either completed or still in flight. Launch coordinates match exactly because the
     /// trajectory's first point, `PlayerPosition`, and the launch captured at `ShotBegin` are
     /// the same f32 rounding of the server's launch position.
-    pub fn is_known_shot(&self, launch: &Point, velocity: i32, angle_degrees: i32) -> bool {
+    pub fn is_known_shot(
+        &self,
+        launch: &Point,
+        velocity: i32,
+        angle_degrees: impl Into<f64>,
+    ) -> bool {
+        let angle = angle_degrees.into();
         self.known_shots
             .by_launch
             .get(&launch_key(launch))
-            .is_some_and(|shots| shots.contains(&(velocity, angle_degrees)))
+            .is_some_and(|shots| shots.contains(&(velocity, angle_key(angle))))
             || self.in_flight.iter().any(|shot| {
                 shot.launch.as_ref().is_some_and(|known| known == launch)
                     && shot.velocity == f64::from(velocity)
-                    && shot.angle_degrees == f64::from(angle_degrees)
+                    && shot.angle_degrees == angle
             })
     }
 
@@ -660,7 +673,7 @@ pub enum ShotReason {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotChoice {
     pub velocity: i32,
-    pub angle_degrees: i32,
+    pub angle_degrees: f64,
     pub miss_distance: f64,
     pub information_score: f64,
     pub uncertainty_available: bool,
@@ -718,7 +731,7 @@ pub struct Decision {
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct HitSummary {
     pub velocity: i32,
-    pub angle_degrees: i32,
+    pub angle_degrees: f64,
     pub victim: u32,
     pub flight_ticks: usize,
     pub miss_distance: f64,
@@ -934,10 +947,10 @@ impl TargetingPolicy {
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         }
-        let simulate = |velocity: i32, angle: i32| {
+        let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)]| {
             let shot = ShotObservation {
                 player_id: own_id,
-                angle_degrees: f64::from(angle),
+                angle_degrees: angle,
                 velocity: f64::from(velocity),
                 points: vec![start.clone()],
             };
@@ -947,11 +960,12 @@ impl TargetingPolicy {
                 &shot,
                 self.world,
                 self.settings.max_simulation_ticks.max(2),
-                &players,
+                roster,
                 self.settings.target_radius,
             )
             .ok()
         };
+        let simulate = |velocity, angle| simulate_with(velocity, angle, &players);
         let closest_passage = |points: &[Point]| {
             targets
                 .iter()
@@ -972,7 +986,7 @@ impl TargetingPolicy {
                     .as_ref()
                     .is_some_and(|belief| belief.contacts.any_before(&trajectory.points, passage))
         };
-        let evaluate = |velocity: i32, angle: i32| -> Option<ShotChoice> {
+        let evaluate = |velocity: i32, angle: f64| -> Option<ShotChoice> {
             let trajectory = simulate(velocity, angle)?;
             let (miss_distance, _) = closest_passage(&trajectory.points);
             let cells = path_cells(&trajectory.points);
@@ -1030,7 +1044,8 @@ impl TargetingPolicy {
             })
         };
         let evaluate_batch = |shots: Vec<(i32, i32)>| {
-            let candidate = |(velocity, angle)| running().then(|| evaluate(velocity, angle));
+            let candidate =
+                |(velocity, angle)| running().then(|| evaluate(velocity, f64::from(angle)));
             if self.pool.is_some() {
                 // An indexed collect keeps the original order, including ties in ranking.
                 shots
@@ -1069,13 +1084,13 @@ impl TargetingPolicy {
         seeds.sort_by(|a, b| a.miss_distance.total_cmp(&b.miss_distance));
         let mut sampled = candidates
             .iter()
-            .map(|c| (c.velocity, c.angle_degrees))
+            .map(|c| (c.velocity, c.angle_degrees as i32))
             .collect::<BTreeSet<_>>();
         let mut seed_counts = BTreeMap::new();
         let mut refined = 0;
         let mut refinement = Vec::new();
         for seed in seeds.into_iter().filter(|seed| {
-            let count = seed_counts.entry(seed.angle_degrees).or_insert(0);
+            let count = seed_counts.entry(seed.angle_degrees as i32).or_insert(0);
             *count += 1;
             if *count > 2 {
                 return false;
@@ -1083,9 +1098,9 @@ impl TargetingPolicy {
             refined += 1;
             refined <= 12
         }) {
-            for angle in (seed.angle_degrees - angle_step as i32 + 1)
-                ..(seed.angle_degrees + angle_step as i32)
-            {
+            // The coarse shortlist above consists entirely of integer launches.
+            let centre = seed.angle_degrees as i32;
+            for angle in (centre - angle_step as i32 + 1)..(centre + angle_step as i32) {
                 if !running() {
                     return decision.waiting(WaitReason::Cancelled);
                 }
@@ -1160,22 +1175,7 @@ impl TargetingPolicy {
                 .map(|hit| {
                     let victim = hit.predicted_victim.unwrap();
                     let impact = impact_ms(hit, now_ms);
-                    HitSummary {
-                        velocity: hit.velocity,
-                        angle_degrees: hit.angle_degrees,
-                        victim,
-                        flight_ticks: hit.flight_ticks,
-                        miss_distance: hit.miss_distance,
-                        score: hit_score(hit, values),
-                        victim_doom: hit.victim_doom,
-                        victim_energy: hit.victim_energy,
-                        victim_bounty: hit.victim_bounty,
-                        doomed_by: kills
-                            .iter()
-                            .filter(|kill| kill.victim == victim && kill.impact_ms < impact)
-                            .copied()
-                            .collect(),
-                    }
+                    hit_summary(hit, victim, values, &kills, Some(impact))
                 })
                 .collect();
             if skipped == hits.len() {
@@ -1233,27 +1233,78 @@ impl TargetingPolicy {
                 )
                 .then_with(|| left.velocity.cmp(&right.velocity))
         });
+        let mut fallback = None;
         for shot in &pool {
             if !running() {
                 return decision.waiting(WaitReason::Cancelled);
             }
             if !contact_for(shot) {
-                return decision.firing(*shot);
+                fallback = Some(*shot);
+                break;
             }
         }
-        match pool.first() {
-            Some(shot) => decision.firing(ShotChoice {
+        let Some(seed) = fallback.or_else(|| {
+            pool.first().map(|shot| ShotChoice {
                 contact_before_target: true,
                 ..*shot
-            }),
-            None => decision.waiting(WaitReason::NoCandidate),
+            })
+        }) else {
+            return decision.waiting(WaitReason::NoCandidate);
+        };
+
+        if seed.velocity >= fractional::MIN_SPEED
+            && seed.miss_distance <= fractional::MAX_APPROACH_DISTANCE
+            && let Some((angle, victim)) =
+                fractional::centered_angle(seed.angle_degrees, own_id, &players, |angle| {
+                    running()
+                        .then(|| simulate_with(seed.velocity, angle, &[]))
+                        .flatten()
+                })
+            && !state.is_known_shot(&start_point, seed.velocity, angle)
+        {
+            decision.candidates += 1;
+            if let Some(mut refined) = evaluate(seed.velocity, angle)
+                && refined.predicted_victim == Some(victim)
+            {
+                refined.victim_bounty = state.player_bounty(victim);
+                let deadline = state.clock_ms.map(|now| impact_ms(&refined, now));
+                if let Some(impact) = deadline {
+                    refined.victim_doom = Some(doom_probability(&kills, victim, impact));
+                    refined.victim_energy =
+                        state.player_energy(victim, (impact - ms_per_tick) as i64);
+                }
+                if refined
+                    .victim_doom
+                    .is_none_or(|doom| doom < self.settings.doom_threshold)
+                {
+                    decision.hits += 1;
+                    refined.reason = ShotReason::Hit;
+                    refined.contact_before_target = contact_for(&refined);
+                    decision
+                        .top_hits
+                        .push(hit_summary(&refined, victim, values, &kills, deadline));
+                    return decision.firing(refined);
+                }
+            }
         }
+        if !running() {
+            return decision.waiting(WaitReason::Cancelled);
+        }
+        decision.firing(seed)
     }
 }
 
 /// Distance and fractional segment index at the closest target passage.
 fn closest_path_passage(target: &Vec2, points: &[Point], target_radius: f64) -> (f64, f64) {
-    let (distance, closest) = points
+    let (distance, index, fraction) = closest_segment_passage(target, points);
+    (
+        distance,
+        first_circle_entry(target, target_radius, points).unwrap_or(index as f64 + fraction),
+    )
+}
+
+fn closest_segment_passage(target: &Vec2, points: &[Point]) -> (f64, usize, f64) {
+    points
         .windows(2)
         .enumerate()
         .map(|(index, segment)| {
@@ -1272,14 +1323,10 @@ fn closest_path_passage(target: &Vec2, points: &[Point], target_radius: f64) -> 
             let distance = ((target.x - start.x - fraction * delta.x).powi(2)
                 + (target.y - start.y - fraction * delta.y).powi(2))
             .sqrt();
-            (distance, index as f64 + fraction)
+            (distance, index, fraction)
         })
         .min_by(|left, right| left.0.total_cmp(&right.0))
-        .unwrap_or((f64::INFINITY, 0.0));
-    (
-        distance,
-        first_circle_entry(target, target_radius, points).unwrap_or(closest),
-    )
+        .unwrap_or((f64::INFINITY, 0, 0.0))
 }
 
 fn first_circle_entry(center: &Vec2, radius: f64, points: &[Point]) -> Option<f64> {
@@ -1330,9 +1377,54 @@ fn compare_hit_quality(left: &ShotChoice, right: &ShotChoice, values: (f64, f64)
         .then_with(|| left.velocity.cmp(&right.velocity))
 }
 
+fn hit_summary(
+    hit: &ShotChoice,
+    victim: u32,
+    values: (f64, f64),
+    kills: &[PredictedKill],
+    deadline: Option<f64>,
+) -> HitSummary {
+    HitSummary {
+        velocity: hit.velocity,
+        angle_degrees: hit.angle_degrees,
+        victim,
+        flight_ticks: hit.flight_ticks,
+        miss_distance: hit.miss_distance,
+        score: hit_score(hit, values),
+        victim_doom: hit.victim_doom,
+        victim_energy: hit.victim_energy,
+        victim_bounty: hit.victim_bounty,
+        doomed_by: kills
+            .iter()
+            .filter(|kill| kill.victim == victim && deadline.is_some_and(|at| kill.impact_ms < at))
+            .copied()
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_fallback_hits_a_target_between_integer_angles() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        let angle = 0.5f64.to_radians();
+        state.set_player_position(
+            2,
+            Point {
+                x: (100.0 + 1200.0 * angle.cos()) as f32,
+                y: (100.0 - 1200.0 * angle.sin()) as f32,
+            },
+        );
+
+        let shot = TargetingPolicy::default().choose(&state, 16.0).unwrap();
+        assert_eq!(shot.reason, ShotReason::Hit);
+        assert_eq!(shot.predicted_victim, Some(2));
+        assert!((shot.angle_degrees - 0.5).abs() < 0.002, "{shot:?}");
+    }
 
     fn flat_field_state() -> BotState {
         let mut state = BotState::default();
@@ -1420,7 +1512,7 @@ mod tests {
             None,
             &ShotObservation {
                 player_id: 1,
-                angle_degrees: f64::from(long.angle_degrees),
+                angle_degrees: long.angle_degrees,
                 velocity: f64::from(long.velocity),
                 points: vec![Point { x: 100.0, y: 100.0 }],
             },
@@ -1437,6 +1529,7 @@ mod tests {
     fn diagnostic_snapshot_restores_targeting_history() {
         let mut state = flat_field_state();
         state.observe(&observed_shot((100.0, 100.0), 3.0, 15));
+        state.observe(&observed_shot((100.0, 100.0), 7.0, -14.375));
         state.observe(&ServerEvent::ShotBegin {
             player_id: 2,
             angle: -30.0,
@@ -1448,6 +1541,9 @@ mod tests {
         assert_eq!(restored.own_id, state.own_id);
         assert_eq!(restored.player_positions, state.player_positions);
         assert_eq!(restored.known_shots.ordered, state.known_shots.ordered);
+        let launch = Point { x: 100.0, y: 100.0 };
+        assert!(restored.is_known_shot(&launch, 7, -14.375));
+        assert!(!restored.is_known_shot(&launch, 7, -14.376));
         assert_eq!(restored.covered_cells, state.covered_cells);
         assert_eq!(restored.in_flight, state.in_flight);
         assert_eq!(
@@ -1599,7 +1695,7 @@ mod tests {
     fn test_choice() -> ShotChoice {
         ShotChoice {
             velocity: 1,
-            angle_degrees: 0,
+            angle_degrees: 0.0,
             miss_distance: 0.0,
             information_score: 0.0,
             uncertainty_available: false,
@@ -1616,10 +1712,14 @@ mod tests {
         }
     }
 
-    fn observed_shot(launch: (f32, f32), velocity: f64, angle_degrees: i32) -> ServerEvent {
+    fn observed_shot(
+        launch: (f32, f32),
+        velocity: f64,
+        angle_degrees: impl Into<f64>,
+    ) -> ServerEvent {
         ServerEvent::ShotFin {
             player_id: 9,
-            angle: f64::from(angle_degrees),
+            angle: angle_degrees.into(),
             velocity,
             points: vec![Point {
                 x: launch.0,
@@ -1741,7 +1841,7 @@ mod tests {
         });
         let choice = TargetingPolicy::default().choose(&state, 2.0).unwrap();
         assert_eq!(choice.reason, ShotReason::Hit);
-        assert!((2..=4).contains(&choice.angle_degrees));
+        assert!((2.0..=4.0).contains(&choice.angle_degrees));
     }
 
     #[test]
@@ -1765,7 +1865,7 @@ mod tests {
         // Flat field, straight line at the target: the fastest legal shot lands soonest.
         let baseline = policy.choose(&state, 8.0).expect("baseline choice");
         assert_eq!(baseline.reason, ShotReason::Hit);
-        assert_eq!(baseline.angle_degrees, 0);
+        assert_eq!(baseline.angle_degrees, 0.0);
         assert_eq!(baseline.velocity, 8);
 
         state.observe(&observed_shot(
@@ -1775,7 +1875,7 @@ mod tests {
         ));
         let next = policy.choose(&state, 8.0).expect("next choice");
         assert_eq!(next.reason, ShotReason::Hit);
-        assert_eq!(next.angle_degrees, 0);
+        assert_eq!(next.angle_degrees, 0.0);
         assert!(next.velocity < baseline.velocity);
 
         // The same inputs observed from a different launch point do not constrain this one.
@@ -1879,7 +1979,7 @@ mod tests {
         // Energy 2 allows only velocity 2; every angle is known, so the unfiltered best
         // (the straight hit) is still fired rather than skipping the shot.
         let choice = policy.choose(&state, 2.0).expect("fallback choice");
-        assert_eq!((choice.velocity, choice.angle_degrees), (2, 0));
+        assert_eq!((choice.velocity, choice.angle_degrees), (2, 0.0));
         assert_eq!(choice.reason, ShotReason::Hit);
     }
 

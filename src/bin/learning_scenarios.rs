@@ -1155,11 +1155,11 @@ mod tests {
         state.set_player_position(2, Point { x: 600.0, y: 250.0 });
         let choice = TargetingPolicy::default().choose(&state, 20.0).unwrap();
         let players = [(1, Vec2::new(200.0, 250.0)), (2, Vec2::new(600.0, 250.0))];
-        let selected = shot(Launch {
-            angle: choice.angle_degrees,
+        let mut selected = shot(Launch {
             speed: choice.velocity,
             ..start
         });
+        selected.angle_degrees = choice.angle_degrees;
         let trajectory = simulate_targeting_shot(
             &scenario.truth,
             &selected,

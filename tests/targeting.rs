@@ -33,7 +33,7 @@ fn finds_a_legal_low_energy_shot_on_a_clear_target() {
     let choice = policy.choose(&state, 2.9).unwrap();
 
     assert_eq!(choice.velocity, 2);
-    assert_eq!(choice.angle_degrees, 0);
+    assert_eq!(choice.angle_degrees, 0.0);
     assert_eq!(choice.reason, ShotReason::Hit);
     assert!(choice.miss_distance <= 4.0);
 }
@@ -115,7 +115,7 @@ fn covered_non_hit_corridor_is_penalized_and_reset_restores_it() {
         ..TargetingSettings::default()
     });
     let first = policy.choose(&state, APPROACH_MIN_ENERGY).unwrap();
-    assert_eq!(first.angle_degrees, 0);
+    assert_eq!(first.angle_degrees, 0.0);
     state.observe(&ServerEvent::ShotFin {
         player_id: 9,
         angle: 1.0,
@@ -128,7 +128,7 @@ fn covered_non_hit_corridor_is_penalized_and_reset_restores_it() {
             .collect(),
     });
     let next = policy.choose(&state, APPROACH_MIN_ENERGY).unwrap();
-    assert_ne!(next.angle_degrees, 0);
+    assert_ne!(next.angle_degrees, 0.0);
     assert_eq!(next.reason, ShotReason::Approach);
     state.observe(&ServerEvent::Planets { planets: vec![] });
     assert_eq!(
@@ -136,7 +136,7 @@ fn covered_non_hit_corridor_is_penalized_and_reset_restores_it() {
             .choose(&state, APPROACH_MIN_ENERGY)
             .unwrap()
             .angle_degrees,
-        0
+        0.0
     );
 }
 
@@ -157,7 +157,7 @@ fn coverage_never_overrides_a_predicted_hit_and_unknown_covariance_is_reported()
     });
     let choice = TargetingPolicy::default().choose(&state, 2.0).unwrap();
     assert_eq!(choice.reason, ShotReason::Hit);
-    assert_eq!(choice.angle_degrees, 0);
+    assert_eq!(choice.angle_degrees, 0.0);
     assert!(!choice.uncertainty_available);
 }
 
@@ -232,7 +232,7 @@ fn observed_planet_contact_discourages_a_false_nominal_hit_and_resets() {
     let policy = TargetingPolicy::default();
     let choice = policy.choose(&state, 8.0).unwrap();
     assert_ne!(
-        choice.angle_degrees, 0,
+        choice.angle_degrees, 0.0,
         "do not keep shooting through the observed planet"
     );
     state.observe(&ServerEvent::Planets { planets: vec![] });
@@ -264,5 +264,5 @@ fn observed_contact_does_not_veto_a_shot_aimed_at_an_opponent() {
     let choice = TargetingPolicy::default().choose(&state, 2.0).unwrap();
     assert!(choice.contact_before_target);
     assert_eq!(choice.reason, ShotReason::Hit);
-    assert_eq!(choice.angle_degrees, 0);
+    assert_eq!(choice.angle_degrees, 0.0);
 }

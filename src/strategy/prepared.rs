@@ -12,7 +12,7 @@ pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
 #[derive(Clone)]
 pub(crate) struct PreparedRoute {
     velocity: i32,
-    angle: i32,
+    angle: f64,
     victim: u32,
     position: Point,
 }
@@ -88,23 +88,7 @@ impl VerifiedRoutes {
             .map(|c| {
                 let victim = c.predicted_victim.unwrap();
                 let deadline = race_deadline(*c, now_ms, ms_per_tick);
-                HitSummary {
-                    velocity: c.velocity,
-                    angle_degrees: c.angle_degrees,
-                    victim,
-                    flight_ticks: c.flight_ticks,
-                    miss_distance: c.miss_distance,
-                    score: hit_score(c, values),
-                    victim_doom: c.victim_doom,
-                    victim_energy: c.victim_energy,
-                    victim_bounty: c.victim_bounty,
-                    doomed_by: self
-                        .kills
-                        .iter()
-                        .filter(|k| k.victim == victim && k.impact_ms < deadline)
-                        .copied()
-                        .collect(),
-                }
+                hit_summary(c, victim, values, &self.kills, Some(deadline))
             })
             .collect();
         let mut safe = hits
@@ -207,6 +191,7 @@ impl TargetingPolicy {
                     let v = corrected_velocity(map, correction, start, target, time, cap);
                     let speed = v.x.hypot(v.y);
                     let angle = (-v.y).atan2(v.x).to_degrees();
+                    let precise = fractional::wire_angle(angle);
                     let mid = angle.round() as i32;
                     let neighbor = mid + if angle >= f64::from(mid) { 1 } else { -1 };
                     for velocity in [
@@ -217,10 +202,14 @@ impl TargetingPolicy {
                             speed.floor() as i32
                         },
                     ] {
-                        for angle in [mid, neighbor] {
-                            let velocity = velocity.clamp(2, cap);
-                            let angle = (angle + 180).rem_euclid(360) - 180;
-                            if !seen.insert((victim, velocity, angle))
+                        let velocity = velocity.clamp(2, cap);
+                        let angles = [
+                            Some(fractional::wire_angle(f64::from(mid))),
+                            Some(fractional::wire_angle(f64::from(neighbor))),
+                            (velocity >= fractional::MIN_SPEED).then_some(precise),
+                        ];
+                        for angle in angles.into_iter().flatten() {
+                            if !seen.insert((victim, velocity, angle_key(angle)))
                                 || state.is_known_shot(origin, velocity, angle)
                             {
                                 continue;
@@ -243,7 +232,12 @@ impl TargetingPolicy {
             routes.extend(
                 candidates
                     .iter()
-                    .filter(|(hit, _)| !candidates.iter().any(|(other, _)| dominates(other, hit)))
+                    .filter(|(hit, route)| {
+                        !candidates.iter().any(|(other, alternate)| {
+                            (route.angle.fract() != 0.0 || alternate.angle.fract() == 0.0)
+                                && dominates(other, hit)
+                        })
+                    })
                     .map(|(_, route)| route.clone()),
             );
         }
@@ -260,40 +254,56 @@ impl TargetingPolicy {
         let origin = state.player_positions.get(&state.own_id?)?;
         let now = state.clock_ms.unwrap_or_default();
         let players = roster(state);
-        let hits = routes
-            .iter()
-            .filter(|route| {
-                energy >= f64::from(route.velocity)
-                    && state.player_positions.get(&route.victim) == Some(&route.position)
-                    && !state.is_known_shot(origin, route.velocity, route.angle)
-            })
-            .filter_map(|route| self.confirm_route(state, &players, route, true))
-            .collect::<Vec<_>>();
-        let longest = hits.iter().map(|shot| shot.flight_ticks).max()?;
+        let eligible = |route: &&PreparedRoute| {
+            energy >= f64::from(route.velocity)
+                && state.player_positions.get(&route.victim) == Some(&route.position)
+                && !state.is_known_shot(origin, route.velocity, route.angle)
+        };
         let empty = PlanetMap {
             planets: Vec::new(),
         };
         let map = state.map_belief.as_ref().map_or(&empty, |b| &b.map);
         let correction = self.route_correction(state.map_belief.as_ref());
         let rate = state.step_rate();
-        let kills = predict_kills_with_paths(
-            map,
-            correction,
-            &state.in_flight,
-            &players,
-            now,
-            rate,
-            self.world,
-            forecast_horizon(rate, longest),
-            self.settings.target_radius,
-            paths,
-        );
-        Some(VerifiedRoutes {
-            hits,
-            kills,
-            settings: self.settings,
-            verified_at_ms: now,
-        })
+        let verify = |fractional: bool| {
+            let hits = routes
+                .iter()
+                .filter(|route| (route.angle.fract() != 0.0) == fractional)
+                .filter(eligible)
+                .filter_map(|route| self.confirm_route(state, &players, route, true))
+                .collect::<Vec<_>>();
+            let longest = hits.iter().map(|shot| shot.flight_ticks).max()?;
+            let kills = predict_kills_with_paths(
+                map,
+                correction,
+                &state.in_flight,
+                &players,
+                now,
+                rate,
+                self.world,
+                forecast_horizon(rate, longest),
+                self.settings.target_radius,
+                paths,
+            );
+            Some(VerifiedRoutes {
+                hits,
+                kills,
+                settings: self.settings,
+                verified_at_ms: now,
+            })
+        };
+        // An exact and race-safe integer route keeps the old choice and verification cost.
+        let safe = |routes: &VerifiedRoutes| {
+            routes
+                .hits
+                .iter()
+                .any(|&hit| routes.can_fire(hit, rate, now))
+        };
+        let integer = verify(false);
+        if integer.as_ref().is_some_and(safe) {
+            return integer;
+        }
+        verify(true).filter(safe).or(integer)
     }
 
     fn confirm_route(
@@ -316,7 +326,7 @@ impl TargetingPolicy {
             correction,
             &ShotObservation {
                 player_id: own,
-                angle_degrees: f64::from(route.angle),
+                angle_degrees: route.angle,
                 velocity: f64::from(route.velocity),
                 points: vec![origin.clone()],
             },
@@ -491,6 +501,37 @@ fn corrected_velocity(
 mod tests {
     use super::*;
     use crate::protocol::ServerEvent;
+
+    #[test]
+    fn fractional_prepared_route_fills_a_gap_without_displacing_an_integer_hit() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let angle = 0.5f64.to_radians();
+        for (distance, fractional) in [(300.0, false), (650.0, true)] {
+            state.set_player_position(
+                2,
+                Point {
+                    x: (100.0 + distance * angle.cos()) as f32,
+                    y: (100.0 - distance * angle.sin()) as f32,
+                },
+            );
+            let routes = policy.prepare_routes(&state);
+            let choice = policy
+                .verify_routes(&state, 24.0, &routes, None)
+                .unwrap()
+                .choose(&state, 24.0, 0)
+                .choice
+                .unwrap();
+            assert_eq!(choice.predicted_victim, Some(2));
+            assert_eq!(
+                choice.angle_degrees.fract() != 0.0,
+                fractional,
+                "{choice:?}"
+            );
+        }
+    }
 
     #[test]
     fn routes_are_prepared_without_energy_and_checked_for_current_energy_and_blockers() {

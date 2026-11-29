@@ -135,6 +135,7 @@ Terms (from the user's decomposition; they stay separate diagnostics first, and 
 
 | Date | Session | Change | Breaking? |
 | --- | --- | --- | --- |
+| 2026-11-29 | Fractional targeting | `choice.angle_degrees` and `decision.top_hits[].angle_degrees` may contain fractional JSON numbers in degrees. They carry the checked and sent angle. Older rows with whole-degree numbers remain valid. The viewer and replay simulation read numbers through f64. | Readers that require integer angles must accept decimals. |
 | 2026-11-29 | Firing latency | SQLite capture serialization runs on a batched writer. The stored sequence, history prefix format and reader contract are unchanged. Normal exit flushes the writer. | No |
 | 2026-11-29 | Prepared targeting (client) | Add `route_search` to live target records for the opt-in Newton worker. | No |
 | 2026-11-29 | P31 (client) | Live captures record `staged_map_wait`. Decisions record `map_wait_policy`, `map_wait_tier`, and `map_belief_version`. Discard diagnostics also record the applied tier and pending request age. | No |

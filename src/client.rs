@@ -1464,11 +1464,7 @@ fn shot_of_choice(choice: ShotChoice) -> (f64, f64, Priority) {
     } else {
         Priority::Routine
     };
-    (
-        f64::from(choice.velocity),
-        f64::from(choice.angle_degrees),
-        priority,
-    )
+    (f64::from(choice.velocity), choice.angle_degrees, priority)
 }
 
 fn byte_budget_json(planner: &mut CommandPlanner) -> serde_json::Value {
