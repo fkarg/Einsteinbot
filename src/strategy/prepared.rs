@@ -116,13 +116,20 @@ impl VerifiedRoutes {
         }
         let ms_per_tick = 1000.0 / state.step_rate();
         let values = (self.settings.energy_value, self.settings.bounty_value);
-        let hits = self.ranked_hits(state, energy, now_ms);
-        decision.candidates = hits.len();
-        decision.hits = hits.len();
         decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         decision.own_doom = state
             .own_id
             .map(|own| doom_probability(&self.kills, own, now_ms as f64 + THREAT_HORIZON_MS));
+        if self
+            .kills
+            .iter()
+            .any(|kill| Some(kill.shooter) == state.own_id)
+        {
+            return decision.waiting(WaitReason::OwnHitPending);
+        }
+        let hits = self.ranked_hits(state, energy, now_ms);
+        decision.candidates = hits.len();
+        decision.hits = hits.len();
         let skipped = hits
             .iter()
             .filter(|c| c.victim_doom.unwrap() >= self.settings.doom_threshold)
@@ -338,7 +345,13 @@ impl TargetingPolicy {
                 now,
                 rate,
                 self.world,
-                forecast_horizon(rate, longest),
+                |shot| {
+                    if shot.player_id == own {
+                        self.settings.max_simulation_ticks
+                    } else {
+                        forecast_horizon(rate, longest)
+                    }
+                },
                 self.settings.target_radius,
                 paths,
             );
@@ -661,6 +674,28 @@ mod tests {
 
         state.set_player_position(2, Point { x: 305.0, y: 100.0 });
         assert!(policy.verify_routes(&state, 12.0, &routes, None).is_none());
+    }
+
+    #[test]
+    fn prepared_routes_hold_fire_for_an_own_hit_beyond_the_race_horizon() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        state.observe_at(
+            &ServerEvent::ShotBegin {
+                player_id: 1,
+                angle: 0.0,
+                velocity: 2.0,
+            },
+            0,
+        );
+        let verified = policy.verify_routes(&state, 24.0, &routes, None).unwrap();
+        let held = verified.choose(&state, 24.0, 0);
+        assert_eq!(held.choice, None);
+        assert_eq!(held.wait_reason, Some(WaitReason::OwnHitPending));
     }
 
     #[test]

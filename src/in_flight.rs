@@ -196,7 +196,7 @@ pub fn predict_kills(
         now_ms,
         step_rate,
         world,
-        horizon_ticks,
+        |_| horizon_ticks,
         player_radius,
         None,
     )
@@ -211,7 +211,7 @@ pub(crate) fn predict_kills_with_paths(
     now_ms: i64,
     step_rate: f64,
     world: WorldParameters,
-    horizon_ticks: usize,
+    horizon_ticks: impl Fn(&InFlightShot) -> usize,
     player_radius: f64,
     paths: Option<&FlightPaths>,
 ) -> Vec<PredictedKill> {
@@ -222,7 +222,7 @@ pub(crate) fn predict_kills_with_paths(
             let launch = shot.launch.clone()?;
             let begun_ms = shot.begun_ms?;
             let elapsed_ticks = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
-            let max_samples = (elapsed_ticks + horizon_ticks + 2).min(2000);
+            let max_samples = (elapsed_ticks + horizon_ticks(shot) + 2).min(2000);
             let cached = paths
                 .and_then(|paths| paths.get(shot))
                 .filter(|path| path.covers(max_samples));
@@ -350,7 +350,18 @@ mod tests {
         assert_eq!(paths.paths.len(), 1);
         let players = [(1, Vec2::new(100.0, 100.0)), (2, Vec2::new(310.0, 100.0))];
         let predict = |paths| {
-            predict_kills_with_paths(&map, None, &shots, &players, 0, 30.0, world, 70, 4.0, paths)
+            predict_kills_with_paths(
+                &map,
+                None,
+                &shots,
+                &players,
+                0,
+                30.0,
+                world,
+                |_| 70,
+                4.0,
+                paths,
+            )
         };
         let kills = predict(Some(&paths));
         assert_eq!(kills, predict(None));
@@ -394,7 +405,16 @@ mod tests {
             ] {
                 let predict = |paths| {
                     predict_kills_with_paths(
-                        &map, None, &shots, &players, now, rate, world, horizon, 4.0, paths,
+                        &map,
+                        None,
+                        &shots,
+                        &players,
+                        now,
+                        rate,
+                        world,
+                        |_| horizon,
+                        4.0,
+                        paths,
                     )
                 };
                 assert_eq!(
@@ -412,7 +432,7 @@ mod tests {
             300,
             30.0,
             world,
-            40,
+            |_| 40,
             4.0,
             Some(&paths),
         );

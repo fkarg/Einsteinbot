@@ -616,6 +616,12 @@ impl BotState {
         &self.observed_spawn_locations.ordered
     }
 
+    pub(crate) fn has_own_projectile(&self) -> bool {
+        self.in_flight
+            .iter()
+            .any(|shot| Some(shot.player_id) == self.own_id)
+    }
+
     pub fn own_id(&self) -> Option<u32> {
         self.own_id
     }
@@ -748,6 +754,8 @@ pub enum WaitReason {
     LowEnergy,
     /// Every predicted hit's victim is killed first by a shot in flight.
     AllHitsDoomed,
+    /// A projectile we already launched is predicted to hit.
+    OwnHitPending,
     NoCandidate,
     Cancelled,
 }
@@ -997,6 +1005,9 @@ impl TargetingPolicy {
                 now_ms as f64 + THREAT_HORIZON_MS,
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
+        }
+        if kills.iter().any(|kill| kill.shooter == own_id) {
+            return decision.waiting(WaitReason::OwnHitPending);
         }
         let max_samples = self.settings.max_simulation_ticks.max(2);
         let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)], samples: usize| {
@@ -2331,40 +2342,23 @@ mod tests {
     }
 
     #[test]
-    fn policy_does_not_double_target_a_player_its_in_flight_shot_kills_first() {
+    fn policy_holds_fire_while_its_slower_shot_is_predicted_to_hit() {
         let policy = TargetingPolicy::default();
         let mut state = two_target_state();
         let baseline = policy.choose(&state, 8.0).expect("baseline");
-        assert_eq!(baseline.predicted_victim, Some(3), "player 3 is nearer");
+        assert_eq!(baseline.predicted_victim, Some(3));
 
-        // Our earlier fast shot is on its way to player 3 and lands before any new shot.
-        begin(&mut state, 1, -90.0, 20.0, 0);
+        // Our speed-3 shot takes about 100 ticks. A fresh speed-8 shot could
+        // overtake it or hit the other player. Both spend energy while a hit is pending.
+        begin(&mut state, 1, -90.0, 3.0, 0);
         state.set_clock_ms(100);
-        let next = policy.choose(&state, 8.0).expect("another target");
-        assert_eq!(next.reason, ShotReason::Hit);
-        assert_eq!(next.predicted_victim, Some(2));
-        assert_eq!(next.victim_doom, Some(0.0));
-        assert!(next.doomed_hits_skipped > 0);
-        // The decision records the alternatives, and which in-flight shot dooms player 3.
-        let decision = policy.decide(&state, 8.0);
-        assert!(decision.hits >= decision.top_hits.len() && decision.candidates >= decision.hits);
-        let doomed = decision
-            .top_hits
-            .iter()
-            .find(|hit| hit.victim == 3)
-            .expect("the doomed hit is among the best");
-        assert_eq!(
-            (doomed.doomed_by[0].shooter, doomed.doomed_by[0].begun_ms),
-            (1, 0)
-        );
-        assert!(doomed.victim_doom.unwrap() >= 0.15);
+        assert!(baseline.flight_ticks < 50);
+        let held = policy.decide(&state, 8.0);
+        assert_eq!(held.choice, None);
+        assert_eq!(held.wait_reason, Some(WaitReason::OwnHitPending));
 
-        // Avoidance off: the doomed nearer target is chosen again.
-        let off = TargetingPolicy::new(TargetingSettings {
-            doom_threshold: f64::INFINITY,
-            ..TargetingSettings::default()
-        });
-        assert_eq!(off.choose(&state, 8.0).unwrap().predicted_victim, Some(3));
+        state.set_player_position(3, Point { x: 200.0, y: 400.0 });
+        assert!(policy.choose(&state, 8.0).is_some());
     }
 
     #[test]
@@ -2393,10 +2387,8 @@ mod tests {
         let late = policy.choose(&state, 8.0).expect("the other target");
         assert_eq!(late.predicted_victim, Some(9));
 
-        // Our own fast shot is already on its way to player 9: every target is doomed, wait.
-        let angle = -(600.0f64).atan2(400.0).to_degrees();
-        begin(&mut state, 1, angle, 30.0, 1_400);
-        state.set_clock_ms(1_500);
+        // Player 2's return shot also lands before any shot we could fire at player 9.
+        begin(&mut state, 2, -90.0, 30.0, 1_400);
         let decision = policy.decide(&state, 8.0);
         assert_eq!(decision.choice, None);
         assert_eq!(decision.wait_reason, Some(WaitReason::AllHitsDoomed));

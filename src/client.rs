@@ -18,7 +18,7 @@ use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority};
 use crate::strategy::{
     BotState, Decision, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice, ShotReason,
-    TargetingPolicy, TargetingSettings, VerifiedRoutes, live_compute_workers,
+    TargetingPolicy, TargetingSettings, VerifiedRoutes, WaitReason, live_compute_workers,
 };
 use crate::tui;
 use std::collections::BTreeSet;
@@ -717,11 +717,9 @@ fn run_session(
                     let energy = latest_energy.unwrap_or(0.0);
                     result.firing_inputs = Some((now_ms, energy));
                     result.outcome = verified.choose(&bot_state, energy, now_ms);
-                    result
-                        .outcome
-                        .choice
-                        .is_none()
-                        .then_some("prepared_no_safe_hit")
+                    (result.outcome.choice.is_none()
+                        && result.outcome.wait_reason != Some(WaitReason::OwnHitPending))
+                    .then_some("prepared_no_safe_hit")
                 });
                 let choice = result.outcome.choice;
                 if !running.load(Ordering::SeqCst) {
@@ -745,6 +743,8 @@ fn run_session(
                             || !bot_state.player_positions().contains_key(&victim)
                     }) {
                         Some("victim_changed")
+                    } else if !aim.changed_players.is_empty() && bot_state.has_own_projectile() {
+                        Some("own_projectile_roster_changed")
                     } else if became_known(&result.job.state, &bot_state, shot) {
                         Some("already_known")
                     } else {
@@ -2220,7 +2220,8 @@ mod tests {
         }
         // The position is still in the unread suffix of our death burst.
         packet.extend(&energy);
-        packet.extend(debris(0.125));
+        // Aim the debris away from the target so this fixture isolates the respawn guard.
+        packet.extend(debris(90.125));
         socket.write_all(&packet).unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
@@ -2228,7 +2229,7 @@ mod tests {
 
         packet.clear();
         for angle in 1..10 {
-            packet.extend(debris(f64::from(angle) + 0.125));
+            packet.extend(debris(f64::from(angle) + 90.125));
         }
         for word in [3u32, 1, 100.0f32.to_bits(), 80.0f32.to_bits()] {
             packet.extend(word.to_ne_bytes());
