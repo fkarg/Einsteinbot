@@ -33,6 +33,7 @@ pub(crate) struct VerifiedRoutes {
     hits: Vec<ShotChoice>,
     residual_agreement: Vec<(i32, f64, bool)>,
     kills: Vec<PredictedKill>,
+    own: u32,
     settings: TargetingSettings,
     verified_at_ms: i64,
 }
@@ -48,7 +49,9 @@ impl VerifiedRoutes {
         let deadline = race_deadline(shot, now_ms, 1000.0 / step_rate);
         self.current_at(now_ms)
             && shot.predicted_victim.is_some_and(|victim| {
-                doom_probability(&self.kills, victim, deadline) < self.settings.doom_threshold
+                !own_hit_pending(&self.kills, self.own, victim)
+                    && doom_probability(&self.kills, victim, deadline)
+                        < self.settings.doom_threshold
             })
     }
 
@@ -59,7 +62,10 @@ impl VerifiedRoutes {
             .hits
             .iter()
             .copied()
-            .filter(|hit| energy >= f64::from(hit.velocity))
+            .filter(|hit| {
+                energy >= f64::from(hit.velocity)
+                    && !own_hit_pending(&self.kills, self.own, hit.predicted_victim.unwrap())
+            })
             .collect::<Vec<_>>();
         for hit in &mut hits {
             let victim = hit.predicted_victim.expect("verified hits have a victim");
@@ -120,10 +126,11 @@ impl VerifiedRoutes {
         decision.own_doom = state
             .own_id
             .map(|own| doom_probability(&self.kills, own, now_ms as f64 + THREAT_HORIZON_MS));
-        if self
-            .kills
-            .iter()
-            .any(|kill| Some(kill.shooter) == state.own_id)
+        if state.player_positions.len() > 1
+            && state
+                .player_positions
+                .keys()
+                .all(|&id| id == self.own || own_hit_pending(&self.kills, self.own, id))
         {
             return decision.waiting(WaitReason::OwnHitPending);
         }
@@ -359,6 +366,7 @@ impl TargetingPolicy {
                 hits,
                 residual_agreement: Vec::new(),
                 kills,
+                own,
                 settings: self.settings,
                 verified_at_ms: now,
             })
@@ -696,6 +704,12 @@ mod tests {
         let held = verified.choose(&state, 24.0, 0);
         assert_eq!(held.choice, None);
         assert_eq!(held.wait_reason, Some(WaitReason::OwnHitPending));
+
+        state.set_player_position(3, Point { x: 100.0, y: 350.0 });
+        let routes = policy.prepare_routes(&state);
+        let verified = policy.verify_routes(&state, 24.0, &routes, None).unwrap();
+        let other = verified.choose(&state, 24.0, 0).choice.unwrap();
+        assert_eq!(other.predicted_victim, Some(3));
     }
 
     #[test]

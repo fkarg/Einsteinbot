@@ -744,6 +744,12 @@ pub struct ShotChoice {
     pub victim_bounty: Option<u32>,
 }
 
+fn own_hit_pending(kills: &[PredictedKill], own: u32, victim: u32) -> bool {
+    kills
+        .iter()
+        .any(|kill| kill.shooter == own && kill.victim == victim)
+}
+
 /// Why the policy fired nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -754,7 +760,7 @@ pub enum WaitReason {
     LowEnergy,
     /// Every predicted hit's victim is killed first by a shot in flight.
     AllHitsDoomed,
-    /// A projectile we already launched is predicted to hit.
+    /// An own projectile is predicted to hit each remaining target.
     OwnHitPending,
     NoCandidate,
     Cancelled,
@@ -942,13 +948,7 @@ impl TargetingPolicy {
         ) else {
             return decision.waiting(WaitReason::NoTarget);
         };
-        let targets = state
-            .player_positions
-            .iter()
-            .filter(|(player_id, _)| **player_id != own_id)
-            .map(|(_, position)| Vec2::new(f64::from(position.x), f64::from(position.y)))
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
+        if state.player_positions.len() == 1 {
             return decision.waiting(WaitReason::NoTarget);
         }
         if !energy.is_finite() || energy < 2.0 {
@@ -1006,7 +1006,12 @@ impl TargetingPolicy {
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         }
-        if kills.iter().any(|kill| kill.shooter == own_id) {
+        let eligible_targets = players
+            .iter()
+            .copied()
+            .filter(|&(id, _)| id != own_id && !own_hit_pending(&kills, own_id, id))
+            .collect::<Vec<_>>();
+        if eligible_targets.is_empty() {
             return decision.waiting(WaitReason::OwnHitPending);
         }
         let max_samples = self.settings.max_simulation_ticks.max(2);
@@ -1030,9 +1035,11 @@ impl TargetingPolicy {
         };
         let simulate = |velocity, angle| simulate_with(velocity, angle, &players, max_samples);
         let closest_passage = |points: &[Point]| {
-            targets
+            eligible_targets
                 .iter()
-                .map(|target| closest_path_passage(target, points, self.settings.target_radius))
+                .map(|(_, target)| {
+                    closest_path_passage(target, points, self.settings.target_radius)
+                })
                 .min_by(|left, right| left.0.total_cmp(&right.0))
                 .unwrap()
         };
@@ -1051,6 +1058,12 @@ impl TargetingPolicy {
         };
         let evaluate = |velocity: i32, angle: f64| -> Option<ShotChoice> {
             let trajectory = simulate(velocity, angle)?;
+            if let Termination::PlayerCollision(victim) = trajectory.termination
+                && victim != own_id
+                && own_hit_pending(&kills, own_id, victim)
+            {
+                return None;
+            }
             let (miss_distance, _) = closest_passage(&trajectory.points);
             let cells = path_cells(&trajectory.points);
             let covered = cells.intersection(&state.covered_cells).count();
@@ -1218,8 +1231,7 @@ impl TargetingPolicy {
         hits.sort_by(|left, right| compare_hit_quality(left, right, values));
         decision.candidates = pool.len();
         decision.hits = hits.len();
-        // Doomed-target avoidance: a hit on a player another in-flight shot (ours included)
-        // kills first is wasted, so skip such hits unless ours lands first (the race rule).
+        // Race other players for targets that our in-flight shots do not already cover.
         if let (Some(now_ms), false) = (state.clock_ms, hits.is_empty()) {
             for hit in &mut hits {
                 hit.victim_doom = Some(doom_probability(
@@ -1350,7 +1362,7 @@ impl TargetingPolicy {
         if seed.velocity >= fractional::MIN_SPEED
             && seed.miss_distance <= fractional::MAX_APPROACH_DISTANCE
             && let Some((angle, victim)) =
-                fractional::centered_angle(seed.angle_degrees, own_id, &players, |angle| {
+                fractional::centered_angle(seed.angle_degrees, own_id, &eligible_targets, |angle| {
                     running()
                         .then(|| simulate_with(seed.velocity, angle, &[], max_samples))
                         .flatten()
@@ -1364,7 +1376,7 @@ impl TargetingPolicy {
                 now_ms,
                 max_velocity,
                 own_id,
-                &players,
+                &eligible_targets,
                 self.settings.target_radius,
             )
             && let Some(angle) = miss.corrected_angle(|angle, samples| {
@@ -2342,17 +2354,23 @@ mod tests {
     }
 
     #[test]
-    fn policy_holds_fire_while_its_slower_shot_is_predicted_to_hit() {
+    fn policy_skips_the_target_of_its_slower_shot_and_fires_at_another_player() {
         let policy = TargetingPolicy::default();
         let mut state = two_target_state();
         let baseline = policy.choose(&state, 8.0).expect("baseline");
         assert_eq!(baseline.predicted_victim, Some(3));
 
         // Our speed-3 shot takes about 100 ticks. A fresh speed-8 shot could
-        // overtake it or hit the other player. Both spend energy while a hit is pending.
+        // overtake it or hit the other player. Only the other player is eligible.
         begin(&mut state, 1, -90.0, 3.0, 0);
         state.set_clock_ms(100);
         assert!(baseline.flight_ticks < 50);
+        assert_eq!(
+            policy.choose(&state, 8.0).unwrap().predicted_victim,
+            Some(2)
+        );
+        state.observe(&ServerEvent::PlayerLeave { player_id: 2 });
+
         let held = policy.decide(&state, 8.0);
         assert_eq!(held.choice, None);
         assert_eq!(held.wait_reason, Some(WaitReason::OwnHitPending));
@@ -2381,6 +2399,19 @@ mod tests {
         let race = policy.choose(&state, 8.0).expect("we land first");
         assert_eq!(race.predicted_victim, Some(2));
         assert_eq!(race.victim_doom, Some(0.0));
+
+        let mut own_hit_pending = state.clone();
+        let angle_to_player_9 = -(600.0f64).atan2(400.0).to_degrees();
+        begin(&mut own_hit_pending, 1, angle_to_player_9, 8.0, 0);
+        own_hit_pending.set_clock_ms(100);
+        assert_eq!(
+            policy
+                .choose(&own_hit_pending, 8.0)
+                .unwrap()
+                .predicted_victim,
+            Some(2),
+            "an own projectile toward player 9 does not stop the race for player 2"
+        );
 
         // At 1.5 s the slow shot lands before ours would: player 2 is doomed, aim at player 9.
         state.set_clock_ms(1_500);
