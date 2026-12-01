@@ -706,6 +706,25 @@ impl<'a> Fit<'a> {
             .map(|(residuals, _)| residuals.norm_squared())
     }
 
+    /// Gravity fit alone, with the same rows and whitening as the joint fit.
+    pub(super) fn trajectory_chi2(&self, theta: &[[f64; 3]]) -> f64 {
+        let start = Instant::now();
+        let mut chi2 = 0.0;
+        for (index, shot) in self.shots.iter().enumerate() {
+            let Some(path) = &shot.path else { continue };
+            let field = self.field(index, path, theta);
+            let mut residual = vec![0.0; path.row_count()];
+            for (axis, values) in field.iter().enumerate() {
+                path.residual(axis, values, &mut residual);
+                chi2 += residual.iter().map(|r| r * r).sum::<f64>();
+            }
+        }
+        if let Some(stats) = self.stats {
+            stats.add(Part::ResidualEval, start.elapsed());
+        }
+        chi2
+    }
+
     /// Whether every planet lies inside the radius range and the battlefield, shrunk by `margin`.
     pub fn in_bounds(&self, theta: &[[f64; 3]], margin: f64) -> bool {
         theta.iter().all(|th| {

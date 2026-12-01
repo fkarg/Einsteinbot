@@ -1693,3 +1693,34 @@ At load 4-11, with the first resumable build 585e990 (without the last two fixes
 
 Review: one fresh-context reviewer and Codex. Codex found no defect; its only should was a counter that was never incremented, now removed; the OpenCode peer failed to run. The reviewer found one real issue: a cancellation during an evaluation marked the refinement finished, so an unrefined map could be published as polished and seen by `learn()`. It is fixed (cancellation counts as an interruption). Its nits were applied.
 
+### Unmatched contacts as birth seeds
+
+The prototype runs in the existing birth search with `estimator.search.contact_seeds` enabled in a devtool config. On an unmatched surface contact, the next seeding round considers one additional candidate. Its centre is constrained by a significant pre-impact gravity residual, a plausible radius and the terminal point. Proposals that overlap found planets or contain earlier samples on the path are discarded. The candidate must improve the gravity fit on the same whitened rows when compared with the joint result without that planet. The joint evidence still decides adoption.
+
+Compare the same capture prefix with the switch off and on. Both arms use the same search settings, including the slice count and evaluation cap. For example, save `{"estimator":{"search":{"contact_seeds":true}}}` as `contact-seeds.json`, then run:
+
+```sh
+cargo run --bin devtool -- eval --world capture:186 --paths 96 --mode estimator --contact-metrics --threads 1 --no-cache --out baseline.json
+cargo run --bin devtool -- eval --world capture:186 --paths 96 --mode estimator --contact-metrics --threads 1 --no-cache --config contact-seeds.json --out contact-seeds-result.json
+```
+
+The report uses disclosed planet geometry to select the first observed impact per planet. It checks for a centre within 10 units before the impact, at the next recorded decision, and at the end of the prefix. Each path gets its allotted search work before the replay advances. This is a causal comparison of search work and discovery order. Live arrivals can interrupt search and make publication later.
+
+Use `{"estimator":{"slices_per_path":1,"slice_evaluations":100}}` in both arms for the constrained-work check, adding the same `search.contact_seeds` flag in the prototype arm. This budget supplies headroom to detect an earlier birth when the baseline can already settle by the next decision at the normal six-slice budget.
+
+The initial variant deduplicates an ordinary seed against any contact seed within 30 units. The narrower-deduplication variant keeps proposals from both sources when their centres or radii differ by the search's same-planet thresholds. This tests whether preserving nearby ordinary candidates helps before either is fitted. Both variants use the same candidate and slice limits.
+
+**Constrained replay, first 96 distinct paths per capture** (dev build based on `3cd01e4`, one worker, one 100-evaluation slice per path, wall ceilings and audit disabled):
+
+| Maps | Version | Known by next decision (10 units) | Final matches (15 units) | Spurious | Evaluations |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 179, 186, 187 | Baseline | 24/52 | 58/72 | 1 | 44,396 |
+| 179, 186, 187 | Initial | 31/52 | 59/72 | 0 | 41,394 |
+| 179, 186, 187 | Revised | 28/52 | 59/72 | 0 | 44,056 |
+| 97, 181 | Baseline | 12/37 | 41/48 | 0 | 30,684 |
+| 97, 181 | Initial | 16/37 | 39/48 | 0 | 30,507 |
+| 97, 181 | Revised | 10/37 | 32/48 | 0 | 30,000 |
+
+The revised version gained five next-decision recognitions and lost one on the first three maps. On the additional two maps, final recall fell from 19 to 12 in capture 97 and from 22 to 20 in capture 181. Explored-field RMSE also rose on both. The initial variant also lost two final planet matches in 181, with explored-field RMSE rising from 0.035 to 0.217. It leads both groups on next-decision matches and had much better final recall than the revision on the additional maps. Keep the initial variant as an opt-in prototype.
+
+**Normal replay budget** (same 96-path prefixes and dev build, six 300-evaluation slices per path, captures 179, 183, 185, 186 and 187). Baseline and initial prototype both recognized 81/81 by the next recorded decision. Final matches were 113/120 and 114/120, spurious planets 6 and 3, and evaluations 142,017 and 130,726. Recognition before the first impact moved from 26/81 to 25/81. The narrower-deduplication revision also had 81/81 by the next decision, with 112/120 final matches, 7 spurious planets and 146,240 evaluations. Wall times are omitted because runs overlapped. On capture 185 at 32 paths, the flag-off prototype matched the pre-prototype build on every non-timing metric, including 17,678 evaluations.

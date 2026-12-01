@@ -14,11 +14,13 @@
 //! `|a| = mass / d^2` for a few radii; several diverse seeds, no grid). Each seed is first fitted
 //! alone against the field the current planets leave over (cheap), then the best few are refitted
 //! jointly with every planet. Death: drop each of the weakest planets, refit the rest jointly and
-//! compare evidence. Contacts never create planets: they enter the joint fits only as gated
-//! surface constraints.
+//! compare evidence. The experimental contact seed constrains a residual-based proposal to an
+//! unmatched surface contact. Its adoption still requires independent trajectory support.
 use super::Shot;
 use super::contacts::Contact;
-use super::fit::{Budget, Evidence, Fit, any_overlap, overlapping, planet_at, theta_of};
+use super::fit::{
+    Budget, CONTACT_MATCH, Evidence, Fit, any_overlap, overlapping, planet_at, theta_of,
+};
 use super::noise::{Noise, apply};
 use super::rows::RowIndex;
 use super::tuning::SearchTuning;
@@ -182,6 +184,87 @@ fn seeds(
     seeds
 }
 
+fn unmatched_contact<'a>(shot: &'a Shot, theta: &[[f64; 3]]) -> Option<&'a Contact> {
+    let contact = shot.contact.as_ref()?;
+    let [x, y] = [f64::from(contact.point.x), f64::from(contact.point.y)];
+    (!theta
+        .iter()
+        .any(|p| ((x - p[0]).hypot(y - p[1]) - p[2]).abs() <= CONTACT_MATCH))
+    .then_some(contact)
+}
+
+/// Intersect the late residual's forward ray with a possible centre's distance from the impact.
+fn contact_seed(shot: &Shot, theta: &[[f64; 3]], slice: &Slice) -> Option<[f64; 3]> {
+    let contact = unmatched_contact(shot, theta)?;
+    let [.., previous, _] = shot.obs.points.as_slice() else {
+        return None;
+    };
+    let path = shot.path.as_ref()?;
+    let rows = path.row_count();
+    let tail: Vec<_> = (rows.saturating_sub(4)..rows).collect();
+    let mut terminal = [Shot {
+        obs: shot.obs.clone(),
+        contact: None,
+        path: path.thinned(&tail),
+    }];
+    apply(&mut terminal, slice.noise);
+    let world = WorldParameters::default();
+    let fit = Fit::new(&terminal, world, slice.cancelled, false, vec![]);
+    let [x, y] = [f64::from(contact.point.x), f64::from(contact.point.y)];
+    let window = fit
+        .unexplained(theta)
+        .into_iter()
+        .filter(|window| window.significance >= slice.tuning.seed_significance)
+        .min_by(|a, b| {
+            let distance = |p: [f64; 2]| (p[0] - x).hypot(p[1] - y);
+            distance(a.position).total_cmp(&distance(b.position))
+        })?;
+    let [ax, ay] = window.acceleration;
+    let magnitude = ax.hypot(ay);
+    if magnitude <= 0.0 || !magnitude.is_finite() {
+        return None;
+    }
+    let [u, v] = [ax / magnitude, ay / magnitude];
+    let [wx, wy] = window.position;
+    let [dx, dy] = [x - wx, y - wy];
+    let projection = dx * u + dy * v;
+    let perpendicular = dx * v - dy * u;
+    let mut best: Option<([f64; 3], f64)> = None;
+    for radius in SEED_RADII {
+        // The last sample may be inside the body by up to one integration substep.
+        let surface_distance = (radius - contact.allowance / 2.0).max(0.0);
+        let discriminant = surface_distance.powi(2) - perpendicular.powi(2);
+        if discriminant < 0.0 {
+            continue;
+        }
+        for distance in [
+            projection - discriminant.sqrt(),
+            projection + discriminant.sqrt(),
+        ] {
+            if distance <= 0.0 {
+                continue;
+            }
+            let [cx, cy] = [wx + distance * u, wy + distance * v];
+            let candidate = [cx, cy, radius];
+            if (cx - x) * (x - f64::from(previous.x)) + (cy - y) * (y - f64::from(previous.y)) < 0.0
+                || !fit.in_bounds(&[candidate], 0.0)
+                || overlaps_any(&candidate, theta)
+                || shot.obs.points[..shot.obs.points.len() - 1]
+                    .iter()
+                    .any(|point| (cx - f64::from(point.x)).hypot(cy - f64::from(point.y)) < radius)
+            {
+                continue;
+            }
+            let expected = 0.1 * radius.powi(3) / distance.powi(2);
+            let discrepancy = (expected / magnitude).ln().abs();
+            if best.is_none_or(|(_, score)| discrepancy < score) {
+                best = Some((candidate, discrepancy));
+            }
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
 /// Joint refits of `parent` plus one more planet, best evidence first.
 fn births(
     shots: &[Shot],
@@ -327,6 +410,7 @@ pub(super) fn prune(joint: &Fit, modes: &mut Vec<Mode>, run: &Run, depth: usize)
 
 struct Candidate {
     theta: [f64; 3],
+    from_contact: bool,
     /// Chi2 of the map plus this planet when last scored; `None`: never fitted.
     chi2: Option<f64>,
 }
@@ -335,6 +419,7 @@ struct Partial {
     /// The map plus the candidate planet (last), or the map minus a weak planet (deaths), refit
     /// jointly.
     theta: Vec<[f64; 3]>,
+    from_contact: bool,
     done: bool,
     rounds: usize,
 }
@@ -371,6 +456,8 @@ pub(super) struct Search {
     rows: RowIndex,
     /// All surface likelihood terms in arrival order, independent of which rows are selected.
     contacts: Vec<Contact>,
+    /// The latest unmatched contact awaiting a turn in an ordinary seeding round.
+    contact_path: Option<usize>,
     /// The current best-estimate planets.
     pub theta: Vec<[f64; 3]>,
     /// Birth (or death) work is pending.
@@ -410,7 +497,7 @@ impl Search {
     }
 
     fn finish(&mut self) {
-        self.pending = false;
+        self.pending = self.contact_path.is_some();
         self.clear_pending();
     }
 
@@ -462,6 +549,12 @@ impl Search {
             // `refine` keeps the free planets off each other and off the fixed ones.
             self.theta = fixed;
             self.theta.extend(refitted.map_or(free, |(t, _)| t));
+        }
+        if slice.tuning.contact_seeds
+            && shot.path.is_some()
+            && unmatched_contact(shot, &self.theta).is_some()
+        {
+            self.contact_path = Some(self.paths.len() - 1);
         }
         self.pending = true;
         self.seeded = false;
@@ -521,6 +614,7 @@ impl Search {
                         theta.remove(*i);
                         Partial {
                             theta,
+                            from_contact: false,
                             done: false,
                             rounds: 0,
                         }
@@ -532,11 +626,31 @@ impl Search {
                 continue;
             }
             if !self.seeded && self.partials.is_empty() {
-                let new = stats.time(Part::Seeding, || {
-                    seeds(&joint, &self.theta, world, slice.tuning)
+                let (contact, new) = stats.time(Part::Seeding, || {
+                    (
+                        self.contact_path
+                            .take()
+                            .and_then(|i| contact_seed(&self.paths[i], &self.theta, slice)),
+                        seeds(&joint, &self.theta, world, slice.tuning),
+                    )
                 });
+                if let Some(theta) = contact
+                    && !self
+                        .candidates
+                        .iter()
+                        .any(|c| distance(&c.theta, &theta) < SAME_PLANET.0)
+                {
+                    self.candidates.insert(
+                        0,
+                        Candidate {
+                            theta,
+                            chi2: None,
+                            from_contact: true,
+                        },
+                    );
+                }
                 for seed in new {
-                    // A seed near a kept candidate is the same hypothesis.
+                    // Prefer the contact-constrained proposal within a single candidate basin.
                     if !self
                         .candidates
                         .iter()
@@ -544,6 +658,7 @@ impl Search {
                     {
                         self.candidates.push(Candidate {
                             theta: seed,
+                            from_contact: false,
                             chi2: None,
                         });
                     }
@@ -594,16 +709,13 @@ impl Search {
                 // point and resumes from there in the next slice. One that ended before the cut
                 // has settled (only re-scored later).
                 for (&i, fit) in todo.iter().zip(fitted) {
-                    self.candidates[i] = match fit {
-                        Some(fit) => Candidate {
-                            theta: fit.theta[0],
-                            chi2: (!fit.cut).then_some(fit.chi2),
-                        },
-                        None => Candidate {
-                            theta: self.candidates[i].theta,
-                            chi2: Some(f64::INFINITY),
-                        },
-                    };
+                    let candidate = &mut self.candidates[i];
+                    if let Some(fit) = fit {
+                        candidate.theta = fit.theta[0];
+                        candidate.chi2 = (!fit.cut).then_some(fit.chi2);
+                    } else {
+                        candidate.chi2 = Some(f64::INFINITY);
+                    }
                 }
                 continue;
             }
@@ -624,24 +736,25 @@ impl Search {
                     .filter(|c| c.chi2.is_some_and(f64::is_finite))
                     .collect();
                 ranked.sort_by(|a, b| a.chi2.unwrap().total_cmp(&b.chi2.unwrap()));
-                let mut distinct: Vec<[f64; 3]> = Vec::new();
+                let mut distinct: Vec<&Candidate> = Vec::new();
                 for c in ranked {
                     if distinct.len() < slice.tuning.joint_refits
                         && !distinct.iter().any(|d| {
-                            distance(d, &c.theta) < SAME_PLANET.0
-                                && (d[2] - c.theta[2]).abs() < SAME_PLANET.1
+                            distance(&d.theta, &c.theta) < SAME_PLANET.0
+                                && (d.theta[2] - c.theta[2]).abs() < SAME_PLANET.1
                         })
                     {
-                        distinct.push(c.theta);
+                        distinct.push(c);
                     }
                 }
                 self.partials = distinct
                     .into_iter()
                     .map(|c| {
                         let mut theta = self.theta.clone();
-                        theta.push(c);
+                        theta.push(c.theta);
                         Partial {
                             theta,
+                            from_contact: c.from_contact,
                             done: false,
                             rounds: 0,
                         }
@@ -703,6 +816,12 @@ impl Search {
                 .partials
                 .iter()
                 .filter(|p| !any_overlap(&p.theta))
+                .filter(|p| {
+                    !p.from_contact
+                        || joint.trajectory_chi2(&p.theta[..p.theta.len() - 1])
+                            - joint.trajectory_chi2(&p.theta)
+                            >= 1.0
+                })
                 .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, &p.theta)))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             let deaths = self.deaths_due;
@@ -843,6 +962,80 @@ mod tests {
             expected.0.len() - without.evaluate(&theta, true, 1).unwrap().0.len(),
             shots.len()
         );
+    }
+
+    #[test]
+    fn unmatched_impact_seeds_a_planet_only_with_trajectory_support() {
+        use crate::estimator::tests::{planet, shot_in, shot_with_contact, world_of};
+        let truth = world_of(vec![planet(800.0, 500.0, 34.0)]);
+        let impact = shot_with_contact(
+            &shot_in(&truth, (650.0, 500.0), 0.0, 6.0),
+            &[Point {
+                x: 1800.0,
+                y: 1000.0,
+            }],
+        );
+        assert!(impact.contact.is_some());
+        let mut straight = impact.obs.clone();
+        straight.points = (0..20)
+            .map(|tick| Point {
+                x: 650.0 + 6.0 * tick as f32,
+                y: 500.0,
+            })
+            .collect();
+        let straight_contact = Contact {
+            point: straight.points.last().unwrap().clone(),
+            allowance: 0.5,
+        };
+        let straight = Shot::new(straight, Some(straight_contact), WorldParameters::default());
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &[], Some(24));
+        let slice = slice(&cancelled, &stats, &noise, 300);
+
+        let candidate =
+            contact_seed(&impact, &[], &slice).expect("a curved path supports the seed");
+        assert!(
+            distance(&candidate, &[800.0, 500.0, 34.0]) < 10.0,
+            "{candidate:?}"
+        );
+        assert!(contact_seed(&straight, &[], &slice).is_none());
+        assert!(contact_seed(&impact, &[[800.0, 500.0, 34.0]], &slice).is_none());
+        // A matched surface is not the only geometry guard. This disk overlaps every viable seed.
+        assert!(contact_seed(&impact, &[[808.0, 500.0, 22.0]], &slice).is_none());
+    }
+
+    #[test]
+    fn search_can_adopt_a_planet_from_a_contact_seed_without_ordinary_seeds() {
+        use crate::estimator::tests::{planet, shot_in, shot_with_contact, world_of};
+        let truth = world_of(vec![planet(800.0, 500.0, 34.0)]);
+        let impact = shot_with_contact(
+            &shot_in(&truth, (650.0, 500.0), 0.0, 6.0),
+            &[Point {
+                x: 1800.0,
+                y: 1000.0,
+            }],
+        );
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &[], Some(24));
+        let tuning = SearchTuning {
+            contact_seeds: true,
+            max_seeds: 0,
+            ..SearchTuning::default()
+        };
+        let mut slice = slice(&cancelled, &stats, &noise, 300);
+        slice.tuning = &tuning;
+        let mut search = Search::new();
+        search.add_path(&impact, &slice);
+        for _ in 0..10 {
+            if search.idle() {
+                break;
+            }
+            search.step(&slice);
+        }
+        let [found] = search.theta.as_slice() else {
+            panic!("planets: {:?}", search.theta)
+        };
+        assert!(distance(found, &[800.0, 500.0, 34.0]) < 2.0, "{found:?}");
     }
 
     /// A map holding a planet too small for its field (P18's concentric split): the unexplained

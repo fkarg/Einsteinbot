@@ -14,9 +14,10 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: devtool eval --world synth:SEED[:K] | w1:SEED[:DISTANCE] | capture:ID[:MAP] [--config cfg.json] [--paths N] [--mode estimator|targeting|both] [--belief recorded|refit] [--situations N] [--checkpoints 4,8,16,32,60] [--threads N] [--db PATH] [--cache DIR | --no-cache] [--out metrics.json]
+const USAGE: &str = "Usage: devtool eval --world synth:SEED[:K] | w1:SEED[:DISTANCE] | capture:ID[:MAP] [--config cfg.json] [--paths N] [--mode estimator|targeting|both] [--belief recorded|refit] [--situations N] [--checkpoints 4,8,16,32,60] [--contact-metrics] [--threads N] [--db PATH] [--cache DIR | --no-cache] [--out metrics.json]
 Deterministic: slices are never cut by the wall clock (the config's slice_ceiling_ms is ignored) and no audit runs.
 Estimator metrics at each checkpoint (paths): recall within 2 and 15 units, spurious planets, chi2 ratio to the truth on the exact likelihood, field RMSE explored/unexplored/whole (flat in *_flat), prequential path RMSE; work counters.
+--contact-metrics: score the first observed contact per planet and recognition by the next recorded decision, using the settled causal replay of a capture prefix.
 Targeting: captures replay the recorded decisions (beliefs as recorded or refit by this config's estimator; wasted = victim killed first); synthetic worlds score --situations generated decisions at each checkpoint. Shots are scored on the true map.";
 
 pub struct Args {
@@ -27,6 +28,7 @@ pub struct Args {
     pub belief: String,
     pub situations: usize,
     pub checkpoints: Vec<usize>,
+    pub contact_metrics: bool,
     pub threads: usize,
     pub db: String,
     pub cache: Option<PathBuf>,
@@ -42,6 +44,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
         belief: "refit".into(),
         situations: 16,
         checkpoints: vec![4, 8, 16, 32, 60],
+        contact_metrics: false,
         threads: 1,
         db: "einsteinbot.sqlite3".into(),
         cache: Some(PathBuf::from("target/devtool-cache")),
@@ -64,6 +67,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
                     .collect::<Result<_, _>>()?
             }
             "--threads" => a.threads = num(value()?)?.max(1),
+            "--contact-metrics" => a.contact_metrics = true,
             "--db" => a.db = value()?,
             "--cache" => a.cache = Some(PathBuf::from(value()?)),
             "--no-cache" => a.cache = None,
@@ -83,6 +87,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
     }
     if !["recorded", "refit"].contains(&a.belief.as_str()) {
         return Err("--belief must be recorded or refit".into());
+    }
+    if a.contact_metrics && (!a.world.starts_with("capture:") || a.mode == "targeting") {
+        return Err("--contact-metrics requires a capture and estimator evaluation".into());
     }
     Ok(Some(a))
 }
@@ -108,14 +115,15 @@ pub fn run(args: Args) -> Result<(), String> {
         String::new()
     };
     let key = format!(
-        "{revision}|{}|{}{source}|paths={}|mode={}|belief={}|situations={}|checkpoints={:?}",
+        "{revision}|{}|{}{source}|paths={}|mode={}|belief={}|situations={}|checkpoints={:?}|contact_metrics={}",
         config.hash(),
         args.world,
         args.paths,
         args.mode,
         args.belief,
         args.situations,
-        args.checkpoints
+        args.checkpoints,
+        args.contact_metrics
     );
     let cache_file = args
         .cache
@@ -234,6 +242,7 @@ struct Replay {
     after_path: Vec<BeliefRecord>,
     /// Event index of each distinct path.
     path_event: Vec<usize>,
+    first_unprocessed_seq: i64,
     checkpoints: Vec<Value>,
     work: Value,
 }
@@ -260,6 +269,9 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
     let mut out = Replay {
         after_path: vec![],
         path_event: vec![],
+        first_unprocessed_seq: paths
+            .get(last_needed)
+            .map_or(i64::MAX, |(i, _)| world.events[*i].seq),
         checkpoints: vec![],
         work: Value::Null,
     };
@@ -350,6 +362,63 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
     out
 }
 
+/// Truth identifies a shared scoring cohort from endpoints. At each checkpoint the replay uses
+/// no later observations, but each preceding path has had its full per-path search budget.
+fn contact_metrics(world: &World, replay: &Replay, limit_seq: i64) -> Value {
+    let mut seen_contact = vec![false; world.truth.len()];
+    let mut rows = Vec::new();
+    for (path, &event_index) in replay.path_event.iter().enumerate() {
+        let event = &world.events[event_index];
+        let ServerEvent::ShotFin { points, .. } = &event.event else {
+            continue;
+        };
+        let Some(endpoint) = points.last() else {
+            continue;
+        };
+        let Some((index, planet)) = world.truth.iter().enumerate().find(|(_, planet)| {
+            (planet.x - f64::from(endpoint.x)).hypot(planet.y - f64::from(endpoint.y))
+                <= planet.radius + 0.1
+        }) else {
+            continue;
+        };
+        if std::mem::replace(&mut seen_contact[index], true) {
+            continue;
+        }
+        let matches = |record: &BeliefRecord| {
+            record
+                .planets
+                .iter()
+                .any(|candidate| (candidate.x - planet.x).hypot(candidate.y - planet.y) < 10.0)
+        };
+        let known_with_paths = |n: usize| {
+            n.checked_sub(1)
+                .and_then(|i| replay.after_path.get(i))
+                .is_some_and(matches)
+        };
+        let next_decision = world
+            .decisions
+            .get(world.decisions.partition_point(|d| d.seq <= event.seq))
+            .filter(|d| d.seq < limit_seq);
+        let known_by_next_decision = next_decision.map(|decision| {
+            known_with_paths(
+                replay
+                    .path_event
+                    .partition_point(|&i| world.events[i].seq < decision.seq),
+            )
+        });
+        rows.push(json!({
+            "planet_index": index,
+            "contact_sequence": event.seq,
+            "contact_path": path + 1,
+            "next_decision_sequence": next_decision.map(|d| d.seq),
+            "known_before_contact": known_with_paths(path),
+            "known_by_next_decision": known_by_next_decision,
+            "known_at_final_path": known_with_paths(replay.after_path.len()),
+        }));
+    }
+    json!({"first_contacts": rows})
+}
+
 fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
     let wants_targeting = args.mode != "estimator";
     let refit_decisions = wants_targeting && world.is_capture() && args.belief == "refit";
@@ -361,6 +430,9 @@ fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
         && args.mode != "targeting"
     {
         out["estimator"] = json!({"checkpoints": r.checkpoints, "work": r.work});
+        if args.contact_metrics {
+            out["estimator"]["contacts"] = contact_metrics(world, r, r.first_unprocessed_seq);
+        }
     }
     if !wants_targeting {
         return out;
@@ -435,4 +507,75 @@ fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
         out["targeting"]["checkpoints"] = json!(rows);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{Decision, Ev};
+    use einsteinbot::protocol::Point;
+
+    #[test]
+    fn contact_score_uses_only_paths_before_the_recorded_decision() {
+        let planet = Planet {
+            x: 100.0,
+            y: 120.0,
+            mass: 2_700.0,
+            radius: 30.0,
+        };
+        let shot = |seq| Ev {
+            seq,
+            ts: seq,
+            bot: None,
+            event: ServerEvent::ShotFin {
+                player_id: 1,
+                angle: 0.0,
+                velocity: 15.0,
+                points: vec![Point { x: 70.0, y: 120.0 }],
+            },
+        };
+        let world = World {
+            id: "capture:1:0".into(),
+            truth: vec![planet.clone()],
+            events: vec![shot(10), shot(12)],
+            start: 0,
+            decisions: vec![Decision {
+                seq: 11,
+                ts: 11,
+                bot: "bot".into(),
+                data: Value::Null,
+            }],
+            end_ts: i64::MAX,
+            intended: vec![],
+        };
+        let replay = Replay {
+            after_path: vec![
+                BeliefRecord {
+                    planets: vec![],
+                    model: None,
+                },
+                BeliefRecord {
+                    planets: vec![planet],
+                    model: None,
+                },
+            ],
+            path_event: vec![0, 1],
+            first_unprocessed_seq: i64::MAX,
+            checkpoints: vec![],
+            work: Value::Null,
+        };
+        let report = contact_metrics(&world, &replay, i64::MAX);
+        assert_eq!(
+            report["first_contacts"],
+            json!([{
+                "planet_index": 0,
+                "contact_sequence": 10,
+                "contact_path": 1,
+                "next_decision_sequence": 11,
+                "known_before_contact": false,
+                "known_by_next_decision": false,
+                "known_at_final_path": true
+            }])
+        );
+    }
 }

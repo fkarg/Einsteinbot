@@ -9,6 +9,8 @@ use std::time::Duration;
 pub struct SearchTuning {
     /// Windows less significant than this (whitened magnitude) never seed a planet.
     pub seed_significance: f64,
+    /// Try a trajectory-supported seed constrained by an unmatched impact.
+    pub contact_seeds: bool,
     /// Seeds (window positions) taken per seeding round.
     pub max_seeds: usize,
     /// Candidates kept between rounds (new seeds first, then the best fitted).
@@ -31,6 +33,7 @@ impl Default for SearchTuning {
     fn default() -> Self {
         Self {
             seed_significance: search::SEED_SIGNIFICANCE,
+            contact_seeds: false,
             max_seeds: search::MAX_SEEDS,
             max_candidates: search::MAX_CANDIDATES,
             joint_refits: search::JOINT_REFITS,
