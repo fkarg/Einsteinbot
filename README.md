@@ -444,6 +444,7 @@ Detection of map boundaries and end cards (P19, section 7), tested on recorded c
 | Document | Contents |
 |---|---|
 | [docs/usage.md](docs/usage.md) | options, config file, recording format, stopping report, run-time behaviour of the estimator and targeting, offline tools, build profiles |
+| [docs/runtime-contracts.md](docs/runtime-contracts.md) | developer reference for transport, recording, estimation, and targeting contracts |
 | [docs/map-inspector.md](docs/map-inspector.md) | the map and targeting inspector |
 | [docs/estimator-evaluation.md](docs/estimator-evaluation.md) | how estimator quality is measured |
 | [docs/estimator-experiments.md](docs/estimator-experiments.md) | experiment logs behind the numbers above |
