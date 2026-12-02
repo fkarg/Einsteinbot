@@ -618,9 +618,13 @@ impl BotState {
     }
 
     pub(crate) fn has_own_projectile(&self) -> bool {
+        self.own_projectiles().next().is_some()
+    }
+
+    fn own_projectiles(&self) -> impl Iterator<Item = &InFlightShot> {
         self.in_flight
             .iter()
-            .any(|shot| Some(shot.player_id) == self.own_id)
+            .filter(|shot| Some(shot.player_id) == self.own_id)
     }
 
     pub fn own_id(&self) -> Option<u32> {
@@ -983,13 +987,12 @@ impl TargetingPolicy {
             .iter()
             .map(|(&id, position)| (id, Vec2::new(f64::from(position.x), f64::from(position.y))))
             .collect::<Vec<_>>();
-        // Every in-flight shot's predicted kill (ours included): doomed targets, and the threat
-        // to us.
+        // Forecast our own projectiles to avoid firing again at a covered target.
         let kills = match state.clock_ms {
-            Some(now_ms) if !state.in_flight.is_empty() => predict_kills(
+            Some(now_ms) if state.has_own_projectile() => predict_kills(
                 map,
                 correction,
-                &state.in_flight,
+                &state.own_projectiles().cloned().collect::<Vec<_>>(),
                 &players,
                 now_ms,
                 state.step_rate(),
@@ -2506,7 +2509,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_races_another_players_slow_shot_and_waits_when_every_target_is_doomed() {
+    fn policy_does_not_change_targets_based_on_another_players_projectile() {
         let policy = TargetingPolicy::default();
         let mut state = flat_field_state();
         state.observe_at(
@@ -2517,38 +2520,17 @@ mod tests {
             },
             0,
         );
-        // Player 9 shoots straight up at player 2, 7 units per tick: impact after 86 ticks
-        // (about 2.8 s at 30.5 steps per second; a 0.25 kill chance).
-        begin(&mut state, 9, 90.0, 7.0, 0);
-        state.set_clock_ms(100);
-        // Our 8-unit shot reaches player 2 in about 1.7 s: we win the race.
-        let race = policy.choose(&state, 8.0).expect("we land first");
-        assert_eq!(race.predicted_victim, Some(2));
-        assert_eq!(race.victim_doom, Some(0.0));
-
-        let mut own_hit_pending = state.clone();
-        let angle_to_player_9 = -(600.0f64).atan2(400.0).to_degrees();
-        begin(&mut own_hit_pending, 1, angle_to_player_9, 8.0, 0);
-        own_hit_pending.set_clock_ms(100);
-        assert_eq!(
-            policy
-                .choose(&own_hit_pending, 8.0)
-                .unwrap()
-                .predicted_victim,
-            Some(2),
-            "an own projectile toward player 9 does not stop the race for player 2"
-        );
-
-        // At 1.5 s the slow shot lands before ours would: player 2 is doomed, aim at player 9.
         state.set_clock_ms(1_500);
-        let late = policy.choose(&state, 8.0).expect("the other target");
-        assert_eq!(late.predicted_victim, Some(9));
+        let baseline = policy.choose(&state, 8.0).unwrap();
+        assert_eq!(baseline.predicted_victim, Some(2));
 
-        // Player 2's return shot also lands before any shot we could fire at player 9.
-        begin(&mut state, 2, -90.0, 30.0, 1_400);
-        let decision = policy.decide(&state, 8.0);
-        assert_eq!(decision.choice, None);
-        assert_eq!(decision.wait_reason, Some(WaitReason::AllHitsDoomed));
+        // Player 9's shot is still in flight and would reach player 2 before our shot.
+        begin(&mut state, 9, 90.0, 7.0, 0);
+        state.set_clock_ms(1_500);
+        let shot = policy.choose(&state, 8.0).unwrap();
+        assert_eq!(shot.predicted_victim, Some(2));
+        assert_eq!(shot.velocity, baseline.velocity);
+        assert_eq!(shot.angle_degrees, baseline.angle_degrees);
     }
 
     #[test]

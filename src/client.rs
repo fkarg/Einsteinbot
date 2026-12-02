@@ -481,8 +481,9 @@ fn run_session(
                     let now_ms = now_unix_ms()?;
                     let boundary = map_change.observe(&event);
                     if canonical
-                        && matches!(event, ServerEvent::ShotBegin { angle, velocity, .. }
-                            if !crate::players::is_debris(angle, velocity))
+                        && matches!(event, ServerEvent::ShotBegin { player_id, angle, velocity }
+                            if Some(player_id) == bot_state.own_id()
+                                && !crate::players::is_debris(angle, velocity))
                         && let Some(routes) = &mut routes
                     {
                         routes.projectile_started();
