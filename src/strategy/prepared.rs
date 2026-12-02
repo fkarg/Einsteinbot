@@ -8,6 +8,7 @@ const MAX_TICKS: usize = 48;
 const ENERGY_CAPS: [i32; 3] = [12, 24, 50];
 const RACE_ENERGY_QUALITY_WINDOW_TICKS: f64 = 4.0;
 const RESIDUAL_AGREEMENT_CHECKS: usize = 3;
+const NEAR_PLANET_CLEARANCE: f64 = 20.0;
 pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
@@ -522,17 +523,110 @@ fn forecast_horizon(rate: f64, longest: usize) -> usize {
     (lookahead_ms * rate / 1000.0).ceil() as usize + 2
 }
 
+#[derive(Clone, Copy)]
+struct RouteState {
+    position: Vec2,
+    velocity: Vec2,
+    position_tangent: [Vec2; 2],
+    velocity_tangent: [Vec2; 2],
+}
+
+impl RouteState {
+    fn advance(self, rate: Self, dt: f64) -> Self {
+        let add = |value: Vec2, rate: Vec2| Vec2::new(value.x + dt * rate.x, value.y + dt * rate.y);
+        Self {
+            position: add(self.position, rate.position),
+            velocity: add(self.velocity, rate.velocity),
+            position_tangent: std::array::from_fn(|i| {
+                add(self.position_tangent[i], rate.position_tangent[i])
+            }),
+            velocity_tangent: std::array::from_fn(|i| {
+                add(self.velocity_tangent[i], rate.velocity_tangent[i])
+            }),
+        }
+    }
+
+    fn rk4(self, dt: f64, derivative: &impl Fn(Self) -> Option<Self>) -> Option<Self> {
+        let k1 = derivative(self)?;
+        let k2 = derivative(self.advance(k1, dt / 2.0))?;
+        let k3 = derivative(self.advance(k2, dt / 2.0))?;
+        let k4 = derivative(self.advance(k3, dt))?;
+        let combine = |value: Vec2, a: Vec2, b: Vec2, c: Vec2, d: Vec2| {
+            Vec2::new(
+                value.x + dt * (a.x + 2.0 * b.x + 2.0 * c.x + d.x) / 6.0,
+                value.y + dt * (a.y + 2.0 * b.y + 2.0 * c.y + d.y) / 6.0,
+            )
+        };
+        Some(Self {
+            position: combine(
+                self.position,
+                k1.position,
+                k2.position,
+                k3.position,
+                k4.position,
+            ),
+            velocity: combine(
+                self.velocity,
+                k1.velocity,
+                k2.velocity,
+                k3.velocity,
+                k4.velocity,
+            ),
+            position_tangent: std::array::from_fn(|i| {
+                combine(
+                    self.position_tangent[i],
+                    k1.position_tangent[i],
+                    k2.position_tangent[i],
+                    k3.position_tangent[i],
+                    k4.position_tangent[i],
+                )
+            }),
+            velocity_tangent: std::array::from_fn(|i| {
+                combine(
+                    self.velocity_tangent[i],
+                    k1.velocity_tangent[i],
+                    k2.velocity_tangent[i],
+                    k3.velocity_tangent[i],
+                    k4.velocity_tangent[i],
+                )
+            }),
+        })
+    }
+
+    fn near_planet(self, map: &PlanetMap) -> bool {
+        let position = self.position;
+        let velocity = self.velocity;
+        let inverse_speed_squared = 1.0 / velocity.norm_squared().max(1e-12);
+        map.planets.iter().any(|planet| {
+            let dx = planet.x - position.x;
+            let dy = planet.y - position.y;
+            let along =
+                ((dx * velocity.x + dy * velocity.y) * inverse_speed_squared).clamp(0.0, 1.0);
+            let closest = Vec2::new(dx - along * velocity.x, dy - along * velocity.y);
+            // Allow one extra unit for bending away from the straight chord.
+            let radius = planet.radius + NEAR_PLANET_CLEARANCE + 1.0;
+            closest.norm_squared() <= radius * radius
+        })
+    }
+}
+
 fn tangent_endpoint(
     map: &PlanetMap,
     correction: Option<&crate::estimator::ResidualCorrection>,
-    mut position: Vec2,
-    mut velocity: Vec2,
+    position: Vec2,
+    velocity: Vec2,
     time: usize,
 ) -> Option<(Vec2, [Vec2; 2])> {
-    let dt = 0.25;
-    let mut dx = [Vec2::default(); 2];
-    let mut dv = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
-    let field = |p: Vec2, dx: &[Vec2; 2]| {
+    let mut state = RouteState {
+        position,
+        velocity,
+        position_tangent: [Vec2::default(); 2],
+        velocity_tangent: [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+    };
+    // The tangent to the shot obeys the same stages as the trajectory:
+    // d(position_tangent)/dt = velocity_tangent, d(velocity_tangent)/dt = J_a * position_tangent.
+    let derivative = |state: RouteState| {
+        let p = state.position;
         let mut acc = map.acceleration(p).ok()?;
         let mut jac = map.acceleration_jacobian(p).ok()?;
         if let Some(grid) = correction {
@@ -549,31 +643,26 @@ fn tangent_endpoint(
             jac.xy += (up.x - down.x) / (2.0 * h);
             jac.yy += (up.y - down.y) / (2.0 * h);
         }
-        let da = dx.map(|v| Vec2::new(jac.xx * v.x + jac.xy * v.y, jac.yx * v.x + jac.yy * v.y));
-        Some((acc, da))
+        Some(RouteState {
+            position: state.velocity,
+            velocity: acc,
+            position_tangent: state.velocity_tangent,
+            velocity_tangent: state
+                .position_tangent
+                .map(|v| Vec2::new(jac.xx * v.x + jac.xy * v.y, jac.yx * v.x + jac.yy * v.y)),
+        })
     };
-    let (mut a, mut da) = field(position, &dx)?;
-    for _ in 0..time * 4 {
-        position.x += velocity.x * dt + a.x * (0.5 * dt * dt);
-        position.y += velocity.y * dt + a.y * (0.5 * dt * dt);
-        if !position.x.is_finite() || !position.y.is_finite() {
+    for _ in 0..time {
+        state = if state.near_planet(map) {
+            state.rk4(0.5, &derivative)?.rk4(0.5, &derivative)?
+        } else {
+            state.rk4(1.0, &derivative)?
+        };
+        if !state.position.x.is_finite() || !state.position.y.is_finite() {
             return None;
         }
-        for i in 0..2 {
-            dx[i].x += dv[i].x * dt + da[i].x * (0.5 * dt * dt);
-            dx[i].y += dv[i].y * dt + da[i].y * (0.5 * dt * dt);
-        }
-        let (next, dnext) = field(position, &dx)?;
-        velocity.x += (a.x + next.x) * (0.5 * dt);
-        velocity.y += (a.y + next.y) * (0.5 * dt);
-        for i in 0..2 {
-            dv[i].x += (da[i].x + dnext[i].x) * (0.5 * dt);
-            dv[i].y += (da[i].y + dnext[i].y) * (0.5 * dt);
-        }
-        a = next;
-        da = dnext;
     }
-    Some((position, dx))
+    Some((state.position, state.position_tangent))
 }
 
 fn corrected_velocity(
@@ -619,6 +708,53 @@ fn corrected_velocity(
 mod tests {
     use super::*;
     use crate::protocol::ServerEvent;
+
+    #[test]
+    fn prepared_endpoint_agrees_with_server_steps_through_a_fast_near_pass() {
+        let map = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 240.0,
+                y: 100.0,
+                radius: 30.0,
+                mass: 2700.0,
+            }],
+        };
+        let start = Vec2::new(0.0, 134.0);
+        let velocity = Vec2::new(24.0, 0.0);
+        let time = 16;
+        let shot = ShotObservation {
+            player_id: 0,
+            angle_degrees: 0.0,
+            velocity: velocity.x,
+            points: vec![Point { x: 0.0, y: 134.0 }],
+        };
+        let reference = crate::simulation::simulate_sampled_positions(
+            &map,
+            &shot,
+            WorldParameters::default(),
+            time + 1,
+        )
+        .unwrap()[time];
+        let (endpoint, tangent) = tangent_endpoint(&map, None, start, velocity, time).unwrap();
+        let error = (endpoint.x - reference.x).hypot(endpoint.y - reference.y);
+        assert!(error < 0.015, "endpoint error was {error}");
+
+        // These perturbations stay on the same side of each step-size decision.
+        let delta = 1e-4;
+        for (column, offset) in tangent
+            .into_iter()
+            .zip([Vec2::new(delta, 0.0), Vec2::new(0.0, delta)])
+        {
+            let shifted_endpoint = |sign: f64| {
+                let v = Vec2::new(velocity.x + sign * offset.x, velocity.y + sign * offset.y);
+                tangent_endpoint(&map, None, start, v, time).unwrap().0
+            };
+            let (plus, minus) = (shifted_endpoint(1.0), shifted_endpoint(-1.0));
+            let x = (plus.x - minus.x) / (2.0 * delta);
+            let y = (plus.y - minus.y) / (2.0 * delta);
+            assert!((x - column.x).hypot(y - column.y) < 1e-6);
+        }
+    }
 
     #[test]
     fn fractional_prepared_route_fills_a_gap_without_displacing_an_integer_hit() {
