@@ -1,6 +1,7 @@
 pub(crate) mod contact_grid;
 mod fractional;
 mod near_miss;
+mod screen;
 use contact_grid::ContactGrid;
 
 use crate::coverage::path_cells;
@@ -1135,57 +1136,166 @@ impl TargetingPolicy {
             }
             .map(|results| results.into_iter().flatten())
         };
+        let ms_per_tick = 1000.0 / state.step_rate();
+        let impact_ms = |choice: &ShotChoice, now_ms: i64| {
+            now_ms as f64 + FIRE_LATENCY_MS + choice.flight_ticks as f64 * ms_per_tick
+        };
+        let values = (self.settings.energy_value, self.settings.bounty_value);
+        let rank_hits = |pool: &[ShotChoice], decision: &mut Decision| {
+            let mut hits = pool
+                .iter()
+                .filter(|candidate| candidate.predicted_hit)
+                .copied()
+                .collect::<Vec<_>>();
+            if let Some(now_ms) = state.clock_ms {
+                for hit in &mut hits {
+                    hit.victim_energy = state.player_energy(
+                        hit.predicted_victim.unwrap(),
+                        impact_ms(hit, now_ms) as i64,
+                    );
+                }
+            }
+            for hit in &mut hits {
+                hit.victim_bounty = state.player_bounty(hit.predicted_victim.unwrap());
+            }
+            hits.sort_by(|left, right| compare_hit_quality(left, right, values));
+            decision.candidates = pool.len();
+            decision.hits = hits.len();
+            // Race other players for targets that our in-flight shots do not already cover.
+            if let (Some(now_ms), false) = (state.clock_ms, hits.is_empty()) {
+                for hit in &mut hits {
+                    hit.victim_doom = Some(doom_probability(
+                        &kills,
+                        hit.predicted_victim.unwrap(),
+                        impact_ms(hit, now_ms),
+                    ));
+                }
+                let skipped = hits
+                    .iter()
+                    .filter(|hit| hit.victim_doom.unwrap() >= self.settings.doom_threshold)
+                    .count();
+                decision.top_hits = hits
+                    .iter()
+                    .take(RECORDED_HITS)
+                    .map(|hit| {
+                        let victim = hit.predicted_victim.unwrap();
+                        let impact = impact_ms(hit, now_ms);
+                        hit_summary(hit, victim, values, &kills, Some(impact))
+                    })
+                    .collect();
+                if skipped == hits.len() {
+                    // Every predicted hit is doomed: wait for the targets to respawn rather than
+                    // spend the energy on a shot that lands on nobody (P24: doomed hits fired
+                    // anyway were all wasted in replays, 17 of 17).
+                    decision.wait_reason = Some(WaitReason::AllHitsDoomed);
+                    return None;
+                }
+                hits.retain(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold);
+                for hit in &mut hits {
+                    hit.doomed_hits_skipped = skipped;
+                }
+            }
+            hits.first().copied()
+        };
         let mut angles = (-180..=180).step_by(angle_step).collect::<Vec<_>>();
         if angles.last() != Some(&180) {
             angles.push(180);
         }
-        let coarse = (2..=max_velocity)
+        let coarse: Vec<_> = (2..=max_velocity)
             .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
             .collect();
+        let is_known = |(velocity, angle)| state.is_known_shot(start, velocity, f64::from(angle));
+        if !map.planets.is_empty()
+            && state
+                .map_belief
+                .as_ref()
+                .and_then(|belief| belief.paths_fitted)
+                .is_some_and(|paths| paths >= 96)
+        {
+            let targets = eligible_targets
+                .iter()
+                .map(|&(id, position)| {
+                    let bounty = f64::from(state.player_bounty(id).unwrap_or(0));
+                    (
+                        position,
+                        HIT_TICKS_PER_EFOLD * (self.settings.bounty_value * bounty).ln_1p(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let screen = screen::Screen {
+                start: Vec2::new(f64::from(start.x), f64::from(start.y)),
+                targets: &targets,
+                map,
+                correction,
+                world: self.world,
+                target_radius: self.settings.target_radius,
+                horizon: max_samples - 1,
+            };
+            let screen_batch = |shots: &[ShotControl]| {
+                let assess = |&shot| (shot, screen.passage(shot, running));
+                if self.pool.is_some() {
+                    shots.par_iter().map(assess).collect::<Vec<_>>()
+                } else {
+                    shots.iter().map(assess).collect()
+                }
+            };
+            let mut screened = screen_batch(&coarse);
+            if !running() {
+                return decision.waiting(WaitReason::Cancelled);
+            }
+            let neighbors = refinement_controls(
+                screened.iter().map(|(shot, passage)| (*shot, passage.miss)),
+                is_known,
+                angle_step as i32,
+            );
+            screened.extend(screen_batch(&neighbors));
+            if !running() {
+                return decision.waiting(WaitReason::Cancelled);
+            }
+            screened.retain(|(shot, _)| !is_known(*shot));
+            screened.sort_by(|(_, a), (_, b)| a.quality.total_cmp(&b.quality));
+            let ranked = screened
+                .into_iter()
+                .map(|(shot, _)| shot)
+                .take(32)
+                .collect::<Vec<_>>();
+            let mut checked = Vec::new();
+            for batch in [
+                &ranked[..ranked.len().min(8)],
+                &ranked[ranked.len().min(8)..],
+            ] {
+                if batch.is_empty() {
+                    continue;
+                }
+                let Some(results) = evaluate_batch(batch.to_vec()) else {
+                    return decision.waiting(WaitReason::Cancelled);
+                };
+                checked.extend(results);
+                let mut shortlisted = decision.clone();
+                if let Some(mut hit) = rank_hits(&checked, &mut shortlisted) {
+                    hit.contact_before_target = contact_for(&hit);
+                    if !running() {
+                        return decision.waiting(WaitReason::Cancelled);
+                    }
+                    hit.reason = ShotReason::Hit;
+                    return shortlisted.firing(hit);
+                }
+            }
+        }
         let Some(coarse) = evaluate_batch(coarse) else {
             return decision.waiting(WaitReason::Cancelled);
         };
         let mut candidates = coarse.collect::<Vec<_>>();
-        // Refine several promising basins; the coarse scan still covers the full energy range.
-        let mut seeds = candidates
-            .iter()
-            .filter(|candidate| {
-                !state.is_known_shot(start, candidate.velocity, candidate.angle_degrees)
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        if seeds.is_empty() {
-            seeds = candidates.clone();
-        }
-        seeds.sort_by(|a, b| a.miss_distance.total_cmp(&b.miss_distance));
-        let mut sampled = candidates
-            .iter()
-            .map(|c| (c.velocity, c.angle_degrees as i32))
-            .collect::<BTreeSet<_>>();
-        let mut seed_counts = BTreeMap::new();
-        let mut refined = 0;
-        let mut refinement = Vec::new();
-        for seed in seeds.into_iter().filter(|seed| {
-            let count = seed_counts.entry(seed.angle_degrees as i32).or_insert(0);
-            *count += 1;
-            if *count > 2 {
-                return false;
-            }
-            refined += 1;
-            refined <= 12
-        }) {
-            // The coarse shortlist above consists entirely of integer launches.
-            let centre = seed.angle_degrees as i32;
-            for angle in (centre - angle_step as i32 + 1)..(centre + angle_step as i32) {
-                if !running() {
-                    return decision.waiting(WaitReason::Cancelled);
-                }
-                let angle = (angle + 180).rem_euclid(360) - 180;
-                if sampled.insert((seed.velocity, angle)) {
-                    refinement.push((seed.velocity, angle));
-                }
-            }
-        }
+        let refinement = refinement_controls(
+            candidates.iter().map(|shot| {
+                (
+                    (shot.velocity, shot.angle_degrees as i32),
+                    shot.miss_distance,
+                )
+            }),
+            is_known,
+            angle_step as i32,
+        );
         let Some(refinement) = evaluate_batch(refinement) else {
             return decision.waiting(WaitReason::Cancelled);
         };
@@ -1209,65 +1319,13 @@ impl TargetingPolicy {
             pool = candidates.clone();
         }
 
-        let ms_per_tick = 1000.0 / state.step_rate();
-        let impact_ms = |choice: &ShotChoice, now_ms: i64| {
-            now_ms as f64 + FIRE_LATENCY_MS + choice.flight_ticks as f64 * ms_per_tick
-        };
-        let mut hits = pool
-            .iter()
-            .filter(|candidate| candidate.predicted_hit)
-            .copied()
-            .collect::<Vec<_>>();
-        if let Some(now_ms) = state.clock_ms {
-            for hit in &mut hits {
-                hit.victim_energy = state
-                    .player_energy(hit.predicted_victim.unwrap(), impact_ms(hit, now_ms) as i64);
-            }
-        }
-        for hit in &mut hits {
-            hit.victim_bounty = state.player_bounty(hit.predicted_victim.unwrap());
-        }
-        let values = (self.settings.energy_value, self.settings.bounty_value);
-        hits.sort_by(|left, right| compare_hit_quality(left, right, values));
-        decision.candidates = pool.len();
-        decision.hits = hits.len();
-        // Race other players for targets that our in-flight shots do not already cover.
-        if let (Some(now_ms), false) = (state.clock_ms, hits.is_empty()) {
-            for hit in &mut hits {
-                hit.victim_doom = Some(doom_probability(
-                    &kills,
-                    hit.predicted_victim.unwrap(),
-                    impact_ms(hit, now_ms),
-                ));
-            }
-            let skipped = hits
-                .iter()
-                .filter(|hit| hit.victim_doom.unwrap() >= self.settings.doom_threshold)
-                .count();
-            decision.top_hits = hits
-                .iter()
-                .take(RECORDED_HITS)
-                .map(|hit| {
-                    let victim = hit.predicted_victim.unwrap();
-                    let impact = impact_ms(hit, now_ms);
-                    hit_summary(hit, victim, values, &kills, Some(impact))
-                })
-                .collect();
-            if skipped == hits.len() {
-                // Every predicted hit is doomed: wait for the targets to respawn rather than
-                // spend the energy on a shot that lands on nobody (P24: doomed hits fired
-                // anyway were all wasted in replays, 17 of 17).
-                return decision.waiting(WaitReason::AllHitsDoomed);
-            }
-            hits.retain(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold);
-            for hit in &mut hits {
-                hit.doomed_hits_skipped = skipped;
-            }
-        }
-        if let Some(mut best_hit) = hits.first().copied() {
+        if let Some(mut best_hit) = rank_hits(&pool, &mut decision) {
             best_hit.contact_before_target = contact_for(&best_hit);
             best_hit.reason = ShotReason::Hit;
             return decision.firing(best_hit);
+        }
+        if decision.wait_reason.is_some() {
+            return decision;
         }
 
         // Score first and only check the candidates that could win. Reverse the input to
@@ -1398,6 +1456,40 @@ impl TargetingPolicy {
         }
         decision.firing(seed)
     }
+}
+
+type ShotControl = (i32, i32);
+
+fn refinement_controls(
+    coarse: impl Iterator<Item = (ShotControl, f64)>,
+    is_known: impl Fn(ShotControl) -> bool,
+    angle_step: i32,
+) -> Vec<ShotControl> {
+    let mut seeds = coarse.collect::<Vec<_>>();
+    let mut sampled = seeds.iter().map(|(shot, _)| *shot).collect::<BTreeSet<_>>();
+    if seeds.iter().any(|(shot, _)| !is_known(*shot)) {
+        seeds.retain(|(shot, _)| !is_known(*shot));
+    }
+    seeds.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut seed_counts = BTreeMap::new();
+    let mut refinement = Vec::new();
+    for ((speed, angle), _) in seeds
+        .into_iter()
+        .filter(|((_, angle), _)| {
+            let count = seed_counts.entry(*angle).or_insert(0);
+            *count += 1;
+            *count <= 2
+        })
+        .take(12)
+    {
+        for angle in angle - angle_step + 1..angle + angle_step {
+            let shot = (speed, (angle + 180).rem_euclid(360) - 180);
+            if sampled.insert(shot) {
+                refinement.push(shot);
+            }
+        }
+    }
+    refinement
 }
 
 /// Distance and fractional segment index at the closest target passage.
@@ -2010,6 +2102,40 @@ mod tests {
         assert_eq!(live_compute_workers(10, 8, true), (3, 6));
         assert_eq!(live_compute_workers(10, 1, true), (2, 7));
         assert_eq!(live_compute_workers(10, 8, false), (9, 0));
+    }
+
+    #[test]
+    fn mature_targeting_verifies_a_shortlist_before_full_search() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 450.0, y: 100.0 });
+        let mut belief = MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 900.0,
+                    y: 650.0,
+                    radius: 30.0,
+                    mass: 2700.0,
+                }],
+            },
+            None,
+        );
+        belief.paths_fitted = Some(192);
+        state.set_map_belief(Some(belief));
+        let decision = TargetingPolicy::default().decide(&state, 25.0);
+        assert_eq!(decision.choice.unwrap().predicted_victim, Some(2));
+        assert!(decision.candidates <= 8, "{decision:?}");
+
+        // The target is beyond this horizon. The shortlist must fall through to the
+        // ordinary approach policy with the same result and diagnostics.
+        let short_search = TargetingPolicy::new(TargetingSettings {
+            max_simulation_ticks: 10,
+            ..TargetingSettings::default()
+        });
+        let with_screen = short_search.decide(&state, 25.0);
+        state.map_belief.as_mut().unwrap().paths_fitted = None;
+        assert_eq!(with_screen, short_search.decide(&state, 25.0));
     }
 
     #[test]
