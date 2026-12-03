@@ -1,5 +1,9 @@
-//! Development tool: offline evaluation and diagnosis subcommands. Truth (disclosed or
-//! generated planets) only scores; it never reaches the estimator or the policy's belief.
+//! Offline evaluation and diagnosis. Truth scores estimator and policy outputs. In explicit
+//! oracle targeting experiments, the policy also aims on the true map.
+mod aim_data;
+mod aim_fractional;
+mod aim_pilot;
+mod aim_rank;
 mod config;
 mod degrade;
 mod eval;
@@ -10,6 +14,10 @@ mod targeting;
 mod world;
 
 const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subcommand for its options)
+  aim-data        export exact integer shot labels for one synthetic oracle map (JSON)
+  aim-fractional-data  compare matched integer and half-step velocity probes (JSON)
+  aim-pilot       compare default and wider targeting search on one synthetic oracle map (JSON)
+  aim-rank-data   export recorded shot menus with frozen-roster oracle labels (JSON)
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   games           independent games of a capture database (duplicate maps across captures merged)
@@ -19,6 +27,10 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
+        Some("aim-data") => aim_data::run(args),
+        Some("aim-fractional-data") => aim_fractional::run(args),
+        Some("aim-pilot") => aim_pilot::run(args),
+        Some("aim-rank-data") => aim_rank::run(args),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("games") => games::run(args),

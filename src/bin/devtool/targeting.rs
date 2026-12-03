@@ -19,6 +19,7 @@ pub const PLAYER_RADIUS: f64 = 4.0;
 const ENERGY_RATE: f64 = 2.55;
 /// Energy at which a waiting bot stops waiting (the replays' cap, P20).
 const ENERGY_FULL: f64 = 52.0;
+const REPLAY_SAMPLES: usize = 2000;
 
 /// One chosen shot flown on the truth.
 #[derive(Clone, Debug, Default)]
@@ -115,12 +116,13 @@ fn as_vec2(players: &BTreeLike) -> Vec<(u32, Vec2)> {
 type BTreeLike = std::collections::BTreeMap<u32, Point>;
 
 /// Fly `choice`'s shot from the own position on the truth.
-fn fly(
+pub(super) fn fly(
     truth: &PlanetMap,
     state: &BotState,
     own: u32,
     velocity: i32,
     angle: f64,
+    max_samples: usize,
 ) -> Option<(
     einsteinbot::simulation::PredictedTrajectory,
     Vec<(u32, Vec2)>,
@@ -137,7 +139,7 @@ fn fly(
         truth,
         &shot,
         WorldParameters::default(),
-        2000,
+        max_samples,
         &players,
         PLAYER_RADIUS,
     )
@@ -167,7 +169,14 @@ pub fn fly_choice(truth: &PlanetMap, state: &BotState, choice: Option<ShotChoice
     let (Some(c), Some(own)) = (choice, state.own_id()) else {
         return o;
     };
-    let Some((path, players)) = fly(truth, state, own, c.velocity, c.angle_degrees) else {
+    let Some((path, players)) = fly(
+        truth,
+        state,
+        own,
+        c.velocity,
+        c.angle_degrees,
+        REPLAY_SAMPLES,
+    ) else {
         return o;
     };
     o.fired = true;
@@ -418,8 +427,14 @@ pub fn replay_capture(
             let choice = policy.choose(&st, e);
             o.choose_ms += started.elapsed().as_secs_f64() * 1e3;
             if let Some(c) = choice {
-                let Some((path, players)) = fly(&truth, &st, own, c.velocity, c.angle_degrees)
-                else {
+                let Some((path, players)) = fly(
+                    &truth,
+                    &st,
+                    own,
+                    c.velocity,
+                    c.angle_degrees,
+                    REPLAY_SAMPLES,
+                ) else {
                     break;
                 };
                 let fire = step_ts as f64 + FIRE_LATENCY_MS;
