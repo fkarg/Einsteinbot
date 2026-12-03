@@ -79,6 +79,7 @@ def captured_costs(database, start, end, opening_end):
     return {
         "launches": len(launches),
         "energy": sum(v for _, v in launches),
+        "first_launch_s": (launches[0][0] - start) / 1000 if launches else None,
         "opening_launches": sum(t < opening_end for t, _ in launches),
         "opening_energy_spent": sum(v for t, v in launches if t < opening_end),
         "last_opening_energy_report": latest_energy,

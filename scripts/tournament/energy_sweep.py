@@ -77,7 +77,10 @@ def main():
     cores_per_server = 2 * HEAVY_CORES
     if not 1 <= args.servers <= len(cores) // cores_per_server:
         parser.error(f"need {cores_per_server} available CPU IDs per server")
-    cases = schedule(args.seed or SEEDS, args.arm or tuple(ARMS))
+    seeds, arms = args.seed or SEEDS, args.arm or tuple(ARMS)
+    if len(set(seeds)) != len(seeds) or len(set(arms)) != len(arms):
+        parser.error("seed and arm lists must not contain duplicates")
+    cases = schedule(seeds, arms)
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "manifest.json").write_text(json.dumps(cases, indent=2) + "\n")
 

@@ -363,3 +363,60 @@ Repeat with `--config` containing
 or enable only one setting. The scorer computes the field metrics after
 the replay. Development-profile logs are in `/tmp/einstein-opening-budget.XaSmd9`
 and `/tmp/einstein-opening-yield.xMhyAA`.
+
+### Closed-loop and fresh replay results
+
+All 32 first-round games finished, with all eight seed-and-roster groups
+passing the planet, seat, and scoreboard pairing checks. The archived Rust
+targeting source matches the two files in `af80564` byte for byte. The
+existing capture reconstruction matched 1,236 of 1,239 focal credited kills
+to paid shots.
+
+| Roster | Default points/min | Energy penalty | Double flight weight | Both |
+| --- | ---: | ---: | ---: | ---: |
+| 4 players, samples | 27.0 | 38.6 | 24.0 | 25.7 |
+| 4 players, Savo | 30.9 | 29.2 | 23.1 | 28.3 |
+| 8 players, samples | 41.6 | 42.4 | 39.4 | 39.0 |
+| 8 players, Savo | 42.4 | 41.6 | 33.4 | 38.6 |
+
+The energy penalty alone gained 10 and 17 points on the two small
+sample-only games. In the other three rosters its paired deltas ranged from
+−5 to +3 points. Doubling flight weight alone scored 11 and 10 fewer points
+in the two eight-player Savo games. These are first-pass results from two
+seeds. The larger room is more productive in absolute points, so compare
+policies inside each roster before drawing a conclusion about player count.
+
+Across the four default games with Savo, the first 20 seconds produced
+11 Einsteinbot kills to Savo's 9. Across the full rounds it was 165 to 86.
+Under both penalties the opening was 3 to 10. The average final opening
+energy report in the eight-player Savo games was 21.2 under default and 4.8
+with both penalties. These are outcomes of closed-loop play. They are
+consistent with opening energy and kills influencing later opportunities.
+
+A second fixed-menu check used the eight baseline captures from this
+experiment, trained on the same eight earlier layouts. It froze the MLP's
+combined penalties at 0.001 per unit of launch energy and 0.001 per predicted
+tick before reading the fresh results. The sample has two distinct seeds
+and four rosters per seed. The aggregate counts describe decisions, with
+repetition of layouts across rosters.
+
+| Selection | Intended hits out of 409 | Total energy | Predicted ticks/shot |
+| --- | ---: | ---: | ---: |
+| Recorded menu order | 333 | 5,895 | 57.5 |
+| MLP probability alone | 333 | 5,220 | 62.7 |
+| MLP with both penalties | 333 | 5,576 | 58.8 |
+
+The joint scorer traded about 5.4% less energy for 1.3 predicted ticks per
+shot, with flat oracle hits overall. It gained one hit in the smaller
+sample lobby and lost one in the larger Savo lobby. This is a conservative
+starting point for a game test of actual probability scores. The live
+flight-cost experiment instead used the current geometry proxy.
+
+The four identical-settings repeats on seed 41211 scored −1, −31, −1,
+and 0 points relative to their original baselines, in the order shown in
+the game table. Opening differences were 0, −6, +1, and +3 points. The
+small Savo game can diverge more under identical settings than the policy
+effects seen here. The small sample-only result is worth retesting with
+fresh seeds. The repeats do not establish an interaction between player
+count and opponent strength. They confirmed that the paired layout and seat
+checks hold across reruns.

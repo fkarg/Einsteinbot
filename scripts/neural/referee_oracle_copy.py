@@ -28,24 +28,28 @@ for line in args.referee_log.read_text().splitlines():
         })
 source = sqlite3.connect(f"{args.capture.resolve().as_uri()}?mode=ro", uri=True)
 joins = []
+# The referee and capture are recorded on the same host. The rollover event
+# can reach the bot a few milliseconds after the referee logs the boundary.
+BOUNDARY_SLACK_MS = 50
 if not ends:
     raise ValueError(f"{args.referee_log}: no completed rounds")
 for round_id, stop in sorted(ends.items()):
     start = starts[round_id]
     matches = source.execute(
-        """select capture_id from events group by capture_id having min(timestamp_unix_ms)=?""",
-        (start,),
+        """select capture_id, min(timestamp_unix_ms) from events
+           group by capture_id having abs(min(timestamp_unix_ms)-?) <= ?""",
+        (start, BOUNDARY_SLACK_MS),
     ).fetchall()
     if len(matches) != 1 or not planets[round_id]:
         raise ValueError(f"round {round_id}: can't uniquely join capture and referee")
-    (capture,), = matches
-    joins.append((round_id, capture, start, stop))
+    (capture, observed_start), = matches
+    joins.append((round_id, capture, start, stop, observed_start - start))
 
 with args.out.open("xb"):
     pass
 with sqlite3.connect(args.out) as dest:
     source.backup(dest)
-    for round_id, capture, start, stop in joins:
+    for round_id, capture, start, stop, lag in joins:
         dest.execute(
             "insert into events values (?, -1, ?, null, 'inbound', 'planets', ?)",
             (capture, start, json.dumps({"direction": "inbound", "event": {
@@ -56,4 +60,4 @@ with sqlite3.connect(args.out) as dest:
             """delete from diagnostics where capture_id=? and kind='target_decision'
                and (timestamp_unix_ms < ? or timestamp_unix_ms >= ?)""", (capture, start, stop),
         )
-        print(f"round {round_id}, capture {capture}, {len(planets[round_id])} planets")
+        print(f"round {round_id}, capture {capture}, {len(planets[round_id])} planets, boundary {lag:+d} ms")
