@@ -458,6 +458,55 @@ rose from about 0.069 to 0.078–0.079. The comparison used release
 `devtool` SHA-256 prefixes `a66d48110d36` (old default) and
 `87b2ee04a73a` (unconditional opening priority).
 
+### Sustained opening field and yielded slices
+
+The first-useful-field time records the first publication under the
+threshold, even when later publications rise above it again.
+`devtool schedule --opening-quality` now also reports
+`sustained_field_threshold_ms`: the first publication from which every
+later one in the replay stays under the threshold. On capture 186 the
+unconditional rule crossed at about 193 ms but only stayed under from
+about 694 ms. The previous default stayed under from 198 ms. A guard-only
+and yield-only ablation (two paced runs each, `12ec97b` with the old
+config switches) traced the late field to the first-start guard: 695 ms
+with the guard, 193–196 ms without it.
+
+Until now, a slice that yielded to publish an opening birth still counted
+as one of the six slices owed for the path, and its unused evaluations
+were lost. In settled replay this caused the only quality difference
+of the opening rule. On capture 186 at path 32 it found 19 planets
+instead of 20, with explored RMSE 0.031 instead of 0.024. Yield alone
+produced the same loss. The yielded slice no longer counts. Settled
+beliefs then matched the previous default on captures 186 and 187 and
+synthetic maps 34021, 34023 and 35414 at path 32. The refund added 1,000–1,300 evaluations
+through 32 paths, except on capture 187, where the count was unchanged.
+
+Paced M4 release replay, 32 paths at 85 ms, six workers, four rotated
+repeats per arm, run alternately in one session. Sustained-threshold times are in ms:
+
+| Layout | Previous default | Unconditional rule | With slice refund |
+| --- | ---: | ---: | ---: |
+| Capture 186 | 198 | 693–694 | 700–703 |
+| Capture 187 | 445–449 | 446–450 | 441–450 |
+| Synthetic 34021 | 717–722 | 622–658 | 425–641 |
+| Synthetic 34023 | 887–2,068 | 919–2,066 | 919–934 |
+| Synthetic 35411 | 780–874 | 727 | 723–729 |
+| Synthetic 35414 | 1,044–1,049 | 900–901 | 723–724 |
+| Synthetic 35415 | 326–332 | 313–321 | 312–333 |
+
+Final path-32 recall with the refund matched or exceeded the unconditional
+rule's on 34023 and 35415. Elsewhere it was within the run-to-run spread.
+Median CPU per path and p90 publish lag were similar across arms. The refund
+does not address the guard's cost on capture 186. Removing the guard
+restored about 195 ms there but gave up most of the synthetic gains:
+35414 rose to about 1,020 ms, and 34021 and 35411 also got later.
+Later repeats of that comparison ran under unrelated
+machine load and were discarded. Running the full-row refit right after
+each yielded birth before the remaining slices made capture 186 and
+three synthetic maps later and was rejected. The open question is a guard
+bar between one nat and none that keeps the synthetic gains without
+the capture 186 delay.
+
 ## Dynamic launch cost and opponent pressure
 
 Run `python scripts/tournament/pressure_check.py GAMES` on the saved

@@ -851,6 +851,21 @@ fn the_slice_limit_gives_the_same_belief_whatever_the_load() {
     }
 }
 
+// An opening birth ends its slice early to publish, but the path still owes the same slices.
+#[test]
+fn an_opening_birth_published_early_does_not_spend_its_slice() {
+    let events = three_planet_events();
+    let (mut estimator, cancelled) = estimator();
+    estimator.settings.slice_ceiling = None;
+    estimator.settings.slice_evaluations = u64::MAX;
+    estimator.observe(&events[0], &cancelled);
+    let owed = estimator.slices_left;
+    assert!(estimator.search.theta.is_empty() && !estimator.search.idle());
+    assert!(estimator.step(&cancelled).is_some());
+    assert_eq!(estimator.search.theta.len(), 1);
+    assert_eq!(estimator.slices_left, owed);
+}
+
 // A pre-empted step does no work and spends no slice, so the work resumes exactly; a slice
 // pre-empted while it runs stops promptly, keeps its state and publishes nothing.
 #[test]

@@ -27,6 +27,15 @@ fn first_field_threshold(
         .find_map(|(time, error)| error.filter(|error| *error <= threshold).map(|_| time))
 }
 
+/// The publication from which the field stays within `threshold` for the rest of the replay.
+fn sustained_field_threshold(timeline: &[(f64, Option<f64>)], threshold: f64) -> Option<f64> {
+    let start = timeline
+        .iter()
+        .rposition(|(_, error)| error.is_none_or(|error| error > threshold))
+        .map_or(0, |last_miss| last_miss + 1);
+    timeline.get(start).map(|(time, _)| *time)
+}
+
 fn opening_quality(
     truth: PlanetMap,
     prefix: &[ShotObservation],
@@ -40,14 +49,13 @@ fn opening_quality(
     };
     let flat = rmse(vec![]);
     let threshold = flat.map(|error| error * 0.5);
-    let reached = threshold.and_then(|threshold| {
-        first_field_threshold(
-            publications
-                .iter()
-                .map(|(time, planets)| (*time, rmse(planets.clone()))),
-            threshold,
-        )
-    });
+    let timeline: Vec<_> = publications
+        .iter()
+        .map(|(time, planets)| (*time, rmse(planets.clone())))
+        .collect();
+    let reached =
+        threshold.and_then(|threshold| first_field_threshold(timeline.iter().copied(), threshold));
+    let sustained = threshold.and_then(|threshold| sustained_field_threshold(&timeline, threshold));
     let localized_six_ms = publications.iter().find_map(|(time, planets)| {
         let found = truth
             .planets
@@ -63,8 +71,9 @@ fn opening_quality(
         "explored_flat_rmse": flat,
         "explored_rmse_threshold": threshold,
         "first_field_threshold_ms": reached,
+        "sustained_field_threshold_ms": sustained,
         "first_six_localized_ms": localized_six_ms,
-        "final_explored_rmse": publications.last().and_then(|(_, planets)| rmse(planets.clone())),
+        "final_explored_rmse": timeline.last().and_then(|(_, error)| *error),
     })
 }
 
@@ -87,6 +96,22 @@ mod tests {
             Some(71.0)
         );
         assert_eq!(first_field_threshold([(70.0, Some(0.51))], 0.5), None);
+    }
+
+    #[test]
+    fn sustained_field_threshold_starts_after_the_last_miss() {
+        let timeline = [
+            (20.0, Some(0.4)),
+            (43.0, Some(0.6)),
+            (71.0, Some(0.5)),
+            (91.0, Some(0.1)),
+        ];
+        assert_eq!(sustained_field_threshold(&timeline, 0.5), Some(71.0));
+        assert_eq!(sustained_field_threshold(&timeline[..2], 0.5), None);
+        assert_eq!(
+            sustained_field_threshold(&[(5.0, None), (9.0, Some(0.1))], 0.5),
+            Some(9.0)
+        );
     }
 }
 
