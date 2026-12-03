@@ -517,12 +517,21 @@ pub(super) struct Search {
     seeded: bool,
     candidates: Vec<Candidate>,
     partials: Vec<Partial>,
+    /// During an opening birth, try the first ranked start before spending work on the rest.
+    opening_first_only: bool,
     /// A death trial (the two planets whose removal costs least chi2, refit jointly, kept when
     /// the evidence rises) follows every birth.
     deaths_due: bool,
     /// At the planet cap a death trial has run since the last path or adoption (a successful one
     /// frees a slot, so the next birth makes it a swap).
     cap_trial_done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SearchStep {
+    Unchanged,
+    Changed,
+    YieldedBirth,
 }
 
 impl Search {
@@ -544,6 +553,7 @@ impl Search {
     fn clear_pending(&mut self) {
         self.candidates.clear();
         self.partials.clear();
+        self.opening_first_only = false;
         self.seeded = false;
         self.deaths_due = false;
     }
@@ -618,8 +628,8 @@ impl Search {
     }
 
     /// One slice of birth work, until `slice.evaluations` are spent (checked between batches) or
-    /// `slice.deadline`. Returns whether the map changed.
-    pub(super) fn step(&mut self, slice: &Slice) -> bool {
+    /// `slice.deadline`. The opening pilot can return earlier to publish an accepted birth.
+    pub(super) fn step(&mut self, slice: &Slice) -> SearchStep {
         let world = WorldParameters::default();
         let (stats, cancelled) = (slice.stats, slice.cancelled);
         let first = stats.evaluations();
@@ -903,6 +913,8 @@ impl Search {
                 }
                 partials.truncate(slice.tuning.joint_refits);
                 self.partials = partials;
+                self.opening_first_only =
+                    self.partials.len() > 1 && self.paths.len() <= slice.tuning.opening_birth_paths;
                 if self.partials.is_empty() {
                     self.finish();
                     continue;
@@ -914,9 +926,12 @@ impl Search {
                 }
             }
             // Joint refits, resumed from where the last slice left them.
-            let todo: Vec<usize> = (0..self.partials.len())
-                .filter(|&i| !self.partials[i].done)
-                .collect();
+            let active = if self.opening_first_only {
+                1
+            } else {
+                self.partials.len()
+            };
+            let todo: Vec<usize> = (0..active).filter(|&i| !self.partials[i].done).collect();
             if !todo.is_empty() {
                 let part = if self.deaths_due {
                     Part::Deaths
@@ -958,10 +973,9 @@ impl Search {
                 }
                 continue;
             }
-            // Every joint refit has settled: adopt the best if it beats the map's evidence.
+            // The active refits have settled: adopt the best if it beats the map's evidence.
             let parent = mode_at(&joint, &self.theta).map_or(f64::NEG_INFINITY, |m| m.log_evidence);
-            let child = self
-                .partials
+            let child = self.partials[..active]
                 .iter()
                 .filter(|p| !any_overlap(&p.theta))
                 .filter(|p| {
@@ -972,6 +986,15 @@ impl Search {
                 })
                 .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, &p.theta)))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
+            if self.opening_first_only {
+                self.opening_first_only = false;
+                // Preserve the first fit. After a weak result the ordinary comparison includes
+                // it alongside its backups, which still have their original starts.
+                if !parent.is_finite() || child.is_none_or(|(evidence, _)| evidence - parent < 1.0)
+                {
+                    continue;
+                }
+            }
             let deaths = self.deaths_due;
             self.deaths_due = false;
             match child {
@@ -990,12 +1013,19 @@ impl Search {
                     changed = true;
                     self.partials.clear();
                     self.seeded = false;
+                    if !deaths && self.paths.len() <= slice.tuning.yield_opening_birth_paths {
+                        return SearchStep::YieldedBirth;
+                    }
                 }
                 _ if deaths => self.partials.clear(),
                 _ => self.finish(),
             }
         }
-        changed
+        if changed {
+            SearchStep::Changed
+        } else {
+            SearchStep::Unchanged
+        }
     }
 }
 
@@ -1268,5 +1298,71 @@ mod tests {
         assert_eq!(joint_probe_width(3, 5, 20), 5);
         assert_eq!(joint_probe_width(3, 8, 24), 6);
         assert_eq!(joint_probe_width(3, 3, 24), 0);
+    }
+
+    #[test]
+    fn opening_birth_tries_backup_if_first_joint_fit_fails_exact_check() {
+        let shots = shots();
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots[..2], Some(24));
+        let mut slice = slice(&cancelled, &stats, &noise, 300);
+        slice.max_planets = 2;
+        let mut search = Search::new();
+        search.add_path(&shots[0], &slice);
+        search.add_path(&shots[1], &slice);
+        let parent = [1200.0, 700.0, 30.0];
+        search.theta = vec![parent];
+        search.opening_first_only = true;
+        search.partials = vec![
+            Partial {
+                theta: vec![parent, parent],
+                from_contact: false,
+                done: true,
+                rounds: 1,
+            },
+            Partial {
+                theta: vec![parent, [500.0, 500.0, 30.0]],
+                from_contact: false,
+                done: false,
+                rounds: 0,
+            },
+        ];
+        assert_eq!(search.step(&slice), SearchStep::Changed);
+        assert_eq!(search.theta.len(), 2, "{:?}", search.theta);
+        assert!(distance(&search.theta[1], &[500.0, 500.0, 30.0]) < 2.0);
+    }
+
+    #[test]
+    fn opening_birth_can_publish_a_strong_first_fit_before_working_on_backups() {
+        let shots = shots();
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots[..1], Some(24));
+        for (opening_paths, expected) in [(0, SearchStep::Changed), (1, SearchStep::YieldedBirth)] {
+            let tuning = SearchTuning {
+                yield_opening_birth_paths: opening_paths,
+                ..SearchTuning::default()
+            };
+            let mut slice = slice(&cancelled, &stats, &noise, 1);
+            slice.tuning = &tuning;
+            let mut search = Search::new();
+            search.add_path(&shots[0], &slice);
+            search.opening_first_only = true;
+            search.partials = vec![
+                Partial {
+                    theta: vec![[500.0, 500.0, 30.0]],
+                    from_contact: false,
+                    done: true,
+                    rounds: 1,
+                },
+                Partial {
+                    theta: vec![[1800.0, 1000.0, 30.0]],
+                    from_contact: false,
+                    done: false,
+                    rounds: 0,
+                },
+            ];
+            assert_eq!(search.step(&slice), expected);
+            assert_eq!(search.theta, vec![[500.0, 500.0, 30.0]]);
+        }
     }
 }

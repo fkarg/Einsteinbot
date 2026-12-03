@@ -17,6 +17,11 @@ pub struct SearchTuning {
     pub max_candidates: usize,
     /// Best distinct candidates that go on to a joint refit.
     pub joint_refits: usize,
+    /// Pilot: new birth batches through this many observed paths fit the first start before
+    /// trying backups. Backups are needed when the first exact evidence gain is below one nat.
+    pub opening_birth_paths: usize,
+    /// Pilot: end the current slice after each accepted birth up through this path count.
+    pub yield_opening_birth_paths: usize,
     /// Pilot a short exact joint fit before choosing which birth candidates get full refinement.
     pub probe_joint_births: bool,
     /// Pilot coefficients for ranking the widened birth shortlist. None keeps alone-fit order.
@@ -43,6 +48,8 @@ impl Default for SearchTuning {
             max_seeds: search::MAX_SEEDS,
             max_candidates: search::MAX_CANDIDATES,
             joint_refits: search::JOINT_REFITS,
+            opening_birth_paths: 0,
+            yield_opening_birth_paths: 0,
             probe_joint_births: false,
             learned_birth_weights: None,
             trace_birth_labels: false,

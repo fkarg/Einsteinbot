@@ -59,6 +59,7 @@ fn opening_quality(
     json!({
         "coverage_paths": prefix.len(),
         "publications": publications.len(),
+        "first_planet_ms": publications.iter().find(|(_, planets)| !planets.is_empty()).map(|(time, _)| time),
         "explored_flat_rmse": flat,
         "explored_rmse_threshold": threshold,
         "first_field_threshold_ms": reached,

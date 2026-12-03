@@ -54,7 +54,7 @@ use crate::strategy::MapBelief;
 use audit::{Audit, Stage};
 use fit::{CONTACT_MATCH, Evidence, Fit, planet_at};
 use noise::{ModelError, Noise, TickMask};
-use search::{Search, Slice};
+use search::{Search, SearchStep, Slice};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -665,12 +665,16 @@ impl Estimator {
             let noise = self.noise();
             let slice = self.settings.slice(cancelled, preempt, &self.stats, &noise);
             let before = self.stats.evaluations();
-            let changed = self.search.step(&slice);
+            let result = self.search.step(&slice);
+            let changed = result != SearchStep::Unchanged;
             let spent = self.stats.evaluations() - before;
             let preempted = preempt.load(Ordering::Relaxed);
             self.limit = if self.search.idle() {
                 None
-            } else if spent >= self.settings.slice_evaluations || preempted {
+            } else if spent >= self.settings.slice_evaluations
+                || preempted
+                || result == SearchStep::YieldedBirth
+            {
                 Some(SearchLimit::WorkBudget)
             } else {
                 Some(SearchLimit::TimeBudget)

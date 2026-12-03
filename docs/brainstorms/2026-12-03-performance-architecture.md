@@ -319,3 +319,47 @@ a separate test.
 Run directory on Jolly is `~/nw-tournament/runs/energy-flight-20261203`.
 The detached session saves its source, binary hash, manifests, referee logs,
 per-game SQLite captures, `report.json`, and the repeat's `aa-report.json`.
+
+### Opening birth work and publication
+
+The first-start guard tries the highest-ranked joint candidate first for
+the first 12 paths. A valid candidate needs to beat its parent by at least
+one log-evidence unit to skip backups. Weaker evidence and rejected geometry
+fall back to the original shortlist. A separate setting yields the search
+slice after an accepted opening birth so that a new map can be published
+earlier. Exact acceptance still applies. Yield consumes the nominal slice.
+The next slice resumes other pending work, and the unused evaluation
+allowance is not rolled forward.
+
+Six settled development-profile layouts (captures 186 and 187, synthetic
+seeds 34012 and 34021–34023) saved 10.4–24.3% of evaluations through path 12
+with the first-start guard. Localized and spurious counts matched at path
+12 and explored-field error was nearly identical. At path 32, capture
+186's explored RMSE increased from 0.0242 to 0.0313, compared with 0.0430
+when always fitting only one start.
+
+In sequential M4 dev-profile paced replay, the guard alone changed median
+time to half-flat explored field RMSE by −4.2 ms at 85 ms between paths
+and −1.4 ms at 45 ms. Combining it with early publication changed
+the median by −26.3 ms across 12 pairs at 85 ms and −1.8 ms across six
+pairs at 45 ms. It reached the threshold sooner in 10/12 and 5/6 pairs
+respectively. Final localized recall varied in both directions. Yield alone
+took 720 ms against 295 ms for one capture 186 pair.
+
+The optimized-build check used captures 186 and 187 and synthetic maps
+34021 and 34023 on the M4, with the same six workers and 85 ms path cadence.
+Eight alternating pairs per arm gave a median first-useful-field change of
+−5.2 ms for the guard and −9.8 ms for the combination. Synthetic 34021
+accounted for both large wins (−229 and −161 ms with the combination).
+The four capture pairs ranged from −2 to +3 ms with the combination.
+It lost one localized planet at path 32 in three optimized pairs and
+matched in the other five. Median p90 publication lag rose by 1.0 ms and
+CPU per path fell by 1.2 ms. Neither change is ready to turn on by default.
+
+For settled work, use `devtool eval --mode estimator --world WORLD --paths 32 --checkpoints 8,12,16,32 --threads 4 --no-cache`.
+For paced publication, use `devtool schedule --world WORLD --paths 32 --period-ms 85 --threads 6 --opening-quality`.
+Repeat with `--config` containing
+`{"estimator":{"search":{"opening_birth_paths":12,"yield_opening_birth_paths":12}}}`,
+or enable only one setting. The scorer computes the field metrics after
+the replay. Development-profile logs are in `/tmp/einstein-opening-budget.XaSmd9`
+and `/tmp/einstein-opening-yield.xMhyAA`.
