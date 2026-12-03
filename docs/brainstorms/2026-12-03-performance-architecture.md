@@ -420,3 +420,109 @@ effects seen here. The small sample-only result is worth retesting with
 fresh seeds. The repeats do not establish an interaction between player
 count and opponent strength. They confirmed that the paired layout and seat
 checks hold across reruns.
+
+## Broader M4 opening replay
+
+The optimized M4 build ran the original search, the guarded first fit,
+and the guard plus early publication on four new captured layouts and
+eight synthetic maps. Use the first 32 paths at 85 ms intervals and six
+workers. Each layout ran twice with reversed order. The capture layouts
+are the baseline games for the four-player Savo and eight-player sample
+lobbies on Jolly seeds 41211 and 41237. The synthetic maps use seeds
+35411–35418. Elapsed time starts at the first finished path. The threshold
+and fixed 12-path explored area are the same as in the earlier pilot.
+
+| Group | Layouts | Guard median change to first useful field | Guard + publication median change | Combination earlier |
+| --- | ---: | ---: | ---: | ---: |
+| Captures | 4 | −6.8 ms | −6.8 ms | 7/8 repeats |
+| Synthetic | 8 | −2.3 ms | −20.0 ms | 16/16 repeats |
+| Combined | 12 | −3.2 ms | −15.7 ms | 23/24 repeats |
+
+The combined setting reached six localized planets 7.5 ms earlier at the
+median on captured games. Final recall in those eight pairs improved twice,
+matched five times, and worsened once. Median final captured field RMSE
+was effectively unchanged. Repeats share layouts, so the repeat win counts
+are descriptive. The combined setting is available for live comparisons via
+`--opening-birth-priority`. It applies a fixed rule for 12 paths and reads no
+weights. The results support an opt-in comparison of belief age and early
+shot outcomes. They do not measure a game-score gain.
+
+## Dynamic launch cost and opponent pressure
+
+Run `python scripts/tournament/pressure_check.py GAMES` on the saved
+energy-flight games and again with `--baseline-only`. For each distinct
+victim in a menu, take the longest recorded verified flight horizon.
+The bot snapshot supplies distance, round age and roster. The inbound
+protocol prefix supplies paid launch rates and recently reconstructed raw
+kills. The capability proxy excludes the focal bot and candidate victim.
+The referee supplies only the first future removal and round boundaries.
+An own or self kill ends observation of that life. Snapshots within 50 ms
+of a victim's death are skipped to avoid ambiguous ordering across clocks.
+
+A regularized exponential hazard estimates third-party removal over the
+observed at-risk exposure. Its loss uses exact observed exposure up to
+censoring. This is a cause-specific descriptive model under the historical
+policies. Own-shot censoring can be selective, and the proxy cannot recover
+what would have happened after a different shot. No same-round final K/D or
+opponent identities are model features.
+
+| Prior games | Target menus | External removals | Geometry and phase loss, by held-out seed | Add count | Add prior launch and kill rates |
+| --- | ---: | ---: | --- | --- | --- |
+| All four policies | 2,699 | 96 | 16.0 / 15.4 | 15.9 / 15.4 | 15.2 / 14.2 |
+| Default policy only | 676 | 19 | 11.8 / 16.3 | 11.9 / 16.3 | 28.6 / 15.8 |
+
+Loss is negative log likelihood per 100 rows, lower is better. Rates
+helped across both held-out seeds in the pooled policies but transferred
+poorly in one default-only fold. In the first 20 seconds the four-player
+and eight-player Savo rooms each had six observed third-party removals,
+while the sample-only rooms had none. Larger rooms alone supplied little
+predictive improvement. This favors testing observed attack pressure
+over scaling flight cost by player count alone. The older data are still
+too small to fit a live scale or an opponent-specific coefficient. An
+energy shadow price can use the bot's own reserve and expected income
+separately from estimated risk of losing a target while the shot is in
+flight. [Competing risks](https://doi.org/10.1080/01621459.1999.10474144)
+
+The design peer added explicit censoring checks and emphasized that race
+loss is only one part of shot value. We keep full-round score as the
+closed-loop primary outcome because energy, launch frequency, and the
+ability to choose different targets matter. Censored preemption and opening
+results explain its movement. OpenCode returned no review.
+
+For confirmation, compare the frozen dynamic rule with both default and a
+fixed weight matching its average, blocked on fresh seed and matched roster
+and seat. Randomize run order and repeat the default in a subset of blocks,
+including Savo. Combine the equally weighted roster contrasts within each
+seed before inference. Use a prespecified five-point-per-70-second minimum
+effect and one final paired interval and randomization test. Twelve pilot
+seeds can estimate paired variance without looking at policy effects for
+sizing. For scale, paired seed SD of 8 or 15 points gives roughly 21 or
+71 fresh confirmation seeds for 80% power at that minimum effect under a
+normal planning approximation. Two old seeds and one large repeat cannot
+estimate the sample size reliably. Choose a cap before confirmation and
+report the resulting uncertainty if the cap binds. Analyze count and
+opponent-strength interactions as secondary results. [Randomized blocks](https://www.itl.nist.gov/div898/handbook/pri/section3/pri332.htm) ·
+[Matched permutations](https://doi.org/10.2307/2347314)
+
+## Additional birth-ranker training
+
+The original 152-byte config is versioned as
+[birth-ranker-v1.json](../../scripts/neural/weights/birth-ranker-v1.json).
+It is separate from the rule behind `--opening-birth-priority`.
+[birth-ranker-v2.json](../../scripts/neural/weights/birth-ranker-v2.json)
+uses the same five inputs and training objective, with 291 teacher-labelled
+menus across 40 training layouts. The expansion used synthetic seeds
+54101–54130 in addition to the ten original layouts. Multiples of five used
+12 planets, seeds ending in remainder one used 36, and the rest used 24.
+Teacher collection replayed 20 paths per world using two workers on the
+M4 release build and the same exact joint-fit labels.
+
+The holdouts had 26 existing menus, 49 menus across the four new referee
+layouts, and 103 menus from twelve fresh synthetic seeds 54201–54212
+with the same planet-count assignment. All 178 menus had the same top
+candidate and same set of top-three candidates under the baseline and both
+learned versions. The baseline already selected an acceptable first fit
+in 159 of 163 menus where the teacher found a valid improvement. These
+weights are experimental checkpoints. The widened data support spending
+effort on compute allocation and teacher labels that distinguish backup
+value before training another ranker on the same features.
