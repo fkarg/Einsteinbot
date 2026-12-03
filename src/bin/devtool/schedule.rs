@@ -8,15 +8,92 @@
 use crate::config::Config;
 use crate::world;
 use einsteinbot::estimator::Estimator;
+use einsteinbot::field_score::score_field;
+use einsteinbot::map::PlanetMap;
+use einsteinbot::protocol::Planet;
+use einsteinbot::simulation::{ShotObservation, WorldParameters};
+use einsteinbot::strategy::MapBelief;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+fn first_field_threshold(
+    timeline: impl IntoIterator<Item = (f64, Option<f64>)>,
+    threshold: f64,
+) -> Option<f64> {
+    timeline
+        .into_iter()
+        .find_map(|(time, error)| error.filter(|error| *error <= threshold).map(|_| time))
+}
+
+fn opening_quality(
+    truth: PlanetMap,
+    prefix: &[ShotObservation],
+    publications: Vec<(f64, Vec<Planet>)>,
+) -> serde_json::Value {
+    let rmse = |planets| {
+        let belief = MapBelief::new(PlanetMap { planets }, None);
+        score_field(&truth, &belief, prefix, WorldParameters::default())?
+            .explored?
+            .vector_rmse
+    };
+    let flat = rmse(vec![]);
+    let threshold = flat.map(|error| error * 0.5);
+    let reached = threshold.and_then(|threshold| {
+        first_field_threshold(
+            publications
+                .iter()
+                .map(|(time, planets)| (*time, rmse(planets.clone()))),
+            threshold,
+        )
+    });
+    let localized_six_ms = publications.iter().find_map(|(time, planets)| {
+        let found = truth
+            .planets
+            .iter()
+            .filter(|t| planets.iter().any(|p| (p.x - t.x).hypot(p.y - t.y) <= 2.0))
+            .count();
+        (found >= 6).then_some(*time)
+    });
+    json!({
+        "coverage_paths": prefix.len(),
+        "publications": publications.len(),
+        "explored_flat_rmse": flat,
+        "explored_rmse_threshold": threshold,
+        "first_field_threshold_ms": reached,
+        "first_six_localized_ms": localized_six_ms,
+        "final_explored_rmse": publications.last().and_then(|(_, planets)| rmse(planets.clone())),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_field_threshold_crossing_uses_publication_time() {
+        assert_eq!(
+            first_field_threshold(
+                [
+                    (20.0, None),
+                    (43.0, Some(0.6)),
+                    (71.0, Some(0.5)),
+                    (91.0, Some(0.1))
+                ],
+                0.5
+            ),
+            Some(71.0)
+        );
+        assert_eq!(first_field_threshold([(70.0, Some(0.51))], 0.5), None);
+    }
+}
+
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut spec, mut config_path, mut db) =
         (String::new(), None, "einsteinbot.sqlite3".to_owned());
     let (mut paths, mut period_ms, mut threads) = (60usize, 1000u64, 0usize);
+    let mut score_opening = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -26,15 +103,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--paths" => paths = value()?.parse().map_err(|e| format!("{e}"))?,
             "--period-ms" => period_ms = value()?.parse().map_err(|e| format!("{e}"))?,
             "--threads" => threads = value()?.parse().map_err(|e| format!("{e}"))?,
+            "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag)."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing."
                 );
                 return Ok(());
             }
         }
     }
     let config = Config::load(config_path.as_deref())?;
+    if config.estimator.search.trace_birth_labels {
+        return Err("trace_birth_labels is for deterministic devtool eval runs".into());
+    }
     let world = world::load(&spec, paths, &db)?;
     let mut settings = config.estimator.clone();
     if threads > 0 {
@@ -73,6 +154,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     // Wall-clock times of completed full-row refits, for the gaps between them.
     let mut completions = Vec::new();
     let mut completed = 0;
+    let mut publications = Vec::new();
+    let mut record = |belief: Option<MapBelief>| {
+        if score_opening && let Some(belief) = belief {
+            publications.push((t0.elapsed().as_secs_f64() * 1e3, belief.map.planets));
+        }
+    };
     for (n, (_, obs)) in shots.iter().take(total).enumerate() {
         let arrival = t0 + period * n as u32;
         loop {
@@ -81,7 +168,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 break;
             }
             if estimator.search_pending() {
-                estimator.step_until(&never, &preempt);
+                record(estimator.step_until(&never, &preempt));
                 if estimator.polish_work().completed > completed {
                     completed = estimator.polish_work().completed;
                     completions.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -96,7 +183,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             velocity: obs.velocity,
             points: obs.points.clone(),
         };
-        estimator.observe(&event, &never);
+        record(estimator.observe(&event, &never));
         let lag = arrival.elapsed().as_secs_f64() * 1e3;
         lags.push(lag);
         let (k, hit) = recall(&estimator);
@@ -118,13 +205,25 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .copied()
     };
     let (k, hit) = recall(&estimator);
-    println!(
-        "{}",
-        json!({"world": world.id, "paths": total, "period_ms": period_ms, "worst_publish_lag_ms": q(1.0),
+    let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "worst_publish_lag_ms": q(1.0),
                "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
                "cpu_per_path_ms": cpu_per_path_ms, "polish": work,
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
-               "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()})
-    );
+               "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()});
+    if score_opening {
+        let prefix: Vec<_> = shots
+            .iter()
+            .take(total.min(12))
+            .map(|(_, observation)| (*observation).clone())
+            .collect();
+        summary["opening_quality"] = opening_quality(
+            PlanetMap {
+                planets: world.truth,
+            },
+            &prefix,
+            publications,
+        );
+    }
+    println!("{summary}");
     Ok(())
 }

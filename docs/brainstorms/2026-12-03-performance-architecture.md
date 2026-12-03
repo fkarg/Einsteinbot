@@ -1,0 +1,258 @@
+# Einsteinbot performance architecture
+
+The strongest learning candidates are shot confidence and early planet-hypothesis priority. Take measurements around the decision and publication boundaries so extra work competes fairly with the existing search. This review also found conventional opportunities in map waiting, the three-scalar noise fit, and long-history processing.
+
+## What we observed
+
+- On the M4, paced replay of the first 96 paths from two independent captures (186 and 187, six estimator workers) localized 16–17 of 24 planets at 85 ms between paths and 12–13 at 40 ms. Publication lag p90 at 85 ms was 35–36 ms. Search quality can fall under dense arrivals even when the estimator continues publishing efficiently. These are isolated dev-profile runs, one per map and pace.
+- The 1,103 mature decisions across captures 183, 185, 186, and 187 (older build `71fddf5`) recorded median pending-before-dispatch time of 506 ms, median search time of 131 ms, and aim queue delay of 3 ms at p95. The pending time includes several causes. Compare current staged waiting and belief age before attributing live latency to targeting kernels.
+- Across 1,086 distinct mature publications visible in the same captures, the reported noise phase was 34 ms median and 215 ms p95. Residual publication work was 34 ms median and 60 ms p95. Phase totals can include multiple path calls. Split the noise timer into mask, series preparation, and optimization when testing previous-fit initialization or a lower refresh cadence. [Noise fitter](../../src/estimator/noise.rs) · [Existing benchmarks](../benchmarks.md)
+
+## Experiment order
+
+1. **Hit confidence.** Export existing recorded candidate menus from causal dispatch snapshots. Score each candidate on the disclosed map against the same frozen roster and intended victim. Start with a logistic scorer and compare to the recorded pre-race geometric order on the same menu. Group captures by disclosed layout, measure within-menu oracle headroom and calibration, and keep energy and flight time visible. Prioritize a small neural scorer or path-support features if the initial comparison exposes useful signal.
+2. **Planet birth priority.** Compare alone-fit ordering with a short, exactly scored joint trial over a slightly larger distinct shortlist. Charge trial evaluations to the existing slice budget. Keep the existing Laplace evidence acceptance. Measure explored-field error, recovered and spurious planets, wall time, and work under the same budgets. A learned ranker can later predict which candidates deserve a joint trial. [Estimator search](../../src/estimator/search.rs) · [Learned warm starts](https://www.jmlr.org/beta/papers/v25/23-1174.html)
+3. **Bounded residual correction.** Compare a learned acceleration grid with the existing full smoother and an equally bounded conventional smoother. Target sparse maps and the publications immediately after planet additions or moves. Keep corrections paired with their input field. An earlier bounded smoother cut late median smoothing from 19 to 3.7 ms and preserved the selected shot in 14 cases. [Bounded smoothing screen](../benchmarks.md#long-round-compute)
+4. **Fallback targeting proposals.** Compare the existing search plus a neural shortlist with the same extra time spent on conventional proposals. The mature RK4 screen already found 133 of 137 selected shots in the first eight exact checks. Start with fallback or low-energy cases. [RK4 benchmark](../benchmarks.md#targeting) · [Targeting pilot](../superpowers/plans/2026-12-02-newtonwars-neural-pilot.md)
+
+Waiting and exploration are candidates for later closed-loop experiments. Past standalone probes produced more paths and fewer kills. Exact collision verification, protocol framing, map boundaries, and command budgets remain explicit. For tooling, replay deduplication scans earlier paths and the inspector rebuilds state from an event prefix on each snapshot. Hash indexing and replay checkpoints are conventional alternatives. These last two paths have yet to be timed.
+
+Use the existing degradation test to separate missing or misplaced planets, uncertain radius, and stale roster effects. Compare the same targeting implementation on the recorded belief and disclosed map with a fixed roster and compute budget. This isolates what further proposal, ranking, or estimator work could recover. [Degradation results](../estimator-experiments.md)
+
+## First experiment results
+
+**Shot confidence.** Train on captures 79, 82, 85, 87, 90, 94–98 and test on
+179, 183, 185–187. The exporter checks legal, affordable shots from the recorded
+online menu, in its original pre-race geometric order. It labels the first
+collision on the disclosed map with the roster frozen at dispatch. The
+disclosed layout hash prevents the same layout entering both splits. The labels
+measure snapshot accuracy. Respawns, moving targets, and firing feedback belong
+in a separate closed-loop test.
+
+| Measure on five held-out layouts | Recorded order | Logistic scorer |
+| --- | ---: | ---: |
+| Oracle-verified intended hits out of 1,111 decisions | 1,017 | 1,018 |
+| Total velocity cost | 17,148 | 18,378 |
+| Mean predicted flight ticks | 49.3 | 49.5 |
+
+The menu contained a valid hit in 1,048 decisions. Reranking gained five hits
+and lost four. Candidate-level Brier loss was 0.0570 on 4,741 held-out
+candidates, against 0.0914 for predicting the training hit rate everywhere.
+Leave the scorer offline. Before trying a larger model, test whether path-local
+support improves ranking at the same energy cost. Use held-out layouts again.
+
+Reproduce with `devtool aim-rank-data 179:0` for each game (the second
+argument optionally selects a capture database). Save each JSON result in a
+train or test directory and run
+`python scripts/neural/aim_rank.py TRAIN_DIR TEST_DIR > ranking.json` with
+NumPy installed. The report includes the weights and feature scaling.
+
+An exploratory rerun on the same held-out menus subtracted independent energy
+and predicted-flight costs from the hit probability:
+
+| Cost per unit of launch energy | Cost per flight tick | Intended hits | Energy | Mean predicted ticks |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.002 | 0 | 1,019 | 16,592 | 49.7 |
+| 0.005 | 0 | 1,016 | 14,440 | 52.5 |
+| 0.010 | 0 | 1,016 | 12,890 | 57.0 |
+| 0 | 0.002 | 1,017 | 18,096 | 48.5 |
+
+Use `--energy-penalty` and `--tick-penalty` to reproduce. The cheapest
+setting spent about 25% less than the recorded order with one fewer hit and
+7.7 more predicted ticks per shot. That makes separate launch-energy and
+flight-time weights worth testing in game. Use new layouts and measured
+launches and hits before selecting a weight. The sweep reused the test set
+after inspecting the original results.
+
+**Planet birth priority.** The opt-in probe tries one joint solver iteration
+over up to twice the usual shortlist. It charges the work to the slice and
+falls back to the original ranking when the trial cannot finish for the whole
+group. At 32 settled paths, with four workers on the M4 dev build:
+
+| Layout | Planets within two units | Explored RMSE, baseline → probe | Evaluations, baseline → probe |
+| --- | ---: | ---: | ---: |
+| Capture 186 | 16 → 16 | 0.0242 → 0.0440 | 13,330 → 13,510 |
+| Capture 187 | 11 → 11 | 0.1082 → 0.1082 | 4,418 → 4,326 |
+| Synthetic seed 27341 | 24 → 24 | 0.000978 → 0.000978 | 11,357 → 11,315 |
+
+Spurious counts were 1, 0, and 0 in both arms. One paced run per arm with
+six workers and 96 paths at 85 ms intervals yielded 21 → 21 and 22 → 20
+recovered planets on captures 186 and 187. Publication-lag p90 was about
+22–23 ms across those four runs. The timing sample is too small to infer a
+latency effect. Keep the probe off by default. This tested one joint step as a
+ranking signal for this shortlist and budget.
+
+To reproduce, use `devtool eval --world capture:186 --paths 32 --checkpoints 8,16,32 --threads 4 --mode estimator --no-cache`
+and `devtool schedule --world capture:186 --paths 96 --period-ms 85 --threads 6`.
+Use `capture:187` and, for settled replay, `synth:27341:24` as additional
+layouts. Repeat with `--config probe.json` containing
+`{"estimator":{"search":{"probe_joint_births":true}}}`.
+
+## Jolly tournament smoke run
+
+Run directory on Jolly is `~/nw-tournament/runs/options-smoke-20261203-f753158`.
+A detached tmux session of the same name builds and runs the tracked
+`f753158` source. The directory preserves the source, launcher, binary hash,
+per-block settings and seeds, referee logs, and per-variant SQLite captures.
+Check `runner.log`, `exit-status`, and `score/` for the outcome. Detached
+follow-up steps write `capture-check.log` for the referee comparison and
+`launch-costs.csv` for actual paid launches and energy by variant and round.
+
+The main league runs two blocks of two 90-second rounds with undisclosed
+planets and four pinned cores per heavy bot. Each lobby contains the four
+combinations of residual correction and bounty weighting, NewtonBot, and two
+upstream sample bots. Check complete joins, referee scores, and how closely
+captures track the referee before interpreting paired differences. This is a
+short screen after the runtime changes since the first pilot. Energy and
+flight-time weights remain open. The bounty switch changes the value of the
+target, independently of the energy required to launch.
+
+All four 90-second rounds completed. All seven bots were present throughout,
+the scoreboard agreed with the referee kill lines, and each Einsteinbot
+variant's capture reconstructed all 705 referee kills. NewtonBot led the first
+round and averaged 10.00 points/min. The updates since the first pilot make
+this lobby suitable for another screening run. The two pilots differ in
+round length, opponent mix, and bot builds.
+
+| Einsteinbot settings | Points/min | Kills/min | Paid launches | Energy spent |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 30.17 | 26.00 | 256 | 3,225 |
+| Bounty weight zero | 32.00 | 30.50 | 259 | 3,335 |
+| Residual correction off | 27.83 | 25.50 | 250 | 3,101 |
+| Both off | 26.50 | 24.00 | 230 | 3,080 |
+
+Bounty weight zero led with residual correction on. With correction off,
+bounty weighting had the better mean score. The sign change is a reason to
+keep the options crossed in a larger sample. Four rounds leave the individual
+paired differences unresolved. The smoke run supports retaining the current
+defaults while testing separate launch-energy and flight-time weights.
+
+## Follow-up experiments
+
+The firing policy reserves targets our own in-flight shots are predicted to
+hit. An earlier duplicate hit adds no benefit. Ordinary and prepared targeting
+already apply this rule. [Ordinary targeting](../../src/strategy.rs#L990) ·
+[Prepared targeting](../../src/strategy/prepared.rs#L53)
+
+### Confidence from the shot path
+
+Train on captures 79, 82, 85, 87, 90, 94, 95, 96 (7,970 candidate labels).
+Test on the four fresh E-full tournament layouts (256 menus, 1,099 candidates).
+Use the recorded belief to reconstruct the path. Measure clearance from its
+sampled segments to estimated planet surfaces, covered cells along the
+path, RMS residual correction where reconstructible, and whether the
+planet-only model hits the same victim. The correction is rebuilt from the
+recorded parameters and fitted prefix, using only observations before
+dispatch. Differences in offline deduplication can affect that reconstruction.
+The referee logged planets to three decimal places. They enter only the
+fixed-roster oracle labels.
+
+| Model on fresh layouts | Intended hits | Energy | Predicted ticks/shot | Brier loss |
+| --- | ---: | ---: | ---: | ---: |
+| Recorded menu order | 200 | 3,225 | 51.3 | |
+| Logistic, existing features | 203 | 3,262 | 50.7 | 0.0877 |
+| Logistic, with path features | 206 | 3,098 | 53.4 | 0.0357 |
+| 16-unit MLP, existing features | 204 | 3,193 | 50.7 | 0.0846 |
+| 16-unit MLP, with path features | 206 | 2,747 | 55.5 | 0.0324 |
+
+The oracle finds a hit in 213 menus. Both path models picked up five hits on
+the first layout and one on the second, with no losses. A control that
+shuffled each menu's path feature bundles before training and testing got 202
+hits with either model. A logistic ablation using only residual magnitude
+and planet-only agreement added to the existing features also got 206 hits
+(Brier 0.0421). Clearance alone got 202 and coverage alone 204. This points
+to residual disagreement as the first feature to price in runtime. The MLP
+used about 15% less energy than the recorded order and selected flights
+about four ticks longer. The game effect of that delay still needs a paired
+test. All training ran locally on CPU.
+
+For the fresh evaluation database, pass the saved E-full SQLite capture and
+server log to `scripts/neural/referee_oracle_copy.py CAPTURE REFEREE_LOG OUT`.
+The original is opened read-only. Export each joined round using
+`devtool aim-rank-data CAPTURE:0 --path-features OUT` and give the JSON
+`world` field a distinct run/block/capture identifier when combining blocks.
+Train with `python scripts/neural/aim_rank.py TRAIN TEST --path-features`.
+Add `--model mlp` for the one-hidden-layer PyTorch model. All four models use
+the same menu labels. The shuffle control permuted each menu's path bundles
+with a seeded PRNG (631).
+
+### Fractional launch velocity
+
+The reference server parses decimal velocity, stores and charges it as a
+double, and broadcasts it as a double. Capture 179 includes inbound launch
+velocities 14.95 and 15.05. The SDL HUD truncates displayed energy to an
+integer. Prepared Newton search computes a continuous launch vector and
+then quantizes speed for integer candidates. [Server parser](../../../NewtonWars/network.c#L711) ·
+[Launch and debit](../../../NewtonWars/simulation.c#L275) ·
+[Integer HUD](../../../NewtonWars/display.c#L168) ·
+[Prepared proposal](../../src/strategy/prepared.rs#L248)
+
+`devtool aim-fractional-data CAPTURE:MAP [DB]` compares adding integer
+offsets of ±1 with adding half-step offsets of ±0.5 around the first recorded
+legal shot. Both arms use the same angle offsets and number of trajectories.
+Verification uses the estimated planets without residual correction, so the
+experiment requires the seed to still verify. The disclosed map labels the
+winner after selection.
+
+| Layouts | Comparable menus | Seed hits | Integer probe hits | Half-step probe hits |
+| --- | ---: | ---: | ---: | ---: |
+| Five prior capture layouts | 935 / 1,111 | 920 | 917 | 915 |
+| Four fresh Jolly layouts | 183 / 256 | 176 | 176 | 174 |
+
+The two arms each used 9,677 extra trajectories across the nine maps.
+The integer and half-step simulations returned about 801,000 and 776,000
+ticks respectively. Half steps modestly reduced selected energy, by 43.5
+and 9 units on the two sets. The offsets cover different ranges at the same
+candidate count. This tests local perturbations and the geometric ranking,
+so the result leaves the value of a continuous Newton proposal unresolved.
+
+### Learned birth priority and opening wall time
+
+Label each of up to six starts on the same thinned observations with up to
+90 evaluations for an independent joint fit, followed by exact evidence and
+eligibility checks. Train a linear pairwise ranker on 57 menus from four
+captures and six synthetic maps. Its inputs are alone-fit rank, relative
+fit gap, radius, clearance, and source type. The test uses captures 186 and
+187 and synthetic seeds 34011–34013. On 26 held-out menus, both rankings put
+an acceptable candidate first in all 23 menus where the teacher found one.
+Both put a start within one log-evidence unit of the best in the top three
+on 22/23. Uniform random order would achieve 21 and 17.85 in expectation
+for the respective measures.
+
+A usable opening publication in this replay means the physical planet field
+reaches half the flat-map RMSE in the fixed area explored by the first
+12 paths. Score the publications after the timed replay. On the M4, in two
+85-ms paced trials per arm with six workers:
+
+| Layout | Baseline | Learned | One-step exact probe |
+| --- | ---: | ---: | ---: |
+| Capture 186 | 191–214 ms | 187–204 ms | 196–198 ms |
+| Capture 187 | 438–440 ms | 439–462 ms | 441–453 ms |
+| Synthetic 34012 | 1,036–1,465 ms | 1,141–1,295 ms | 1,290–1,988 ms |
+
+The three settled 32-path runs had identical metrics and evaluation counts
+with the learned and baseline orderings. Some paced trials overlapped
+capture export. An alternating recheck after export finished gave 190–199 ms
+learned versus 200 ms baseline on capture 186, and 943 ms versus 946–960 ms
+on the synthetic map. Final localized recall was lower in each recheck pair
+by one or two planets. These small first-crossing differences do not support
+switching the default ordering. Fitting only one birth candidate saved evaluations
+on all three layouts, improved the synthetic layout, and worsened explored
+RMSE on capture 186. The margin for learning appears greater in deciding
+when a backup fit is worth the compute. This field threshold is a proxy for
+targeting readiness. [Search imitation precedent](https://arxiv.org/abs/1906.01629) ·
+[Fixed-target benchmark methodology](https://arxiv.org/abs/1605.03560)
+
+Collect teacher output with `devtool eval --mode estimator --world WORLD --paths 20 --no-cache --config teacher.json`
+and `{"estimator":{"search":{"trace_birth_labels":true}}}`. Put stderr
+logs in separate train and test directories, and run
+`python scripts/neural/birth_ranking.py TRAIN TEST --config-out learned.json`.
+Compare `devtool schedule --world WORLD --paths 32 --period-ms 85 --threads 6 --opening-quality`
+with and without `--config learned.json`.
+
+The independent Claude check added the shuffled-feature control, random birth
+comparison, and reporting of simulated ticks alongside candidate counts. Its
+synthetic-only suggestion for the velocity pilot was based on the possibility
+that old menus cannot label new speeds. The Rust oracle can simulate those
+new candidates on the disclosed layouts, so we retained the recorded states.
+OpenCode returned an error without a review.

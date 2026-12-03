@@ -424,6 +424,58 @@ struct Partial {
     rounds: usize,
 }
 
+fn birth_features(candidate: &Candidate, theta: &[[f64; 3]], best: f64, rank: usize) -> [f64; 5] {
+    let clearance = theta.iter().fold(200.0_f64, |clearance, planet| {
+        clearance.min(distance(&candidate.theta, planet) - candidate.theta[2] - planet[2])
+    });
+    [
+        rank as f64,
+        ((candidate.chi2.unwrap() - best) / best.max(1.0)).ln_1p(),
+        candidate.theta[2],
+        clearance,
+        f64::from(u8::from(candidate.from_contact)),
+    ]
+}
+
+fn birth_labels(
+    teacher: &Fit,
+    partials: &[Partial],
+    base: &[[f64; 3]],
+    threads: usize,
+) -> Option<Vec<Option<f64>>> {
+    let budget = Budget {
+        evaluations: 90,
+        deadline: None,
+        threads: (threads / partials.len().max(1)).max(1),
+    };
+    let parent = mode_at(teacher, base)?.log_evidence;
+    Some(par_map(partials, threads, |partial| {
+        let (theta, _) = teacher.refine(&partial.theta, &budget)?;
+        if any_overlap(&theta)
+            || (partial.from_contact
+                && teacher.trajectory_chi2(&theta[..theta.len() - 1])
+                    - teacher.trajectory_chi2(&theta)
+                    < 1.0)
+        {
+            return None;
+        }
+        let gain = mode_at(teacher, &theta)?.log_evidence - parent;
+        (gain.is_finite() && gain > 0.0).then_some(gain)
+    }))
+}
+
+// Initial residual, Jacobian and one trial residual. refine_once then scores the best point.
+const JOINT_PROBE_EVALUATIONS: u64 = 3;
+
+fn joint_probe_width(joint_refits: usize, candidates: usize, remaining: u64) -> usize {
+    let width = candidates.min(joint_refits.saturating_mul(2));
+    if width > joint_refits && width as u64 <= remaining / (JOINT_PROBE_EVALUATIONS + 1) {
+        width
+    } else {
+        0
+    }
+}
+
 /// What a slice or a local refit may use.
 pub(super) struct Slice<'a> {
     /// Evaluations (checked between batches, so a slice may exceed it by one batch).
@@ -595,7 +647,7 @@ impl Search {
                 .with_contacts(&self.contacts)
                 .with_cut(slice.deadline, slice.preempt)
                 .with_stats(stats);
-            let left = slice.evaluations - (stats.evaluations() - first);
+            let mut left = slice.evaluations - (stats.evaluations() - first);
             if self.deaths_due && self.partials.is_empty() {
                 let chi2 = joint.chi2(&self.theta);
                 let mut weakest: Vec<(usize, f64)> = (0..self.theta.len())
@@ -736,9 +788,17 @@ impl Search {
                     .filter(|c| c.chi2.is_some_and(f64::is_finite))
                     .collect();
                 ranked.sort_by(|a, b| a.chi2.unwrap().total_cmp(&b.chi2.unwrap()));
+                let widen = slice.tuning.probe_joint_births
+                    || slice.tuning.learned_birth_weights.is_some()
+                    || slice.tuning.trace_birth_labels;
+                let shortlist_limit = if widen {
+                    slice.tuning.joint_refits.saturating_mul(2)
+                } else {
+                    slice.tuning.joint_refits
+                };
                 let mut distinct: Vec<&Candidate> = Vec::new();
                 for c in ranked {
-                    if distinct.len() < slice.tuning.joint_refits
+                    if distinct.len() < shortlist_limit
                         && !distinct.iter().any(|d| {
                             distance(&d.theta, &c.theta) < SAME_PLANET.0
                                 && (d.theta[2] - c.theta[2]).abs() < SAME_PLANET.1
@@ -747,8 +807,21 @@ impl Search {
                         distinct.push(c);
                     }
                 }
-                self.partials = distinct
-                    .into_iter()
+                let features = if distinct.len() > slice.tuning.joint_refits
+                    && (slice.tuning.trace_birth_labels
+                        || slice.tuning.learned_birth_weights.is_some())
+                {
+                    let best = distinct[0].chi2.unwrap();
+                    distinct
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, candidate)| birth_features(candidate, &self.theta, best, rank))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut partials: Vec<_> = distinct
+                    .iter()
                     .map(|c| {
                         let mut theta = self.theta.clone();
                         theta.push(c.theta);
@@ -760,8 +833,83 @@ impl Search {
                         }
                     })
                     .collect();
+                if slice.tuning.trace_birth_labels && !features.is_empty() {
+                    // This teacher runs only for deterministic label collection. No costs, points,
+                    // or outcomes flow into the real shortlist or search statistics.
+                    let teacher = Fit::new(&shots, world, cancelled, false, vec![])
+                        .with_contacts(&self.contacts);
+                    let labels = birth_labels(&teacher, &partials, &self.theta, slice.threads);
+                    eprintln!(
+                        "birth-labels {}",
+                        serde_json::json!({"features": features, "evidence_gain": labels})
+                    );
+                }
+                if let Some(weights) = slice.tuning.learned_birth_weights
+                    && !features.is_empty()
+                {
+                    let mut scored: Vec<_> = partials.into_iter().zip(features).collect();
+                    let score = |features: &[f64; 5]| {
+                        features
+                            .iter()
+                            .zip(weights)
+                            .map(|(x, w)| x * w)
+                            .sum::<f64>()
+                    };
+                    scored.sort_by(|(_, a), (_, b)| score(b).total_cmp(&score(a)));
+                    partials = scored.into_iter().map(|(partial, _)| partial).collect();
+                } else if slice.tuning.probe_joint_births {
+                    let available = slice
+                        .evaluations
+                        .saturating_sub(stats.evaluations() - first);
+                    let width =
+                        joint_probe_width(slice.tuning.joint_refits, partials.len(), available);
+                    if width > 0 && !slice.cut() {
+                        let budget = Budget {
+                            evaluations: JOINT_PROBE_EVALUATIONS,
+                            deadline: Some(slice.deadline),
+                            threads: (slice.threads / width).max(1),
+                        };
+                        let probes = stats.time(Part::BirthJoint, || {
+                            par_map(&partials, slice.threads, |partial| {
+                                if slice.cut() || cancelled.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                joint.refine_once(&partial.theta, &budget)
+                            })
+                        });
+                        // Keep the original ranking when the group was interrupted or incomplete.
+                        // Continue from the original starts so only the ordering changes.
+                        if !slice.cut()
+                            && !cancelled.load(Ordering::Relaxed)
+                            && probes.iter().all(|trial| {
+                                trial.as_ref().is_some_and(|fit| {
+                                    fit.chi2.is_finite() && !any_overlap(&fit.theta)
+                                })
+                            })
+                        {
+                            let mut scored: Vec<_> = partials.into_iter().zip(probes).collect();
+                            scored.sort_by(|(_, a), (_, b)| {
+                                a.as_ref()
+                                    .unwrap()
+                                    .chi2
+                                    .total_cmp(&b.as_ref().unwrap().chi2)
+                            });
+                            partials = scored.into_iter().map(|(partial, _)| partial).collect();
+                        }
+                        left = slice
+                            .evaluations
+                            .saturating_sub(stats.evaluations() - first);
+                    }
+                }
+                partials.truncate(slice.tuning.joint_refits);
+                self.partials = partials;
                 if self.partials.is_empty() {
                     self.finish();
+                    continue;
+                }
+                if slice.tuning.probe_joint_births
+                    && (left == 0 || slice.cut() || cancelled.load(Ordering::Relaxed))
+                {
                     continue;
                 }
             }
@@ -1112,5 +1260,13 @@ mod tests {
         limited.max_planets = 0;
         capped.step(&limited);
         assert!(capped.idle() && capped.theta.is_empty());
+    }
+
+    #[test]
+    fn short_joint_screen_falls_back_if_it_cannot_check_the_whole_menu() {
+        assert_eq!(joint_probe_width(3, 5, 19), 0);
+        assert_eq!(joint_probe_width(3, 5, 20), 5);
+        assert_eq!(joint_probe_width(3, 8, 24), 6);
+        assert_eq!(joint_probe_width(3, 3, 24), 0);
     }
 }
