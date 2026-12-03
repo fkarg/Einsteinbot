@@ -256,3 +256,66 @@ synthetic-only suggestion for the velocity pilot was based on the possibility
 that old menus cannot label new speeds. The Rust oracle can simulate those
 new candidates on the disclosed layouts, so we retained the recorded states.
 OpenCode returned an error without a review.
+
+## Joint certainty, energy and flight-time sweep
+
+The offline experiment reranks the same candidates by estimated hit probability
+minus independently weighted launch energy and predicted flight ticks.
+`scripts/neural/aim_tradeoffs.py TRAIN TEST --model mlp` (or `logistic`)
+evaluates a 5 × 5 grid, saves layout-level results, and identifies settings
+that are not beaten on all three observed outcomes. These are exploratory
+comparisons on the four previously scored Jolly layouts.
+
+| Selection | Intended hits | Energy | Predicted ticks/shot |
+| --- | ---: | ---: | ---: |
+| Recorded menu order | 200 | 3,225 | 51.3 |
+| MLP probability alone | 206 | 2,747 | 55.5 |
+| MLP with 0.001 energy and 0.001 tick penalties | 206 | 3,073 | 50.8 |
+| MLP with 0.002 energy and 0.001 tick penalties | 206 | 2,793 | 52.5 |
+| MLP with 0.002 energy and 0.002 tick penalties | 206 | 3,084 | 50.6 |
+
+The reported tick cost is over all selected candidates, from the recorded
+prediction. The game experiment reports flight ticks on credited kills and
+whole-game scores separately. Probability alone preferred substantially slower
+shots. Combined penalties can retain the six additional oracle hits with flight
+time near the geometric baseline, at a smaller energy saving.
+
+### Closed-loop first-round screen
+
+Run `scripts/tournament/energy_sweep.py --bin-dir BIN --out GAMES` on Jolly.
+It uses one focal Einsteinbot per game, crossed launch cost of 0 or 2 ticks
+per energy unit and flight cost of 1× or 2×, and distinct four- and eight-player
+rosters with one sample bot either retained or replaced by Savo. Each cell has
+two seeds, and each variant gets a fresh server's first round. This avoids
+later maps diverging because shots and respawns advance the server RNG.
+The scorer verifies the referee's planet list and player seats before pairing.
+The focal policy reranks shots that the existing candidate search verifies.
+The flight-time and offset score plus existing simulation checks supply the
+live hit proxy. The offline probability model was evaluated separately.
+
+Use the saved score (points/min on the equal-length rounds) to compare
+policies. Keep actual paid launches, energy, matched credited-hit ticks,
+first kill, and first 20-second kills, deaths, and energy reports as
+diagnostics. Hit ticks are only observed for shots credited with a hit,
+and the shots selected can use different targets. Model opponent identity as
+an assigned change in this pilot. Same-round final K/D depends on the
+treatment. In later prediction tests, use prior or lagged kills and deaths
+per exposure separately, shrink them to a lobby baseline, and test whether
+they add predictive value above distance and geometry. Death rate could
+inform target survival, while kill rate could inform how valuable the target
+is to remove. A high-skill opponent can also reduce the focal bot's available
+energy by suppressing early kills and refunds. [Randomized blocks](https://www.itl.nist.gov/div898/handbook/pri/section3/pri332.htm) ·
+[Common random numbers](https://doi.org/10.1287/mnsc.38.6.884) ·
+[Kills, deaths and exposure in TrueSkill 2](https://www.microsoft.com/en-us/research/wp-content/uploads/2018/03/trueskill2.pdf#page=16)
+
+The independent Claude check added an identical-policy repeat across the four
+rosters on seed 41211. The rerun estimates divergence between repeated games
+with paired initial conditions. OpenCode returned an error. Bounty stays at 1
+during this experiment. In the previous four-round test removing it with
+residual correction on gained 1.83 points/min (paired interval −1.50 to +4.33);
+with correction off the sign reversed. An intermediate bounty weight is
+a separate test.
+
+Run directory on Jolly is `~/nw-tournament/runs/energy-flight-20261203`.
+The detached session saves its source, binary hash, manifests, referee logs,
+per-game SQLite captures, `report.json`, and the repeat's `aa-report.json`.

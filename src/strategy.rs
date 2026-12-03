@@ -688,8 +688,12 @@ pub struct TargetingSettings {
     /// replays lost 16 true hits (5 held out) when kills more than 100 ticks away no longer did.
     pub doom_threshold: f64,
     /// Kills a unit of energy gained is worth when ranking hits (the killer gains half the
-    /// victim's energy); 0 ranks hits by flight and offset only.
+    /// victim's energy). Zero disables this reward.
     pub energy_value: f64,
+    /// Flight ticks added to the ranking score per unit of launch energy (speed).
+    pub velocity_cost_ticks: f64,
+    /// Multiplier for flight time in the ranking score, separate from impact offset.
+    pub flight_cost_scale: f64,
     /// Weight of the victim's inferred bounty (extra score points) when ranking hits; 0 off.
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
@@ -709,6 +713,8 @@ impl Default for TargetingSettings {
             coverage_penalty: 40.0,
             doom_threshold: 0.04,
             energy_value: 0.0,
+            velocity_cost_ticks: 0.0,
+            flight_cost_scale: 1.0,
             bounty_value: 1.0,
             residual_correction: true,
         }
@@ -1143,7 +1149,6 @@ impl TargetingPolicy {
         let impact_ms = |choice: &ShotChoice, now_ms: i64| {
             now_ms as f64 + FIRE_LATENCY_MS + choice.flight_ticks as f64 * ms_per_tick
         };
-        let values = (self.settings.energy_value, self.settings.bounty_value);
         let rank_hits = |pool: &[ShotChoice], decision: &mut Decision| {
             let mut hits = pool
                 .iter()
@@ -1161,7 +1166,7 @@ impl TargetingPolicy {
             for hit in &mut hits {
                 hit.victim_bounty = state.player_bounty(hit.predicted_victim.unwrap());
             }
-            hits.sort_by(|left, right| compare_hit_quality(left, right, values));
+            hits.sort_by(|left, right| compare_hit_quality(left, right, &self.settings));
             decision.candidates = pool.len();
             decision.hits = hits.len();
             // Race other players for targets that our in-flight shots do not already cover.
@@ -1183,7 +1188,7 @@ impl TargetingPolicy {
                     .map(|hit| {
                         let victim = hit.predicted_victim.unwrap();
                         let impact = impact_ms(hit, now_ms);
-                        hit_summary(hit, victim, values, &kills, Some(impact))
+                        hit_summary(hit, victim, &self.settings, &kills, Some(impact))
                     })
                     .collect();
                 if skipped == hits.len() {
@@ -1415,9 +1420,13 @@ impl TargetingPolicy {
             decision.hits += 1;
             refined.reason = ShotReason::Hit;
             refined.contact_before_target = contact_for(&refined);
-            decision
-                .top_hits
-                .push(hit_summary(&refined, victim, values, &kills, deadline));
+            decision.top_hits.push(hit_summary(
+                &refined,
+                victim,
+                &self.settings,
+                &kills,
+                deadline,
+            ));
             Some(refined)
         };
         if seed.velocity >= fractional::MIN_SPEED
@@ -1562,26 +1571,34 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
 /// far more often than central but long ones (capture 55: 5 of 7 under 30 ticks, 1 of 32 over
 /// 100): flight time, with the impact offset as a small penalty. The score reads as
 /// -HIT_TICKS_PER_EFOLD * ln(hit chance), so a kill worth (1 + energy_value * gain) kills (the
-/// killer gains half the victim's energy) earns HIT_TICKS_PER_EFOLD * ln(that); likewise a
-/// kill worth (1 + bounty_value * bounty) points. `values` is (energy_value, bounty_value).
-fn hit_score(choice: &ShotChoice, (energy_value, bounty_value): (f64, f64)) -> f64 {
+/// killer gains half the victim's energy) earns HIT_TICKS_PER_EFOLD * ln(that), as does a
+/// kill worth (1 + bounty_value * bounty) points. Flight time and launch energy each have a
+/// separate weight, leaving the impact and reward terms in the same units.
+fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
     let gain = choice.victim_energy.unwrap_or(SPAWN_ENERGY) / 2.0;
     let bounty = f64::from(choice.victim_bounty.unwrap_or(0));
-    choice.flight_ticks as f64 + MISS_DISTANCE_TICKS * choice.miss_distance
-        - HIT_TICKS_PER_EFOLD * ((energy_value * gain).ln_1p() + (bounty_value * bounty).ln_1p())
+    settings.flight_cost_scale * choice.flight_ticks as f64
+        + MISS_DISTANCE_TICKS * choice.miss_distance
+        + settings.velocity_cost_ticks * f64::from(choice.velocity)
+        - HIT_TICKS_PER_EFOLD
+            * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
 }
 
-/// Rank by `hit_score`; save energy only on equal scores.
-fn compare_hit_quality(left: &ShotChoice, right: &ShotChoice, values: (f64, f64)) -> Ordering {
-    hit_score(left, values)
-        .total_cmp(&hit_score(right, values))
+/// Rank by `hit_score`, using lower launch energy to break ties.
+fn compare_hit_quality(
+    left: &ShotChoice,
+    right: &ShotChoice,
+    settings: &TargetingSettings,
+) -> Ordering {
+    hit_score(left, settings)
+        .total_cmp(&hit_score(right, settings))
         .then_with(|| left.velocity.cmp(&right.velocity))
 }
 
 fn hit_summary(
     hit: &ShotChoice,
     victim: u32,
-    values: (f64, f64),
+    settings: &TargetingSettings,
     kills: &[PredictedKill],
     deadline: Option<f64>,
 ) -> HitSummary {
@@ -1591,7 +1608,7 @@ fn hit_summary(
         victim,
         flight_ticks: hit.flight_ticks,
         miss_distance: hit.miss_distance,
-        score: hit_score(hit, values),
+        score: hit_score(hit, settings),
         victim_doom: hit.victim_doom,
         victim_energy: hit.victim_energy,
         victim_bounty: hit.victim_bounty,
@@ -1975,6 +1992,7 @@ mod tests {
 
     #[test]
     fn hit_ranking_prefers_short_flights_over_central_long_ones() {
+        let settings = TargetingSettings::default();
         let central_long = ShotChoice {
             flight_ticks: 120,
             miss_distance: 0.0,
@@ -1988,7 +2006,7 @@ mod tests {
             ..test_choice()
         };
         assert_eq!(
-            compare_hit_quality(&grazing_short, &central_long, (0.0, 0.0)),
+            compare_hit_quality(&grazing_short, &central_long, &settings),
             Ordering::Less
         );
 
@@ -1998,7 +2016,7 @@ mod tests {
             ..grazing_short
         };
         assert_eq!(
-            compare_hit_quality(&central_short, &grazing_short, (0.0, 0.0)),
+            compare_hit_quality(&central_short, &grazing_short, &settings),
             Ordering::Less
         );
         assert_eq!(
@@ -2008,7 +2026,7 @@ mod tests {
                     ..central_short
                 },
                 &central_short,
-                (0.0, 0.0)
+                &settings,
             ),
             Ordering::Less
         );

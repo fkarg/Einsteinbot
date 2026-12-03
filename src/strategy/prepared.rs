@@ -58,7 +58,6 @@ impl VerifiedRoutes {
 
     fn ranked_hits(&self, state: &BotState, energy: f64, now_ms: i64) -> Vec<ShotChoice> {
         let ms_per_tick = 1000.0 / state.step_rate();
-        let values = (self.settings.energy_value, self.settings.bounty_value);
         let mut hits = self
             .hits
             .iter()
@@ -76,7 +75,7 @@ impl VerifiedRoutes {
             hit.victim_bounty = state.player_bounty(victim);
             hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
         }
-        hits.sort_by(|a, b| compare_hit_quality(a, b, values));
+        hits.sort_by(|a, b| compare_hit_quality(a, b, &self.settings));
         hits
     }
 
@@ -87,17 +86,17 @@ impl VerifiedRoutes {
         now_ms: i64,
         agrees: impl Fn(ShotChoice) -> Option<bool>,
     ) {
-        let values = (self.settings.energy_value, self.settings.bounty_value);
         let mut safe = self
             .ranked_hits(state, energy, now_ms)
             .into_iter()
             .filter(|c| c.victim_doom.unwrap() < self.settings.doom_threshold);
         let Some(best) = safe.next() else { return };
-        let quality_limit = hit_score(&best, values) + RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS;
+        let quality_limit =
+            hit_score(&best, &self.settings) + RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS;
         let mut nearby = safe
             .filter(|hit| {
                 hit.predicted_victim == best.predicted_victim
-                    && hit_score(hit, values) <= quality_limit
+                    && hit_score(hit, &self.settings) <= quality_limit
             })
             .take(RESIDUAL_AGREEMENT_CHECKS - 1)
             .peekable();
@@ -122,7 +121,6 @@ impl VerifiedRoutes {
             return decision;
         }
         let ms_per_tick = 1000.0 / state.step_rate();
-        let values = (self.settings.energy_value, self.settings.bounty_value);
         decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         decision.own_doom = state
             .own_id
@@ -148,7 +146,7 @@ impl VerifiedRoutes {
             .map(|c| {
                 let victim = c.predicted_victim.unwrap();
                 let deadline = race_deadline(*c, now_ms, ms_per_tick);
-                hit_summary(c, victim, values, &self.kills, Some(deadline))
+                hit_summary(c, victim, &self.settings, &self.kills, Some(deadline))
             })
             .collect();
         let mut safe = hits
@@ -156,11 +154,12 @@ impl VerifiedRoutes {
             .copied()
             .filter(|c| c.victim_doom.unwrap() < self.settings.doom_threshold);
         if let Some(mut shot) = safe.next() {
-            let quality_limit = hit_score(&shot, values) + RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS;
+            let quality_limit =
+                hit_score(&shot, &self.settings) + RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS;
             if self.residual_agreement(shot) == Some(false)
                 && let Some(candidate) = safe.find(|&candidate| {
                     candidate.predicted_victim == shot.predicted_victim
-                        && hit_score(&candidate, values) <= quality_limit
+                        && hit_score(&candidate, &self.settings) <= quality_limit
                         && self.residual_agreement(candidate) == Some(true)
                 })
             {
@@ -691,6 +690,41 @@ fn corrected_velocity(
 mod tests {
     use super::*;
     use crate::protocol::ServerEvent;
+
+    #[test]
+    fn launch_energy_weight_trades_flight_ticks_for_a_cheaper_verified_hit() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        let target = Point { x: 304.0, y: 100.0 };
+        state.set_player_position(2, target.clone());
+        let routes = [12, 7].map(|velocity| PreparedRoute {
+            velocity,
+            angle: 0.0,
+            victim: 2,
+            position: target.clone(),
+        });
+        for (settings, expected_velocity) in [
+            ("{}", 12),
+            (r#"{"velocity_cost_ticks":4.0}"#, 7),
+            (r#"{"velocity_cost_ticks":4.0,"flight_cost_scale":4.0}"#, 12),
+        ] {
+            let policy = TargetingPolicy::new(serde_json::from_str(settings).unwrap());
+            let ordinary = policy.choose(&state, 12.0).unwrap();
+            let prepared = policy
+                .verify_routes(&state, 12.0, &routes, None)
+                .unwrap()
+                .choose(&state, 12.0, 0)
+                .choice
+                .unwrap();
+            for shot in [ordinary, prepared] {
+                assert_eq!(
+                    (shot.predicted_victim, shot.velocity),
+                    (Some(2), expected_velocity)
+                );
+            }
+        }
+    }
 
     #[test]
     fn prepared_endpoint_agrees_with_server_steps_through_a_fast_near_pass() {
