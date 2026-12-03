@@ -21,8 +21,6 @@ pub struct AppConfig {
     /// Use the experimental fitted-path tiers for targeting's map wait.
     pub staged_map_wait: bool,
     pub precompute_targets: bool,
-    /// Try the first opening birth before backups and publish accepted births sooner.
-    pub opening_birth_priority: bool,
     pub clients: usize,
     pub db_path: PathBuf,
     /// The known total planet count of the server's maps (its `planets` setting, 1-64), used as
@@ -55,7 +53,6 @@ struct CliOptions {
     oracle_map_for_policy: Option<bool>,
     staged_map_wait: Option<bool>,
     precompute_targets: Option<bool>,
-    opening_birth_priority: Option<bool>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -77,7 +74,6 @@ struct FileOptions {
     oracle_map_for_policy: Option<bool>,
     staged_map_wait: Option<bool>,
     precompute_targets: Option<bool>,
-    opening_birth_priority: Option<bool>,
     clients: Option<usize>,
     db_path: Option<PathBuf>,
     planets: Option<usize>,
@@ -98,7 +94,6 @@ struct EnvOptions {
     oracle_map_for_policy: Option<String>,
     staged_map_wait: Option<String>,
     precompute_targets: Option<String>,
-    opening_birth_priority: Option<String>,
     clients: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
@@ -152,7 +147,6 @@ impl EnvOptions {
             oracle_map_for_policy: get("EINSTEINBOT_ORACLE_MAP"),
             staged_map_wait: get("EINSTEINBOT_STAGED_MAP_WAIT"),
             precompute_targets: get("EINSTEINBOT_PRECOMPUTE_TARGETS"),
-            opening_birth_priority: get("EINSTEINBOT_OPENING_BIRTH_PRIORITY"),
             clients: get("EINSTEINBOT_CLIENTS"),
             db_path: get("EINSTEINBOT_DB_PATH").map(PathBuf::from),
             planets: get("EINSTEINBOT_PLANETS"),
@@ -288,13 +282,6 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         } else {
             file.precompute_targets.unwrap_or(false)
         },
-        opening_birth_priority: if let Some(value) = cli.opening_birth_priority {
-            value
-        } else if let Some(value) = env.opening_birth_priority {
-            parse_bool(&value, "EINSTEINBOT_OPENING_BIRTH_PRIORITY")?
-        } else {
-            file.opening_birth_priority.unwrap_or(false)
-        },
         clients,
         db_path: cli
             .db_path
@@ -359,8 +346,6 @@ where
             "--no-precompute-targets" => options.precompute_targets = Some(false),
             "--staged-map-wait" => options.staged_map_wait = Some(true),
             "--no-staged-map-wait" => options.staged_map_wait = Some(false),
-            "--opening-birth-priority" => options.opening_birth_priority = Some(true),
-            "--no-opening-birth-priority" => options.opening_birth_priority = Some(false),
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
             "--planets" => options.planets = Some(value(&mut args, &arg)?),
             "--learn-planets" => options.learn_planets = Some(true),
@@ -436,8 +421,6 @@ fn help_text() -> &'static str {
        --no-precompute-targets  Use only ordinary trajectory search\n\
        --staged-map-wait   Experimentally shorten targeting waits as paths are fitted\n\
        --no-staged-map-wait  Use the standard targeting wait (default)\n\
-       --opening-birth-priority  Prioritize first fits and publish opening births sooner (default off)\n\
-       --no-opening-birth-priority  Use the standard birth search\n\
        --clients N         Run N local bot connections (default: 1, max: 16)\n\
        --db-path PATH      SQLite file (default: einsteinbot.sqlite3)\n\
        --planets N         Known planet count of the server's maps (fixed; default: estimated)\n\
@@ -448,49 +431,12 @@ fn help_text() -> &'static str {
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _STAGED_MAP_WAIT, _PRECOMPUTE_TARGETS, _OPENING_BIRTH_PRIORITY, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _STAGED_MAP_WAIT, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn opening_birth_priority_is_opt_in_and_the_cli_can_disable_it() {
-        let ParsedCli::Options(cli) =
-            parse_args(["--opening-birth-priority"].map(str::to_owned)).unwrap()
-        else {
-            panic!("expected parsed options");
-        };
-        assert!(
-            resolve(cli, EnvOptions::default(), FileOptions::default())
-                .unwrap()
-                .opening_birth_priority
-        );
-        assert!(
-            !resolve(
-                CliOptions::default(),
-                EnvOptions::default(),
-                FileOptions::default()
-            )
-            .unwrap()
-            .opening_birth_priority
-        );
-        let ParsedCli::Options(cli) =
-            parse_args(["--no-opening-birth-priority"].map(str::to_owned)).unwrap()
-        else {
-            panic!("expected parsed options");
-        };
-        let env = EnvOptions {
-            opening_birth_priority: Some("true".to_owned()),
-            ..EnvOptions::default()
-        };
-        assert!(
-            !resolve(cli, env, FileOptions::default())
-                .unwrap()
-                .opening_birth_priority
-        );
-    }
 
     #[test]
     fn command_line_values_override_environment_and_config() {

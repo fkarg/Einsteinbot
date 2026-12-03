@@ -7,7 +7,7 @@ use self::routes::{RoutePool, RouteSearch};
 use self::wake::TargetWake;
 use crate::config::AppConfig;
 use crate::dummy::commands_for_energy;
-use crate::estimator::{SearchTuning, Settings, UpdateReport};
+use crate::estimator::{Settings, UpdateReport};
 use crate::event_store::{CaptureMetadata, ClosedCapture, EventLog};
 use crate::game_stats::{self, Activity, SessionTally};
 use crate::in_flight::FlightPaths;
@@ -85,10 +85,6 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     let console = Console::spawn()?;
     let aiming = config.targeting && !config.dummy;
     let estimating = aiming && !config.oracle_map_for_policy;
-    let opening_paths = if config.opening_birth_priority { 12 } else { 0 };
-    if estimating && config.opening_birth_priority {
-        eprintln!("Opening birth priority enabled for the first {opening_paths} paths.");
-    }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let (target_workers, estimator_workers) =
         live_compute_workers(cores, config.clients, estimating);
@@ -119,11 +115,6 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
             learn_planets: config.learn_planets,
             carry_planets: config.carry_planets,
             threads: estimator_workers,
-            search: SearchTuning {
-                opening_birth_paths: opening_paths,
-                yield_opening_birth_paths: opening_paths,
-                ..SearchTuning::default()
-            },
             ..Settings::default()
         },
         target_boost,
@@ -2725,7 +2716,6 @@ mod tests {
         let config = AppConfig {
             staged_map_wait: false,
             precompute_targets: false,
-            opening_birth_priority: false,
             host: "127.0.0.1".to_owned(),
             port: 3490,
             name: "Einstein".to_owned(),

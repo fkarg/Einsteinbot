@@ -42,6 +42,7 @@ Targeting adds a residual correction learned from observed paths to the fitted g
 Disclosed-map replays score fitted maps and candidate shots against the true planets. Live rounds also include player movement, competing shots, and command timing.
 
 - **Planet discovery.** In the P13 replay of capture 55’s first map, all 24 planets were within 2 units after 128 paths, with no spurious planets. The prior estimator found 16 within 2 units after all 545 paths under the same arrival pacing. Across the wider held-out set, P13 cut spurious estimates from 7 to 2 at 60 paths, with a recall dip at 16–32 paths. [Estimator results](docs/benchmarks.md#estimator-planets-found) · [Real-time replay](docs/benchmarks.md#estimator-keeping-up-in-real-time)
+- **Opening birth priority.** In an optimized M4 replay at 85 ms per path, the first useful field estimate arrived a median **6.8 ms earlier** across four distinct recorded maps and **20 ms earlier** across eight synthetic maps, with two repeats per layout. The threshold is half the flat-map error in explored space. The captured median final field error was effectively unchanged. [Build, workloads, and limitations](docs/brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
 
 ### Targeting
 

@@ -354,11 +354,11 @@ accounted for both large wins (−229 and −161 ms with the combination).
 The four capture pairs ranged from −2 to +3 ms with the combination.
 It lost one localized planet at path 32 in three optimized pairs and
 matched in the other five. Median p90 publication lag rose by 1.0 ms and
-CPU per path fell by 1.2 ms. Neither change is ready to turn on by default.
+CPU per path fell by 1.2 ms. That small panel left both changes experimental.
 
 For settled work, use `devtool eval --mode estimator --world WORLD --paths 32 --checkpoints 8,12,16,32 --threads 4 --no-cache`.
 For paced publication, use `devtool schedule --world WORLD --paths 32 --period-ms 85 --threads 6 --opening-quality`.
-Repeat with `--config` containing
+To reproduce the earlier ablation, build `devtool` from `12ec97b` and repeat with `--config` containing
 `{"estimator":{"search":{"opening_birth_paths":12,"yield_opening_birth_paths":12}}}`,
 or enable only one setting. The scorer computes the field metrics after
 the replay. Development-profile logs are in `/tmp/einstein-opening-budget.XaSmd9`
@@ -442,10 +442,21 @@ The combined setting reached six localized planets 7.5 ms earlier at the
 median on captured games. Final recall in those eight pairs improved twice,
 matched five times, and worsened once. Median final captured field RMSE
 was effectively unchanged. Repeats share layouts, so the repeat win counts
-are descriptive. The combined setting is available for live comparisons via
-`--opening-birth-priority`. It applies a fixed rule for 12 paths and reads no
-weights. The results support an opt-in comparison of belief age and early
-shot outcomes. They do not measure a game-score gain.
+are descriptive. The combined setting is now the sole opening behavior.
+It applies a fixed rule for 12 paths and reads no weights. The replay times
+field publication and scores the published belief. Game-score impact remains
+unmeasured.
+
+After making it unconditional, an optimized M4 recheck used two alternating
+pairs each on the first-seed four-player Savo map, second-seed eight-player
+sample map, and synthetic 35414. It kept the 32-path, 85 ms, six-worker
+setup. The first useful field was about 0–3 ms earlier on the Savo map,
+55 ms earlier on the sample map, and 149–150 ms earlier on the synthetic
+map. Final recall matched or improved on both captures. On the synthetic
+map it fell from 18 to 16 planets in both runs and final explored RMSE
+rose from about 0.069 to 0.078–0.079. The comparison used release
+`devtool` SHA-256 prefixes `a66d48110d36` (old default) and
+`87b2ee04a73a` (unconditional opening priority).
 
 ## Dynamic launch cost and opponent pressure
 
@@ -508,7 +519,7 @@ opponent-strength interactions as secondary results. [Randomized blocks](https:/
 
 The original 152-byte config is versioned as
 [birth-ranker-v1.json](../../scripts/neural/weights/birth-ranker-v1.json).
-It is separate from the rule behind `--opening-birth-priority`.
+The default opening rule runs independently of the learned weights.
 [birth-ranker-v2.json](../../scripts/neural/weights/birth-ranker-v2.json)
 uses the same five inputs and training objective, with 291 teacher-labelled
 menus across 40 training layouts. The expansion used synthetic seeds

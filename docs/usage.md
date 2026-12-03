@@ -106,7 +106,6 @@ cargo run -- --config einsteinbot.toml
 | oracle map | `--oracle-map`, `--no-oracle-map` | `EINSTEINBOT_ORACLE_MAP` | off |
 | staged map wait | `--staged-map-wait`, `--no-staged-map-wait` | `EINSTEINBOT_STAGED_MAP_WAIT` | off |
 | prepare targets before energy arrives | `--precompute-targets`, `--no-precompute-targets` | `EINSTEINBOT_PRECOMPUTE_TARGETS` | off |
-| prioritize opening planet fits | `--opening-birth-priority`, `--no-opening-birth-priority` | `EINSTEINBOT_OPENING_BIRTH_PRIORITY` | off |
 | clients | `--clients N` | `EINSTEINBOT_CLIENTS` | 1 |
 | planet count | `--planets N` | `EINSTEINBOT_PLANETS` | estimated |
 | learn planet count | `--learn-planets` | `EINSTEINBOT_LEARN_PLANETS` | off |
@@ -117,7 +116,7 @@ cargo run -- --config einsteinbot.toml
 
 For example, `record = false`, `EINSTEINBOT_RECORD=false` or `--no-record` all disable recording; `dummy = true`, `EINSTEINBOT_DUMMY=true` or `--dummy` all enable dummy shots.
 
-`--opening-birth-priority` enables the first-start guard and early publication for the first 12 completed paths in each map. A strong exact birth fit can skip its backups, and the estimator ends the current slice after accepting a birth. This setting uses the existing evidence check and needs no model file. [M4 replay results](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
+During the first 12 completed paths in each map, a strong exact planet fit can skip its backup fits, and each accepted planet birth ends the current search slice for earlier publication. The estimator uses the existing evidence check and needs no model file. [M4 replay results](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
 
 ## Planet count
 
