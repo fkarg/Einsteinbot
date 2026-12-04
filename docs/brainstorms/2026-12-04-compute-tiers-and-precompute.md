@@ -47,6 +47,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - D8 (user, 2026-12-04, on P6): the local server is pinned to 60 steps/s; the live server may lack that fix and runs on a Raspberry Pi, so the step clock must adapt to an unknown, possibly irregular step rate. Firing control may sleep until discrete wakeups: approaching energy levels (early enough to pre-target), a number of events, target respawns that bring new options to weigh against the others, or a timeout. Losing energy to a pending shot whose target dies is acceptable if earlier firing nets more hits; the user expects up to ~0.5 s earlier firing on average. Kinks are to be measured, not asked.
 
+- D9 (user, 2026-12-04): pre-arm one tick early, also live (LAN, network latency under about 4 ms); it keeps our open decision window small. P6 builds the E2/E3 learnings into code: exact 1000/60 ms clock where the server is pinned, re-anchoring on every energy reply and own ShotBegin elsewhere, a ledger that repeats the server's double arithmetic from a reply's exact value, polls after own kills and otherwise sparse. P6 logs fire lateness per shot so a missed tick shows up.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
