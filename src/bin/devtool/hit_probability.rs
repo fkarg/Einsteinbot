@@ -360,7 +360,11 @@ pub(super) fn sample(
     let nominal = fly(menu, menu.map, menu.correction, candidate, &none, true)
         .ok_or(Unavailable::NominalPath)?;
     let nominal_hit = hits(&nominal);
-    let points: Vec<Vec2> = nominal
+    // The path the perturbations follow ends at the victim (as in P5): what lies beyond cannot
+    // change a hit, and it would change the moved planets and the process length.
+    let stopping = fly(menu, menu.map, menu.correction, candidate, &none, false)
+        .ok_or(Unavailable::NominalPath)?;
+    let points: Vec<Vec2> = stopping
         .points
         .iter()
         .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
