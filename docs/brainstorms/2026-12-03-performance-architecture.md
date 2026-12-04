@@ -507,6 +507,84 @@ three synthetic maps later and was rejected. The open question is a guard
 bar between one nat and none that keeps the synthetic gains without
 the capture 186 delay.
 
+### Deferred opening backups
+
+Not adopted. The code is on branch `worktree-agent-a4c9c0085ebc8a364` (`e00e348`).
+
+Decision D1 kept the early publication of the first-ranked birth and
+used later slices to finish the backups it skipped. A finished backup
+replaces the map when its evidence beats the map's on the current rows,
+and the switch is published like a birth. The design choices are:
+
+- The backups run before the death trial of the birth, so the trial
+  tests whichever map wins. No seeding or new birth starts meanwhile.
+- New paths reset the backups' rounds, as for any partial. The decision
+  scores the backups and the map on the rows of that slice.
+- Backups still pending when the 12-path window ends are finished and
+  compared. Nothing new is deferred after the window.
+- An audit adoption or `finish` drops them with the rest of the pending
+  work. No other birth or death can run while they are pending.
+
+The first version kept every backup. A deterministic count on the settled
+replay showed 158 first-ranked opening births across the 12 layouts below,
+of which 79 were later replaced by a backup. A backup can be another
+planet that coexists with the birth, so a switch may remove one real
+planet to add another. The count did not record how often that happened.
+The second version (`near`) keeps only backups
+whose planet overlaps the one born. The others are dropped and can return
+as ordinary births on top of the new map.
+
+Paced replay used release `devtool`: the base at `0251797` (SHA-256 prefix
+`b1febeec13e6`), all backups (`62430aa5c825`), overlapping backups
+(`0ad9319e38ab`), and an optional arm that fits only the runner-up with
+the first start before publishing (`cfdf225f93f0`). Each run used 32 paths at
+85 ms intervals with six workers. Arm order was rotated per layout and repeat,
+and every block waited for a one-minute load under 4. Session 1 ran in Low
+Power Mode, four repeats per arm. One synthetic 34023 block had p90 lag of
+168–241 ms in all arms and was discarded. Low Power Mode was then turned off.
+Session 3 ran three repeats per arm at full power. Session 2 repeated the
+same arms, and session 3 reproduced its results within a few ms.
+Sustained-threshold medians in ms:
+
+| Layout | S1 base | S1 all backups | S1 runner-up | S3 base | S3 all backups | S3 overlapping |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Capture 186 | 708 | 708 | 713 | 701 | 700 | 699 |
+| Capture 187 | 454 | 450 | 452 | 447 | 444 | 445 |
+| Synthetic 34021 | 657 | 684 | 536 | 459 | 582 | 377 |
+| Synthetic 34023 | 925 | 863 | 998 | 737 | 734 | 733 |
+| Synthetic 35411 | 726 | 804 | 742 | 660 | 670 | 653 |
+| Synthetic 35412 | 396 | 479 | 410 | 373 | 362 | 361 |
+| Synthetic 35413 | 587 | 684 | 626 | 540 | 552 | 545 |
+| Synthetic 35414 | 724 | 1,009 | 1,019 | 711 | 980 | 978 |
+| Synthetic 35415 | 318 | 332 | 321 | 293 | 300 | 296 |
+| Synthetic 35416 | 607 | 665 | 638 | 570 | 590 | 588 |
+| Synthetic 35417 | 841 | 943 | 926 | 804 | 782 | 782 |
+| Synthetic 35418 | 800 | 804 | 806 | 791 | 790 | 790 |
+| Median change vs base | | +43 | +15 | | +3 | −1 |
+
+First-threshold times equalled sustained times except for 34023 with
+overlapping backups, which first crossed at 572 ms. Panel medians of final
+recall, explored RMSE, CPU per path and p90 lag stayed within the run spread.
+In session 1, all backups improved final explored RMSE on 35415 (0.129 to
+0.038) and 35417. They worsened it on 35413 and 35414.
+
+Settled `devtool eval` with four threads and no cache matched the base
+at path 12 on every layout. The one exception was 34023 with overlapping
+backups: 15 planets and recall 14 instead of 14 and 13, and explored RMSE
+0.104 instead of 0.135. Median evaluations through 12 paths rose from 5,001
+to 5,929 with all backups and to 5,470 with overlapping backups. At path
+32, 35412 improved from recall 21 with one spurious planet to 24 without
+one. Capture 186 got worse: explored RMSE rose from 0.024 to 0.031 with all
+backups and to 0.043 with overlapping backups.
+
+Neither version fixes capture 186. Every arm that does extra joint-fit
+work before the next birth gives back the guard's gain on 35414, about
+270 ms. Overlapping backups win on 34021 and roughly break even elsewhere.
+At full power the panel median is flat and the sum over layouts is later.
+The 35414 loss is inferred to come from the backup refits delaying the next
+birth; no trace confirmed it. The panel has 12 layouts and no game-score
+measurement.
+
 ## Dynamic launch cost and opponent pressure
 
 Run `python scripts/tournament/pressure_check.py GAMES` on the saved
