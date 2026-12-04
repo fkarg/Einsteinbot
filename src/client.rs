@@ -48,10 +48,11 @@ const HELD_MAX_AGE: Duration = Duration::from_secs(1);
 const PREPARED_HELD_MAX_AGE: Duration = Duration::from_millis(150);
 /// Experimental (P6 A/B): ticks a shot arrives before its first affordable step, 1 or 2 (D9).
 const ARM_LEAD_ENV: &str = "EINSTEINBOT_ARM_LEAD_TICKS";
-/// `1` centres chosen predicted hits (P8 game A/B), `0` does not; unset keeps the settings file.
+/// `0` turns off centring of chosen predicted hits (P8, on by default), `1` forces it on; unset
+/// keeps the settings file.
 const CENTRE_HITS_ENV: &str = "EINSTEINBOT_CENTRE_HITS";
-/// Experimental (P9 A/B): `1` forecasts other players' in-flight shots in ordinary targeting,
-/// `0` (default) only our own.
+/// `0` forecasts only our own in-flight shots in ordinary targeting; `1` (P9, the default)
+/// also other players'. Unset keeps the settings file.
 const OPPONENT_FORECAST_ENV: &str = "EINSTEINBOT_OPPONENT_FORECAST";
 
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;

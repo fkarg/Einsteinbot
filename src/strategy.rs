@@ -757,8 +757,7 @@ pub struct TargetingSettings {
     pub centre_hits: bool,
     /// Also forecast other players' in-flight shots in ordinary targeting (P9, experiment
     /// switch `EINSTEINBOT_OPPONENT_FORECAST`): doomed-target skips and victim energy at impact.
-    /// Off forecasts only our own shots. Omitted from JSON when off, so config hashes stay put.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Off forecasts only our own shots.
     pub opponent_forecast: bool,
 }
 
@@ -776,8 +775,8 @@ impl Default for TargetingSettings {
             flight_cost_scale: 1.0,
             bounty_value: 1.0,
             residual_correction: true,
-            centre_hits: false,
-            opponent_forecast: false,
+            centre_hits: true,
+            opponent_forecast: true,
         }
     }
 }
@@ -2036,9 +2035,11 @@ mod tests {
                 mass: 10_000.0,
             }],
         };
-        // Serial policy so the test-only thread-local counters see the entire decision.
+        // Serial policy so the test-only thread-local counters see the entire decision. The
+        // budget covers the search; centring the chosen hit (P8) adds its own checks.
         let policy = TargetingPolicy::new(TargetingSettings {
             max_simulation_ticks: 32,
+            centre_hits: false,
             ..TargetingSettings::default()
         });
         let energy = 14.0;
@@ -2505,8 +2506,11 @@ mod tests {
 
     #[test]
     fn bounded_parallel_targeting_preserves_the_serial_decision() {
+        // Centring and opponent forecasts record wall times, which differ between runs.
         let settings = TargetingSettings {
             information_threshold: 5.0,
+            centre_hits: false,
+            opponent_forecast: false,
             ..TargetingSettings::default()
         };
         let mut state = two_target_state();
@@ -2912,9 +2916,16 @@ mod tests {
         assert!(policy.choose(&state, 8.0).is_some());
     }
 
+    fn own_only_policy() -> TargetingPolicy {
+        TargetingPolicy::new(TargetingSettings {
+            opponent_forecast: false,
+            ..TargetingSettings::default()
+        })
+    }
+
     #[test]
-    fn policy_does_not_change_targets_based_on_another_players_projectile() {
-        let policy = TargetingPolicy::default();
+    fn own_only_forecasts_ignore_another_players_projectile() {
+        let policy = own_only_policy();
         let mut state = flat_field_state();
         state.observe_at(
             &ServerEvent::PlayerPosition {
@@ -2967,7 +2978,7 @@ mod tests {
             assert!(json.get(key).is_some(), "{key}");
         }
         // The switch off keeps the own-only forecast.
-        let plain = TargetingPolicy::default().decide(&state, 8.0);
+        let plain = own_only_policy().decide(&state, 8.0);
         assert_eq!(plain.choice.unwrap().predicted_victim, Some(2));
         assert_eq!(plain.opponent_forecast, None);
 
@@ -2997,7 +3008,7 @@ mod tests {
         assert_eq!((kill.shooter, kill.victim), (2, 9));
         assert!(forecast.energy_gains > 0);
         let gained = decision.choice.unwrap();
-        let plain = TargetingPolicy::default().choose(&state, 8.0).unwrap();
+        let plain = own_only_policy().choose(&state, 8.0).unwrap();
         assert_eq!(gained.predicted_victim, Some(2));
         assert_eq!(plain.predicted_victim, Some(2));
         let half = state.player_energy(9, kill.impact_ms as i64).unwrap() / 2.0;
