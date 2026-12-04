@@ -139,7 +139,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P5 | Offline calibration of sampled P(hit) | tooling landed `634d4a0`, `52a6c56`. Failed alone (Brier 0.0614 vs MLP 0.0324, 4 test layouts); signal is mostly residual-correction magnitude; live covariance `not_computed` on ~85% of decisions. Not integrated |
 | RJ | Re-judge the opening rule (guard, yield, refund) on the 40-layout panel with the P4 protocol | running |
 | COV | Read-only: why live covariance is missing | reported 2026-12-04: each path update publishes without covariance and replaces the polished belief (4,963 of 5,012 missing cases); presence 64% under 50 paths, 6% at 50–800, ~0 at 800+; strongly tied to quiet time. Polish slowness under live contention unverified. Options: carry the last polished covariance forward with staleness fields, rebuild on demand (54/124 ms), keep the last polished belief alongside, scale `POLISH_STARVED_PATHS` with path rate (live 12.5–21 paths/s vs 9 assumed). Deferred until P5b shows whether uncertainty earns a place in ranking. Also: 2,640 of 3,291 mature decisions hit the 500 ms map-wait fallback with paths queued (forwarded to P6) |
-| P5b | Posterior model-error variance from the residual smoother, larger held-out panel | running (worktree) |
+| P5b | Posterior model-error variance from the residual smoother, larger held-out panel; D10 spread and aim for the middle | reported 2026-12-04, see "P5b posterior variance results": sampled P̂ fails alone (best 0.085 vs MLP 0.0449, 21 layouts); MLP + logit P̂ (posterior only) −0.0007 [−0.0014, −0.0002] with hits +4 [−1, +9], group chosen after a partial look, so unconfirmed; spread ranks true error (ρ 0.73–0.79) but is heavy-tailed; spread centring equals geometric centring. Not integrated |
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | I6 | Read-only: tick-precise firing (D3) | reported 2026-12-04: death drops a pending shot and a new angle or `v` replaces it, so early arming risks only the shot; energy replies pin the step index exactly; step 16.67 ms local and remote; today's lateness inferred at 0.5–1 s for low-energy waits |
 | E1–E3, L4 | Firing experiments (scripts `/tmp/einstein-e1/`) | reported 2026-12-04, see below |
@@ -182,6 +182,7 @@ Live check (2026-12-04, local server, 150 s each, release, `--precompute-targets
 - 2026-12-04 Round 1, Codex `gpt-6.2-sol`, design mode (OpenCode failed again). Impact: Q1 added a distinction (deciding on predicted energy vs sending on it; a sent shot cannot be cancelled), adopted. Q2 matched B. Q3 added that the fast path must be tied to the exact outgoing control (fractional adjustments need exact verification), adopted. Q4 dissent: geometry trigger on active paths plus maximum age and coalescing, vs session's planet-set change plus timer. Q5 dissent: robustness score over a panel of belief perturbations, vs session's keep-offset-for-now. Five falsifications named.
 - 2026-12-04 Q6 (firing structure), Codex `gpt-6.2-sol` (OpenCode failed). Session view before the peer: build A now behind B's interface (I6's suggestion). Peer: B inside the session loop with A's step clock first; rescoring driven by a named list of relevant events and deadlines rather than every wake. Impact: changed the plan to B-in-loop, which also matches the user's D3 wording, so Q6 is resolved by D3 and not asked. Added verifications: the exact-threshold case (energy reached by the end-of-step increment fires at step N+1), deadline-aware wake (a 20 ms timer can miss a tick), and early arming vs fire-time checks (a move after arming does not disarm; re-send or validate close to send). Four falsifications named.
 - 2026-12-04 P5 results, Codex `gpt-6.2-sol`, premise mode (OpenCode failed). Agreed with not integrating the sampled probability on its own. Added verifications, all run: configuration chosen on training layouts only, a `residual_rms`-only control, energy-matched hits. It also noted that fired-only live labels cannot rank alternatives. Five falsifications named.
+- 2026-12-04 P5b results, Codex `gpt-6.2-sol`, premise mode (OpenCode failed). Agreed: not integrating; MLP as benchmark. Added verifications, all run: per-layout effects and leaving out the two large layouts, overlap of the shots centring gains or loses, provenance of menu angles. Its point that the posterior-only gain is exposed to the partial look is recorded as unconfirmed. Its alternative explanation for the residual signal (a proxy for hard routes rather than local amplitude) is not ruled out. Six falsifications named.
 
 ## P5 calibration results
 
@@ -274,4 +275,143 @@ Offline only (D7). Live targeting is unchanged. Tooling: commit `569c6af` on bra
 - Radii are clamped, and 14 of 255 candidates on b00-2 moved an `AtBound` planet.
 - Live labels exist only for fired choices.
 - Cost was measured on a loaded machine.
+
+## P5b posterior variance results
+
+Offline only (D7, D10). Live targeting and ranking are unchanged. Tooling is in commits `b5c5ac8`, `741e232` and `519a80e` on branch `worktree-agent-ad6fd143d16f452d1`.
+
+**Setup.**
+- Posterior variance: the residual smoother (RTS) now also returns the smoothed variance of the model-error process at each observed row. A unit test checks it against dense Gaussian conditioning and checks that the published mean is bit-identical. Off the paths, `ResidualPosterior` conditions on the nearest observed cell only: relative variance `1 − ρ(d)²(1 − u_row)`, times the prior sd `Noise::shape`. It is built offline (`estimator::residual_posterior`); the live build is unchanged.
+- Sources for the sampler's per-tick process sd:
+  - `posterior` (new);
+  - `correction` (P5);
+  - the fog pull;
+  - the prior shape.
+
+  The fog pull can also be added in quadrature, as the term for what we don't know (D10 point 1). The Laplace Σ draw is optional, as in P5.
+- Flights now pass through the victim. A sample hits when its closest approach is within the player radius, which is the same outcome as the flight that stops there. Perturbations still follow the stopping nominal path. The counts reproduce P5's exactly (b00-2, all candidates). The closest approach also gives a signed miss offset per sample.
+- Spread (D10 point 2): the sd of sampled positions at the nominal closest-approach tick, along and across the path. It is compared with the true-map flight's error at that tick, from oracle replay of the true map against the belief.
+- Centring (D10 point 3):
+  - The angle changes by −(mean sampled offset) / (d offset / d angle), with ±0.15° probes. The change is capped at 0.55° and rounded to millidegrees; speed 3 is left alone.
+  - `checked` keeps the new angle only if it still hits on the believed map, as the live fractional refinement does.
+  - Geometric centring on the nominal path is the control.
+  - Ranking by mass on the victim uses the passed fraction times the normal mass within radius 4, with the offset sd scaled on training.
+- N = 128 and 14 configs. Platt scaling and the config choice (leave-one-layout-out Brier) use the 8 training layouts only. Layout bootstrap uses 4,000 draws. `scripts/paired_compare.py` is not on main.
+- Commands:
+  - `devtool aim-rank-data CAPTURE:0 --path-features --hit-probability NAME=SIGMA,UNSEEN[,SOURCE[,FOG]]... --samples 128 DB`
+  - `python scripts/neural/aim_posterior.py TRAIN TEST`
+- Working data is in `/tmp/einstein-p5b/`: `tools/export.sh`, `panel/` and `report.json`.
+
+**Layouts.**
+- Train: the 8 P5 layouts, captures 79, 82, 85, 87, 90, 94, 95 and 96 (7,970 candidates).
+- Test: 21 layouts, 24,886 candidates, 5,991 menus, 5,139 of them with an oracle hit.
+  - The 4 jolly E-full layouts from P5.
+  - 12 local captures with disclosed planets and recorded menus: 80, 81, 83, 84, 86, 88, 89, 91, 92, 93, 97 and 98. Captures 97 and 98 are large, with 4,958 and 4,156 candidates.
+  - 5 remote captures: 179, 183, 185, 186 and 187. Capture 180 repeats 179's layout and is counted once.
+- Excluded:
+  - capture 99, with 14 candidates;
+  - captures 100–178 and 188–200, which disclose no planets;
+  - captures before 79, which have no recorded menus.
+- Synthetic worlds were not needed. Only captures have recorded menus and beliefs, and these give 5 times the P5 panel.
+
+**Calibration (test, pooled; uncertainty term 0.139).**
+
+| Method | Brier | Reliability | Resolution | Hits by P | Energy | Hits at MLP energy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MLP, path features | 0.0449 | 0.0005 | 0.094 | 5,005 | 72,127 | 5,005 |
+| Logistic, path features | 0.0465 | 0.0005 | 0.093 | 5,001 | 81,042 | 5,001 |
+| Recorded order | | | | 4,945 | 82,626 | |
+| `residual_rms` only | 0.0690 | 0.0060 | 0.076 | 4,895 | 69,422 | 4,895 |
+| log posterior sd RMS only | 0.0926 | 0.0026 | 0.048 | 4,900 | 70,150 | 4,900 |
+| P̂ Σ + correction ×0.25 (LOLO choice overall) | 0.0776 | 0.0109 | 0.072 | 4,977 | 82,383 | 4,953 |
+| P̂ posterior ×0.5 | 0.0850 | 0.0023 | 0.056 | 4,968 | 82,509 | 4,884 |
+| P̂ posterior ×0.1 (LOLO choice, posterior alone) | 0.0898 | 0.0032 | 0.052 | 4,956 | 82,583 | 4,827 |
+| P̂ Σ + posterior ×0.1 (LOLO choice among posterior configs) | 0.1008 | 0.0073 | 0.046 | 4,933 | 82,332 | 4,865 |
+| P̂ Σ + posterior ×0.25 + fog ×0.1 | 0.1059 | 0.0040 | 0.036 | 4,945 | 82,328 | 4,903 |
+| P̂ Σ only | 0.1141 | 0.0108 | 0.036 | 4,926 | 82,264 | 4,845 |
+| MLP + logit P̂ posterior ×0.1 | 0.0442 | 0.0008 | 0.096 | 5,010 | 74,089 | 5,009 |
+| MLP + logit P̂ Σ + posterior ×0.1 | 0.0451 | 0.0016 | 0.095 | 5,006 | 72,716 | 5,007 |
+| MLP + logit P̂ correction | 0.0453 | 0.0024 | 0.096 | 5,013 | 69,969 | 5,013 |
+
+- Every P̂ on its own is worse than the MLP, with intervals that exclude zero; for posterior ×0.5 the difference is +0.040 [+0.007, +0.080]. At the MLP's energy, the posterior configs get 121–178 fewer hits, because P̂ saturates near 1.
+- Σ helps in the training LOLO (posterior + Σ 0.0448 against posterior alone 0.0472) but hurts on test (0.101 against 0.090).
+- The fog term makes Brier worse at every scale. The fog pull barely tracks the error (ρ 0.09–0.16).
+- MLP + logit P̂, each against the MLP alone:
+  - posterior + Σ, the training choice: +0.0001 [−0.0017, +0.0033], hits +2 [−6, +9] at equal energy;
+  - correction: +0.0004 [−0.0040, +0.0089];
+  - posterior alone: −0.0007 [−0.0014, −0.0002], hits +5 [−1, +11], and +4 [−1, +9] at equal energy. It is better on 16 of 21 layouts, and −0.0008 without captures 97 and 98.
+
+  I added the posterior-alone group after a partial run on 18 layouts showed the Σ-free configs ahead on test. Within the group, the training LOLO picked the config. Treat this result as unconfirmed until it holds on a fresh panel.
+- On the 4 old layouts alone, MLP + Σ + posterior looked like a pass: −0.0013 [−0.0020, −0.0009]. It did not replicate on 21 layouts. Under U5, the small panel misled.
+
+**Spread by flight time (D10 point 2; test, 23,290 candidates whose true flight reached the closest-approach tick).**
+- The predicted cross-track sd ranks the true error well:
+  - Spearman ρ is 0.77 for Σ + posterior, 0.79 for correction, 0.73 for posterior alone and 0.72 for Σ alone;
+  - along the path, ρ is 0.75–0.80;
+  - flight ticks alone give ρ 0.59. Within tick bins, ρ stays at 0.41–0.82, so the spread adds more than duration.
+- Growth with ticks, for Σ + posterior:
+
+  | Ticks | n | Median absolute cross error | Median predicted sd | RMS error |
+  | --- | ---: | ---: | ---: | ---: |
+  | 0–15 | 1,762 | 0.001 | 0.002 | 1.2 |
+  | 15–30 | 6,096 | 0.004 | 0.008 | 7.3 |
+  | 30–45 | 4,516 | 0.014 | 0.032 | 16 |
+  | 45–60 | 3,043 | 0.040 | 0.114 | 26 |
+  | 60–90 | 3,591 | 0.117 | 0.372 | 43 |
+  | 90+ | 4,282 | 0.567 | 1.755 | 85 |
+
+  The median error grows as ticks^2.4, and so does the predicted sd.
+- The shape is not Gaussian. Errors are mostly tiny deviations plus some route divergences, where the true flight passes a planet differently; the divergences dominate the RMS.
+  - With a scale fitted on training, |z| < 1 for 57–70% of candidates, and |z| < 2 for 66–76% (a Gaussian gives 68% and 95%).
+  - In the upper deciles the predicted sd is about 5–10 times the median error.
+- So the spread is a usable ranking and spread measure, but not a calibrated error model.
+
+**Aim for the middle (D10 point 3; oracle hits on the test layouts).**
+
+| Rule (posterior ×0.1 alone unless noted) | Hits | Energy | Against the recorded choice, at its energy | Against the MLP, at MLP energy |
+| --- | ---: | ---: | ---: | ---: |
+| Recorded choice | 4,945 | 82,626 | | −97 [−201, −32] |
+| MLP | 5,005 | 72,127 | +60 [+21, +115] | |
+| Mass on the victim | 4,992 | 82,054 | +47 [+22, +74] | −82 [−191, −9] |
+| Mass on the victim, correction source | 5,001 | 82,263 | +56 [+22, +99] | −21 [−39, −6] |
+| Recorded choice, spread-centred, unchecked | 4,927 | 82,626 | −18 [−59, +21] | |
+| Recorded choice, spread-centred, checked | 4,978 | 82,626 | +33 [+8, +70] | |
+| Recorded choice, geometric centring, checked | 4,978 | 82,626 | +33 [+5, +72] | |
+| MLP, spread-centred, checked | 5,037 | 72,127 | | +32 [+4, +73] |
+| MLP, geometric centring, checked | 5,038 | 72,127 | | +33 [+0, +79] |
+
+- Spread centring without the check loses hits: −127 with Σ + posterior and −166 with correction. It moves angles toward samples that are blocked or skewed.
+- With the check, spread centring gains the same as geometric centring. On the MLP's picks, the two share 61 of their 63–65 gained shots and 26 of their 31–32 lost ones.
+- The centring gain sits mostly in capture 97 (+21); without captures 97 and 98 it is +7.
+- The recorded menu angles are integers (7 of 24,886 are fractional). The live fractional refinement (`strategy/fractional.rs`) centres the chosen shot geometrically before it fires. So this gain is probably already realized live (inferred; I did not compare fired angles).
+- Choosing by mass on the victim beats the recorded order, but loses to the MLP at equal energy.
+
+**Cost.** Release build on the shared M4 (load average 5–13); b00-2 and b01-3, 531 candidates, one posterior config.
+- Building the posterior: 77/197 ms per decision (median/p95), multithreaded.
+- P̂ with the spread fields: 19/31 ms per candidate at N=64 and 36/60 ms at N=128. Per menu: 86/124 ms and 167/246 ms.
+- Flights that pass through the victim run on to the tick limit, which makes the sampler about 4 times P5's hit-only cost (4.4 ms per candidate at N=64).
+- The MLP and the path features cost microseconds.
+
+**Verdict.**
+- Pass criterion:
+  - P̂ alone fails (best 0.0850 against 0.0449, with fewer hits at equal energy);
+  - as an added feature, the training choice (Σ + posterior) fails;
+  - posterior alone passes nominally (Brier −0.0007, interval excluding zero; hits +4 [−1, +9]), but its group was chosen after a partial look at the test layouts, so it is unconfirmed.
+- Why the principled variance does not help (inferred): a Gaussian posterior variance depends only on where the observed rows lie, not on how large their residuals were. So it cannot see the local misfit, such as an unfound planet, that makes shots miss. The ad hoc correction magnitude can, which is why it ranks better. The peer's alternative explanation is not ruled out: residual size may simply mark hard routes.
+- D10:
+  - the spread works as a spread measure by flight ticks (ρ 0.73–0.79; error grows as ticks^2.4) but not as a calibrated probability;
+  - aiming for the middle adds nothing over geometric centring with a believed-hit check, which the live fractional refinement already does.
+- Recommendation: do not integrate the sampled P̂ or spread centring.
+- Next steps, if pursued:
+  - a local, data-dependent model-error amplitude (for example scaled by residual size around the path), frozen first and then tested against the MLP on a fresh panel;
+  - comparing fired angles with recorded ones, to confirm that live centring already captures the centring gain.
+
+**Limitations.**
+- The posterior conditions on the nearest observed row only, which overstates the variance between paths.
+- The process is indexed by the nominal path, and only its sd changes, not its correlation.
+- Labels are oracle labels on nominal-hit menus with a frozen roster.
+- Energy matching uses one penalty fitted on the pooled test set.
+- Captures 97 and 98 hold 37% of the test candidates; the key effects are also reported without them.
+- Captures 79–87 recorded no live correction, so their P̂ has no correction mean.
+- Cost was measured on a shared machine.
 
