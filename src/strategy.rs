@@ -745,9 +745,6 @@ pub struct TargetingSettings {
     pub velocity_cost_ticks: f64,
     /// Multiplier for flight time in the ranking score, separate from impact offset.
     pub flight_cost_scale: f64,
-    /// Multiplier for the ticks until a shot is affordable in the ranking score, separate from
-    /// flight time: waiting does not add map error, its cost is target churn and own death.
-    pub wait_cost_scale: f64,
     /// Weight of the victim's inferred bounty (extra score points) when ranking hits; 0 off.
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
@@ -777,7 +774,6 @@ impl Default for TargetingSettings {
             energy_value: 0.0,
             velocity_cost_ticks: 0.0,
             flight_cost_scale: 1.0,
-            wait_cost_scale: 1.0,
             bounty_value: 1.0,
             residual_correction: true,
             centre_hits: true,
@@ -975,11 +971,11 @@ pub(crate) fn live_compute_workers(
 }
 
 /// How predicted hits are ordered: `hit_score` alone, or its shortlist reranked by the frozen
-/// hit model (P7; `EINSTEINBOT_RANKER` selects it live for the A/B).
+/// hit model (P7, the default; `Heuristic` remains for offline comparisons).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Ranker {
-    #[default]
     Heuristic,
+    #[default]
     Model,
 }
 
@@ -1005,7 +1001,7 @@ impl TargetingPolicy {
             world: WorldParameters::default(),
             pool: None,
             recorded_hits: RECORDED_HITS,
-            ranker: Ranker::Heuristic,
+            ranker: Ranker::default(),
         }
     }
 
@@ -1849,8 +1845,7 @@ fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
 fn time_and_reward_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
     let gain = choice.victim_energy.unwrap_or(SPAWN_ENERGY) / 2.0;
     let bounty = f64::from(choice.victim_bounty.unwrap_or(0));
-    settings.flight_cost_scale * choice.flight_ticks as f64
-        + settings.wait_cost_scale * choice.wait_ticks as f64
+    settings.flight_cost_scale * (choice.wait_ticks + choice.flight_ticks) as f64
         - HIT_TICKS_PER_EFOLD
             * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
 }

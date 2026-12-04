@@ -21,7 +21,7 @@ use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChang
 use crate::protocol::{ClientCommand, EventParser, Point, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority, TIGHT_LEVEL};
 use crate::strategy::{
-    BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, Ranker, ShotChoice,
+    BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice,
     ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming, VerifiedRoutes, WaitReason,
     live_compute_workers,
 };
@@ -46,26 +46,6 @@ const BOUNDARY_POSITION_WINDOW: Duration = Duration::from_secs(5);
 const HELD_MAX_AGE: Duration = Duration::from_secs(1);
 /// Prepared shots must fire within `ROUTE_VERIFICATION_AGE` of their verification.
 const PREPARED_HELD_MAX_AGE: Duration = Duration::from_millis(150);
-/// Experimental (P6 A/B): ticks a shot arrives before its first affordable step, 1 or 2 (D9).
-const ARM_LEAD_ENV: &str = "EINSTEINBOT_ARM_LEAD_TICKS";
-/// `0` turns off centring of chosen predicted hits (P8, on by default), `1` forces it on; unset
-/// keeps the settings file.
-const CENTRE_HITS_ENV: &str = "EINSTEINBOT_CENTRE_HITS";
-/// `0` forecasts only our own in-flight shots in ordinary targeting; `1` (P9, the default)
-/// also other players'. Unset keeps the settings file.
-const OPPONENT_FORECAST_ENV: &str = "EINSTEINBOT_OPPONENT_FORECAST";
-/// Experimental (P7 A/B): `heuristic` (default) or `model` hit ranking (`strategy::Ranker`).
-const RANKER_ENV: &str = "EINSTEINBOT_RANKER";
-
-fn ranker_from_env() -> ClientResult<Ranker> {
-    match std::env::var(RANKER_ENV).ok().as_deref().map(str::trim) {
-        None | Some("" | "heuristic") => Ok(Ranker::Heuristic),
-        Some("model") => Ok(Ranker::Model),
-        Some(other) => {
-            Err(format!("{RANKER_ENV} must be heuristic or model, not {other:?}").into())
-        }
-    }
-}
 
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -438,17 +418,11 @@ fn run_session(
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
-    if let Ok(value) = std::env::var(CENTRE_HITS_ENV) {
-        targeting_settings.centre_hits = value.trim() == "1";
-    }
-    if let Ok(value) = std::env::var(OPPONENT_FORECAST_ENV) {
-        targeting_settings.opponent_forecast = value.trim() == "1";
-    }
     let mut target_wake = None;
     let mut aim = if aiming {
         let (wake, notify) = TargetWake::pair()?;
         target_wake = Some(wake);
-        let mut policy = TargetingPolicy::new(targeting_settings).with_ranker(ranker_from_env()?);
+        let mut policy = TargetingPolicy::new(targeting_settings);
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
         }
@@ -461,10 +435,6 @@ fn run_session(
     } else {
         None
     };
-    let lead_ticks = std::env::var(ARM_LEAD_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .map_or(MAX_ARM_LEAD_TICKS, |lead| lead.clamp(1, MAX_ARM_LEAD_TICKS));
     let mut firing: FiringController<TargetResult> = FiringController::new(
         Instant::now(),
         if aiming {
@@ -472,7 +442,7 @@ fn run_session(
         } else {
             PollPolicy::Fixed
         },
-        lead_ticks,
+        MAX_ARM_LEAD_TICKS,
     );
     poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
     let mut buffer = [0u8; 4096];

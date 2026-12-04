@@ -4,7 +4,7 @@
 //! `devtool aim-rank-data` and `aim-pool-data` export the same features offline;
 //! `scripts/neural/aim_ranker.py` fits the frozen model on them. With `Ranker::Model` the
 //! heuristic order's shortlist is reordered by `-55 ln P` plus the flight and wait time costs
-//! and reward terms of `hit_score` (`TargetingSettings::flight_cost_scale`, `wait_cost_scale`);
+//! and reward terms of `hit_score` (`TargetingSettings::flight_cost_scale`);
 //! the miss-distance and velocity terms are inside the model. The screen's `time_weight` in the
 //! weights file is the default 1 of both time scales.
 use super::{HIT_TICKS_PER_EFOLD, ShotChoice};
