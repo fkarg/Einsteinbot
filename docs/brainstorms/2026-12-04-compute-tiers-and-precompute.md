@@ -117,6 +117,8 @@ P6 confirmatory, sample pool (pre-registered: new `fda25df` = 9f4fcc1 source vs 
 - Newton-bot pool (2 newton-bot + 1 d9274f4 reference, random seat): smoke pair ran (competitive, ~9 cores per pair); the pilot was blocked three times by the auto-mode classifier on the agent's `ssh jolly ... pairs.py`; needs the user. Open flag, owner user.
 - Possible follow-up: early-phase shots (0-15 s) now fire faster but cheaper and with lower hit rate and no kill gain; the early exploration policy may be worth a look.
 
+- User (2026-12-04): started the newton-pool pilot on jolly themselves (resolves the classifier block for that run). Observation: Savo / newton-bot looked stronger than Einsteinbot in the early and mid game in the last duel seen. Consistent with the P6 phase split (no kill gain in 0-30 s). Candidate study: per-phase kills focal vs newton-bot in the pilot, and Savo duels 99-170.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
