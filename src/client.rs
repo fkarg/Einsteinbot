@@ -18,7 +18,8 @@ use crate::protocol::{ClientCommand, EventParser, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority};
 use crate::strategy::{
     BotState, Decision, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice, ShotReason,
-    TargetingPolicy, TargetingSettings, VerifiedRoutes, WaitReason, live_compute_workers,
+    TargetingPolicy, TargetingSettings, VerificationTiming, VerifiedRoutes, WaitReason,
+    live_compute_workers,
 };
 use crate::tui;
 use std::collections::BTreeSet;
@@ -1151,6 +1152,7 @@ struct TargetResult {
     outcome: Decision,
     verified: Option<VerifiedRoutes>,
     route_verification_us: Option<u128>,
+    verification_stages: Option<VerificationTiming>,
     energy_to_verification_ready_us: Option<u128>,
     firing_control_us: Option<u128>,
     firing_inputs: Option<(i64, f64)>,
@@ -1170,6 +1172,7 @@ impl TargetResult {
             "ready_age_ms":routes.age_ms,
             "precompute_us":routes.search_us,
             "verification_us":self.route_verification_us,
+            "verification_stages":self.verification_stages,
             "energy_to_verification_ready_us":self.energy_to_verification_ready_us,
             "ready_before_energy":routes.ready_before_energy,
             "firing_control_us":self.firing_control_us,
@@ -1208,6 +1211,7 @@ impl TargetWorker {
                     let started = Instant::now();
                     let mut queue_delay = Duration::ZERO;
                     let mut route_verification_us = None;
+                    let mut verification_stages = None;
                     let flight_paths = job
                         .route_input
                         .as_mut()
@@ -1219,13 +1223,14 @@ impl TargetWorker {
                         .filter(|hints| !hints.is_empty() && running.load(Ordering::Relaxed))
                         .and_then(|hints| {
                             let started = Instant::now();
-                            let result = policy.verify_routes(
+                            let (result, stages) = policy.verify_routes(
                                 &job.state,
                                 job.energy,
                                 hints,
                                 flight_paths.as_deref(),
                             );
                             route_verification_us = Some(started.elapsed().as_micros());
+                            verification_stages = Some(stages);
                             result
                         });
                     let energy_to_verification_ready_us = verified
@@ -1258,6 +1263,7 @@ impl TargetWorker {
                             outcome,
                             verified,
                             route_verification_us,
+                            verification_stages,
                             energy_to_verification_ready_us,
                             firing_control_us: None,
                             firing_inputs: None,

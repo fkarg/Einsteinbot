@@ -8,6 +8,7 @@ mod config;
 mod degrade;
 mod eval;
 mod games;
+mod prepared;
 mod report;
 mod schedule;
 mod targeting;
@@ -20,6 +21,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-rank-data   export recorded shot menus with frozen-roster oracle labels (JSON)
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
+  prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
   games           independent games of a capture database (duplicate maps across captures merged)
   capture-report  recorded paths of a capture: repeats, coverage overlap, oracle path RMSE
   schedule        the estimator under live timing: one path every MS of wall clock, publish lag";
@@ -34,6 +36,7 @@ fn main() {
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("games") => games::run(args),
+        Some("prepared-verify") => prepared::run(args),
         Some("capture-report") => report::run(args).map_err(|e| e.to_string()),
         Some("schedule") => schedule::run(args),
         Some("-h" | "--help") => {

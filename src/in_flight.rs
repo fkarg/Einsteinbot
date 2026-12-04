@@ -105,7 +105,7 @@ impl FlightKey {
 
 /// Exact paths for one physics publication, owned by the background worker.
 #[derive(Clone, Default)]
-pub(crate) struct FlightPaths {
+pub struct FlightPaths {
     paths: BTreeMap<FlightKey, Arc<ProjectilePath>>,
 }
 

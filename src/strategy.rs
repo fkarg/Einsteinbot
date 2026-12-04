@@ -2703,6 +2703,5 @@ mod tests {
 }
 
 mod prepared;
-pub(crate) use prepared::{
-    PreparedRoute, VERIFICATION_AGE as ROUTE_VERIFICATION_AGE, VerifiedRoutes,
-};
+pub(crate) use prepared::VERIFICATION_AGE as ROUTE_VERIFICATION_AGE;
+pub use prepared::{PreparedRoute, VerificationTiming, VerifiedRoutes};
