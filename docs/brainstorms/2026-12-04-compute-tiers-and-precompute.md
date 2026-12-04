@@ -60,6 +60,62 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - Q3 Compute priority and QoS tiers (peer: event-based priority — aim when due, then new paths, then preemptible background). Blocked on measurements M1/M2.
 - M1 Count estimator work stopped by budget vs by pre-emption. M2 Aim cost of the first decision after own respawn vs later ones.
 
+## P4 measurements
+
+2026-12-04, M4 without Low Power Mode, shared with other agents' jobs (1-minute load 3–6.5 during the paced runs, recorded per row). Data and scripts are in `/tmp/einstein-p4/` (not kept); the tools are `scripts/paced_panel.sh`, `scripts/paired_compare.py` and `devtool schedule`'s `slice_stops`. Grades: *observed* unless marked.
+
+**Replay noise (U5).** Panel: 40 layouts (24 synthetic seeds, 16 disclosed captures), 2 repeats each of the base build run as two arms (A/A, 4 runs per layout) and P1, i.e. 240 runs of 32 paths at 85 ms. Older data (`sched3`, `sched5`, `paced*`, 7–12 layouts × 3–4 repeats) agree.
+- Same build, same layout: sustained-threshold sd 5–8 ms on steady runs. 5% of runs (8 of 160, on 8 layouts) jump 57–206 ms later, never earlier, about one to two path periods. The jumps did not track load. Inferred cause: wall-clock pre-emption moves when a birth is accepted, so a publication slips by a path or two; not traced per publication.
+- Layouts differ by 250–290 ms (sd) in sustained time, so comparisons must be paired.
+- Per-layout effect of a real change (P1 vs base): most layouts move under 10 ms (robust spread 8 ms), but 7 of 40 move more than 50 ms. 35414 is +274 ms on every run (a reproducible flip); capture 18:1 has one P1 run at 2,394 ms against ~970. The per-layout difference sd is 124 ms, against 28 ms for A/A.
+- Result on P1 at 40 layouts: median +1 ms [−3, +4], 22 ties within 10 ms, 7 better and 11 worse, Wilcoxon p 0.39. Mean +28 ms [−5, +85], driven by the flips. This confirms "not adopted" with a narrower interval than the 12-layout runs.
+- Other metrics: `mean_explored_rmse_ratio` (new) has about twice the effect-to-repeat-noise ratio of sustained time (0.015 vs 0.0065, against 8 vs 7.7 ms). It still jumps: 16% of runs lie more than 0.02 off their layout median. Final explored RMSE and recall are more jumpy (27% and 12% of runs off by more than 0.01 and 1.5 units).
+- Power, for a 50 ms change of the mean at P1-like flips: about 79, 55 or 43 layouts at 1, 2 or 4 repeats. A 25 ms uniform shift is found by Wilcoxon with 80% power at 12 layouts. So more layouts beat more repeats.
+- Settled `devtool eval` is deterministic (two layouts re-run bit-identical). It changed only 9–18 of the 40 layouts under P1, uncorrelated with the paced differences (Spearman −0.2 to +0.3). It replaces paced replay for fit and search changes, not for schedule changes.
+- Protocol: [estimator evaluation, "Comparing variants in replay"](../estimator-evaluation.md#comparing-variants-in-replay).
+
+**M1, why search slices stop** (`slice_stops`, base build).
+- Opening stress, 85 ms per path, 32 paths, 160 runs: finished 39%, yielded a birth 27%, pre-empted by a path 22%, evaluation budget 12%, wall ceiling 0%. On synthetic layouts pre-emption is 29%, on captures 11%. Refits: 113 cut by a path, 1 by the ceiling.
+- Live-like periods, 60 paths on 6 layouts. At 300 ms: finished 60%, budget 14%, birth 17%, pre-empted 7%, ceiling 3%. At 1 s: pre-empted 1.5%, ceiling 6%. Ceiling stops sit on captures (31 of 34 at 1 s), and 16 of them came from one run at load 20, so they partly signal machine contention.
+- Reading: pre-emption costs work only at opening path rates; later the search mostly finishes before the next path. Compute priority (Q3) matters mainly in the opening and under contention.
+
+**Captures** (`einsteinbot.sqlite3`, 196 captures 2026-11-13 to 12-03). Local: 181 captures (127.0.0.1), mostly 3 to 8 sibling bots. Remote: 15 captures 171–187, one bot against one LAN server, 8 players per map, median map length 320 s.
+- Event rates (per bot-second; belief publications per map-second from `map_belief_version` steps in decisions):
+
+  | | Local | Remote |
+  |---|---|---|
+  | Own spawns | 0.153/s | 0.046/s |
+  | Opponent spawns | 0.66/s | 0.97/s |
+  | Belief publications | 4.6/s | 4.3/s |
+
+  By time since map start (0–30 s / 30–120 s / 120 s+), remote opponent spawns are 0.51 / 1.04 / 1.01 per s and publications 6.0 / 5.4 / 3.2 per s. Locally publications peak at 5.3/s mid-map.
+- Spawn to our next decision and shot (median, p10–p90; local / remote):
+  - Opponent spawn → next decision: 869 [228–3724] / 545 [156–1007] ms.
+  - Opponent spawn → next shot: 1264 / 668 ms. Another spawn intervenes in 69% / 37% of these windows.
+  - Opponent spawn → first decision aimed at that player: 5.1 s / 2.1 s.
+  - Own spawn → decision: 1348 / 1150 ms, never under about 600 ms. Inferred: the energy-report cadence plus the ~500 ms map wait.
+- M2, first decision of a life after a respawn vs later ones (search ms median/p90; candidates; fired-shot hit rate). Hits are attributed heuristically: the shot ends within 5 units of a player who respawns within 1 s.
+
+  | | first | 2nd | 3rd+ |
+  |---|---|---|---|
+  | Local search ms | 182 / 1368 | 120 / 975 | 83 / 487 |
+  | Local candidates | 1021 | 605 | 513 |
+  | Local hit rate | 77% | 65% | 47% |
+  | Remote search ms | 159 / 246 | 103 / 223 | 125 / 235 |
+  | Remote hit rate | 97% | 94% | 93% |
+
+  The first decision of a life costs 1.5–2.2 times more search locally and has about twice the candidates. It is confounded with energy: a respawn resets energy to 20, which bounds the menu differently, and later decisions in a life come later in the map. Map-start lives are a separate case (first-decision hit rate 6% local, 13% remote, before the map is learned).
+- Prepared shots: `route_search` is null in every recorded decision, so no capture exercised the precompute lane.
+
+**Spawn route retention.**
+- On maps with disclosed planets, NewtonWars' spawn rule (band of potential [min, min+40], 208 units from active players) contains 4,669 of 4,709 local and all 102 remote own respawns.
+- Within 5 / 20 / 50 units of an earlier spawn of any player on the same map: local 1.4 / 18.2 / 53.2% against 1.6 / 18.7 / 53.3% for uniform draws in that band. Remote: 0 / 21.6 / 67.6% against 1.7 / 27.4 / 69.3%. Own earlier spawns only: 4.9% within 20 against chance 4.9% (remote 2.0% against 2.5%). The earlier "3%, chance level" holds.
+- Hits grow over a map because earlier positions accumulate: within 20 units is 3% in the first 30 s and 44% after 120 s locally.
+- Validity, simulated on the true planets (a Python port of `simulation.rs`, max deviation 1.2e-4 from recorded points). An unchanged hitting route launched d units away still hits (≤4 units) 73% at d = 1, 27% at 5, 6.7% at 20 and 2.9% at 50. The median miss is about 1.3·d; shots passing within two planet radii (29% of our hits) amplify it up to about 10 times. Used as a seed for a ±4° angle scan at the same speed it recovers a hit 91% at 5 units, 76% at 20, 21% at 50, against 5% for a random angle at 20.
+- Conclusion: kept routes as-is never serve (usable only within about 1–5 units, about 1% of respawns). From 20 units they are a good seed for a 1-D refinement, which the wave and Newton search already provide from scratch. This supports removing the retention note (user decision pending).
+
+**Limitations.** One shared machine under other agents' load. The A/A and P1 panel has 2 repeats. M1 at live-like periods covers 6 layouts, one run each. Capture statistics mix many builds and bot counts. Local opponents are mostly sibling bots. The remote sample is one server on one day. M2 hit attribution is heuristic and confounded with energy and map age.
+
 ## Firing experiment results (2026-12-04; captures 186/187 remote rate 2, 195–199 local rate 4)
 
 - E1 lateness, fire step minus first affordable step: local energy-limited median 38 ticks (p90 62, n=342), other 46; remote energy-limited 50 (p90 81, n=63), other 45. Reply-to-send accounts for about 25–30 ticks, dominated by the map wait (median `map_wait_ms` about 400–500 ms, inferred). 45% of local shots and 16% of remote shots were energy-limited.
@@ -76,7 +132,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check 2026-12-04 (2 min, `--precompute-targets`, 3 sample bots, 2 maps): 57 decisions, no panics, one prepared shot used. `observed_spawn_locations` (viewer and coordination contract) left for the user |
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
 | P3 | Cheaper verification (I2 fixes) | landed `8ba8679`..`1cfe8f4` 2026-12-04. Codex diff review: two fixes applied (any position change rejects; covered routes must pass the current roster); stale ranking after a belief change and no fire-time version check accepted under D5. Same-belief replay 1,289/1,289 identical choices, simulations per decision 7.7 → 0.05, p50 360 → 73–90 µs; race forecast now dominates p95 |
-| P4 | Measurements and paired-statistics protocol (U5); event rates, spawn-to-decision, M1, M2, spawn route retention | accepted 2026-12-04, delegated (worktree; verification stage timing moved into P3) |
+| P4 | Measurements and paired-statistics protocol (U5); event rates, spawn-to-decision, M1, M2, spawn route retention | reported 2026-12-04, see "P4 measurements"; protocol in the estimator scorecard; tools `scripts/paced_panel.sh`, `scripts/paired_compare.py`, `slice_stops` |
 | I5 | Read-only: calibrated hit probability over map uncertainty (D7) | reported 2026-12-04: Laplace covariance, unseen-mass fog and the noise shape exist but targeting ignores them; `hit_score` already reads as −55·ln P; recommends posterior Monte Carlo plus a correlated unseen-mass process, linearization only as a pre-filter; baseline Brier 0.0324 (path-feature MLP) |
 | P5 | Offline calibration of sampled P(hit) | tooling landed `634d4a0`, `52a6c56`. Failed alone (Brier 0.0614 vs MLP 0.0324, 4 test layouts); signal is mostly residual-correction magnitude; live covariance `not_computed` on ~85% of decisions. Not integrated |
 | COV | Read-only: why live covariance is missing | reported 2026-12-04: each path update publishes without covariance and replaces the polished belief (4,963 of 5,012 missing cases); presence 64% under 50 paths, 6% at 50–800, ~0 at 800+; strongly tied to quiet time. Polish slowness under live contention unverified. Options: carry the last polished covariance forward with staleness fields, rebuild on demand (54/124 ms), keep the last polished belief alongside, scale `POLISH_STARVED_PATHS` with path rate (live 12.5–21 paths/s vs 9 assumed). Deferred until P5b shows whether uncertainty earns a place in ranking. Also: 2,640 of 3,291 mature decisions hit the 500 ms map-wait fallback with paths queued (forwarded to P6) |
