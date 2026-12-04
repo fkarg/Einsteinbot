@@ -30,6 +30,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - **U4 Test, don't ask** (2026-12-04): anything that can be settled experimentally is tested, not asked.
 - **U5 Measurement first** (2026-12-04, on P1): paced-replay gains so far are statistical with high variance. Record setup and result, try more obvious optimizations first, and build more statistically sound measurement before chasing further noisy gains.
+- **U6 Tuned default** (user, 2026-12-04, asking why verified improvements were off by default): the main application is the tuned optimum. Measured improvements become the default; configurable options and experiment switches belong in devtool, not the bot. A/Bs compare builds of commits. Applied: P8, P9, P7 default on, `EINSTEINBOT_CENTRE_HITS`/`_OPPONENT_FORECAST`/`_RANKER`/`_ARM_LEAD_TICKS` removed, P7's separate `wait_cost_scale` dropped (`4be73d5`, `da5e74c`). Recorded in AGENTS.md.
 - Context (2026-12-04): Low Power Mode is off from now on; earlier numbers ran under it.
 
 ## Decisions
@@ -100,6 +101,8 @@ Landed on main off by default (`c39c2fa` from `1124ba0`, plus a review fix), `EI
 - M4 cost (release, serial, load 6-30): forecast p50 1.3-1.7 ms, p95 3.2-3.8 ms per search (~1.5% of a 105-123 ms search); under concurrent load p95 8-16 ms, max 47 ms. Send-time checks do no forecasting.
 - Codex diff review: **unique defect, fixed:** energy credit could count one death twice (two predicted kills of the same life) or credit a shot that loses the race to another killer; now only each player's first predicted death counts (test `a_victims_energy_gain_counts_each_death_once_and_only_for_its_first_killer`). Rejected: `opponent_forecast: null` in switch-off JSON (additive key, as P8's `centring`); `own_doom` now including opponent shots (diagnostic only, which is what it measured before `f753158`); a one-tick difference between ranking and refinement energy cutoffs (diagnostic only while `energy_value` is 0). Noted: the replay's "changed" counts outcomes, not per-call decisions. OpenCode failed.
 - Open: searches are not triggered by an opponent's `ShotBegin`, so a launch between our search and send is seen only at the next search (a P6 trigger change, if the A/B is positive). Game A/B pending via H1.
+
+- P7 landing (2026-12-04): `26b078e`, `0fb45bd`, `da5e74c` on main; model ranker default. Review: Codex diff review **unique defect, fixed:** the separate `wait_cost_scale` changed heuristic ranking at non-default `flight_cost_scale` (dropped under U6). Checked and rejected: "offline feature handoff not shared" (both `aim-pool-data` and `aim-rank-data` call `hit_model::path_features`; weights compiled in via `include_str!`); `rerank: null` JSON (additive). Noted, not changed: the composition test does not make the first reranked hit doomed; an empty shortlist reports `applied`. Cost measured by the agent: rerank p50 0.9 ms, p95 2.1 ms. OpenCode failed. Game A/B by build: `9f4fcc1` (P6) vs `4be73d5` (+P8, P9) vs `da5e74c` (+P7).
 
 ## Backlog
 

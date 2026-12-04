@@ -9,6 +9,7 @@ Einsteinbot is a Rust bot for NewtonWars. It learns the gravity field and collis
 - Read the [viewer–estimator coordination contract](docs/coordination/viewer-estimator-contract.md) before touching diagnostics, the inspector, scenario code, or shared docs. Respect file claims and stage explicit paths only.
 - In the inspector, prefer visual layers, glyphs, and timelines. Make it easy to see why the bot chose a shot and what differed between prediction and reality.
 - `Notes.md` is user-owned. Leave it untouched.
+- The bot binary runs the tuned optimum: an improvement verified by measurement becomes the default, with no runtime experiment switches or extra options. Variants for comparison live in `devtool` or in builds of different commits.
 
 ## Verification
 
