@@ -545,7 +545,6 @@ fn run_session(
                         || matches!(event, ServerEvent::OwnId { .. })
                         || own_death;
                     if own_life_ended && let Some(routes) = &mut routes {
-                        // Spawns are random: routes from the old placement never apply again.
                         routes.reset();
                     }
                     if own_life_ended || own_launch {

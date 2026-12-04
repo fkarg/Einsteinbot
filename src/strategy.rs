@@ -321,7 +321,9 @@ impl BotState {
         // A snapshot holds one placement: its launches there are the current life's shots.
         if let Some(own) = state.own_position().cloned() {
             let shots = &mut state.known_shots;
-            shots.own_life = (shots.ordered.iter())
+            shots.own_life = shots
+                .ordered
+                .iter()
                 .filter(|shot| shot.launch == own)
                 .filter_map(integer_inputs)
                 .collect();
@@ -602,11 +604,13 @@ impl BotState {
 
     /// Update a position from a simulated/test state that is not evidence of a spawn.
     pub fn set_player_position(&mut self, player_id: u32, position: Point) {
-        let old = self.player_positions.insert(player_id, position);
-        if Some(player_id) == self.own_id && old.as_ref() != self.player_positions.get(&player_id) {
+        if Some(player_id) == self.own_id
+            && self.player_positions.get(&player_id) != Some(&position)
+        {
             // We were placed again (respawn, join or new map): a new life.
             self.known_shots.own_life.clear();
         }
+        self.player_positions.insert(player_id, position);
         self.reset_near_miss_paths();
     }
 
