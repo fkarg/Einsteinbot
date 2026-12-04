@@ -266,7 +266,7 @@ impl TargetingPolicy {
                         ];
                         for angle in angles.into_iter().flatten() {
                             if !seen.insert((victim, velocity, angle_key(angle)))
-                                || state.is_known_shot(origin, velocity, angle)
+                                || state.is_known_shot(velocity, angle)
                             {
                                 continue;
                             }
@@ -314,7 +314,7 @@ impl TargetingPolicy {
         let eligible = |route: &&PreparedRoute| {
             energy >= f64::from(route.velocity)
                 && state.player_positions.get(&route.victim) == Some(&route.position)
-                && !state.is_known_shot(origin, route.velocity, route.angle)
+                && !state.is_known_shot(route.velocity, route.angle)
         };
         let empty = PlanetMap {
             planets: Vec::new(),

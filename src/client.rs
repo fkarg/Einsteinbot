@@ -525,7 +525,7 @@ fn run_session(
                         ServerEvent::OwnId { .. } => awaiting_own_position = false,
                         _ => {}
                     }
-                    let own_launch = if let ServerEvent::ShotBegin {
+                    let (own_launch, own_death) = if let ServerEvent::ShotBegin {
                         player_id,
                         angle,
                         velocity,
@@ -534,16 +534,21 @@ fn run_session(
                     {
                         // The server respawned us before sending the debris. Our new placement
                         // follows the burst and may be in the next socket read.
-                        awaiting_own_position |= crate::players::is_debris(*angle, *velocity);
-                        true
+                        let debris = crate::players::is_debris(*angle, *velocity);
+                        awaiting_own_position |= debris;
+                        (true, debris)
                     } else {
-                        false
+                        (false, false)
                     };
-                    if boundary.is_some()
+                    let own_life_ended = boundary.is_some()
                         || own_placement_changed
                         || matches!(event, ServerEvent::OwnId { .. })
-                        || own_launch
-                    {
+                        || own_death;
+                    if own_life_ended && let Some(routes) = &mut routes {
+                        // Spawns are random: routes from the old placement never apply again.
+                        routes.reset();
+                    }
+                    if own_life_ended || own_launch {
                         // The server can answer an energy poll before executing the preceding
                         // shot or before our death. Own launches invalidate any earlier aim.
                         if let Some(aim) = &aim {
@@ -855,7 +860,7 @@ fn run_session(
                         let route_input = routes.as_ref().map(|search| {
                             let matching_map = progress.matches_boundary(local_boundary.as_deref());
                             let batch = matching_map
-                                .then(|| search.usable(&bot_state, progress.epoch))
+                                .then(|| search.usable(progress.epoch))
                                 .flatten();
                             let state = if pending.full_search_only {
                                 "fallback"
@@ -1333,13 +1338,8 @@ impl Drop for TargetWorker {
 }
 
 fn became_known(snapshot: &BotState, current: &BotState, shot: ShotChoice) -> bool {
-    current
-        .own_id()
-        .and_then(|id| current.player_positions().get(&id))
-        .is_some_and(|launch| {
-            current.is_known_shot(launch, shot.velocity, shot.angle_degrees)
-                && !snapshot.is_known_shot(launch, shot.velocity, shot.angle_degrees)
-        })
+    current.is_known_shot(shot.velocity, shot.angle_degrees)
+        && !snapshot.is_known_shot(shot.velocity, shot.angle_degrees)
 }
 
 /// The capture mutex serializes the validation, decision and shot with map rollover.

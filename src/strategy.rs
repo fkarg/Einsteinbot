@@ -199,7 +199,6 @@ pub(crate) struct KnownShot {
 }
 
 type LaunchKey = (u32, u32);
-type ShotInputs = BTreeSet<(i32, u64)>;
 
 fn angle_key(angle: f64) -> u64 {
     if angle == 0.0 { 0 } else { angle.to_bits() }
@@ -211,34 +210,39 @@ fn launch_key(point: &Point) -> LaunchKey {
     (bits(point.x), bits(point.y))
 }
 
+/// Deliberate completed shots of the map epoch. `ordered` is the map's history for
+/// diagnostics; `own_life` holds the integer-speed inputs launched from our current
+/// placement. Spawns are random and never repeat, so `own_life` is emptied whenever we are
+/// placed again instead of being kept per launch position.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(from = "Vec<KnownShot>")]
 struct CompletedShots {
     ordered: Vec<KnownShot>,
-    by_launch: BTreeMap<LaunchKey, ShotInputs>,
+    own_life: BTreeSet<(i32, u64)>,
 }
 
 impl CompletedShots {
-    fn push(&mut self, shot: KnownShot) {
+    fn push(&mut self, shot: KnownShot, own_position: Option<&Point>) {
         if crate::players::is_debris(shot.angle_degrees, shot.velocity) {
             return;
         }
-        let velocity = shot.velocity as i32;
-        if f64::from(velocity) == shot.velocity {
-            self.by_launch
-                .entry(launch_key(&shot.launch))
-                .or_default()
-                .insert((velocity, angle_key(shot.angle_degrees)));
+        if own_position == Some(&shot.launch) {
+            self.own_life.extend(integer_inputs(&shot));
         }
         self.ordered.push(shot);
     }
+}
+
+fn integer_inputs(shot: &KnownShot) -> Option<(i32, u64)> {
+    let velocity = shot.velocity as i32;
+    (f64::from(velocity) == shot.velocity).then(|| (velocity, angle_key(shot.angle_degrees)))
 }
 
 impl From<Vec<KnownShot>> for CompletedShots {
     fn from(shots: Vec<KnownShot>) -> Self {
         let mut history = Self::default();
         for shot in shots {
-            history.push(shot);
+            history.push(shot, None);
         }
         history
     }
@@ -313,7 +317,16 @@ impl BotState {
     pub fn from_diagnostic_snapshot(
         snapshot: &serde_json::Value,
     ) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(snapshot.clone())
+        let mut state: Self = serde_json::from_value(snapshot.clone())?;
+        // A snapshot holds one placement: its launches there are the current life's shots.
+        if let Some(own) = state.own_position().cloned() {
+            let shots = &mut state.known_shots;
+            shots.own_life = (shots.ordered.iter())
+                .filter(|shot| shot.launch == own)
+                .filter_map(integer_inputs)
+                .collect();
+        }
+        Ok(state)
     }
 
     /// Forget everything tied to the previous map (shots, coverage, belief, spawn sightings).
@@ -359,6 +372,7 @@ impl BotState {
             ServerEvent::Planets { .. } => self.start_new_map(),
             ServerEvent::OwnId { player_id } => {
                 self.own_id = Some(*player_id);
+                self.known_shots.own_life.clear();
                 self.reset_near_miss_paths();
             }
             ServerEvent::PlayerPosition { player_id, x, y } => {
@@ -453,7 +467,8 @@ impl BotState {
                         velocity: *velocity,
                         angle_degrees: *angle,
                     };
-                    self.known_shots.push(shot);
+                    let own = self.own_id.and_then(|id| self.player_positions.get(&id));
+                    self.known_shots.push(shot, own);
                 }
             }
             ServerEvent::OwnEnergy { player_id, energy } => {
@@ -488,50 +503,38 @@ impl BotState {
         self.clock_ms = Some(now_ms);
     }
 
-    /// Whether a deliberate shot with these launch coordinates, velocity and angle is already
-    /// known, either completed or still in flight. Launch coordinates match exactly because the
-    /// trajectory's first point, `PlayerPosition`, and the launch captured at `ShotBegin` are
-    /// the same f32 rounding of the server's launch position.
-    pub fn is_known_shot(
-        &self,
-        launch: &Point,
-        velocity: i32,
-        angle_degrees: impl Into<f64>,
-    ) -> bool {
+    fn own_position(&self) -> Option<&Point> {
+        self.player_positions.get(&self.own_id?)
+    }
+
+    /// Whether we already fired this deliberate shot in the current life, completed or still in
+    /// flight. A life is one placement: the trajectory's first point, `PlayerPosition`, and the
+    /// launch captured at `ShotBegin` are the same f32 rounding of the server's launch position.
+    pub fn is_known_shot(&self, velocity: i32, angle_degrees: impl Into<f64>) -> bool {
         let angle = angle_degrees.into();
         if crate::players::is_debris(angle, f64::from(velocity)) {
             return false;
         }
+        let Some(own) = self.own_position() else {
+            return false;
+        };
         self.known_shots
-            .by_launch
-            .get(&launch_key(launch))
-            .is_some_and(|shots| shots.contains(&(velocity, angle_key(angle))))
-            || self.in_flight.iter().any(|shot| {
-                shot.launch.as_ref().is_some_and(|known| known == launch)
+            .own_life
+            .contains(&(velocity, angle_key(angle)))
+            || self.own_projectiles().any(|shot| {
+                shot.launch.as_ref() == Some(own)
                     && shot.velocity == f64::from(velocity)
                     && shot.angle_degrees == angle
             })
     }
 
-    /// Aim only needs knowledge for its own launch. The session owns the full event history.
+    /// Aim only needs the current life's shots. The session owns the full event history.
     pub(crate) fn snapshot_for_aim(&self) -> Self {
-        let completed_by_launch = self
-            .own_id
-            .and_then(|id| self.player_positions.get(&id))
-            .map(launch_key)
-            .and_then(|key| {
-                self.known_shots
-                    .by_launch
-                    .get(&key)
-                    .map(|shots| (key, shots.clone()))
-            })
-            .into_iter()
-            .collect();
         Self {
             own_id: self.own_id,
             player_positions: self.player_positions.clone(),
             known_shots: CompletedShots {
-                by_launch: completed_by_launch,
+                own_life: self.known_shots.own_life.clone(),
                 ..Default::default()
             },
             recent_own_paths: self.recent_own_paths.clone(),
@@ -599,7 +602,11 @@ impl BotState {
 
     /// Update a position from a simulated/test state that is not evidence of a spawn.
     pub fn set_player_position(&mut self, player_id: u32, position: Point) {
-        self.player_positions.insert(player_id, position);
+        let old = self.player_positions.insert(player_id, position);
+        if Some(player_id) == self.own_id && old.as_ref() != self.player_positions.get(&player_id) {
+            // We were placed again (respawn, join or new map): a new life.
+            self.known_shots.own_life.clear();
+        }
         self.reset_near_miss_paths();
     }
 
@@ -1212,7 +1219,7 @@ impl TargetingPolicy {
         let coarse: Vec<_> = (2..=max_velocity)
             .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
             .collect();
-        let is_known = |(velocity, angle)| state.is_known_shot(start, velocity, f64::from(angle));
+        let is_known = |(velocity, angle)| state.is_known_shot(velocity, f64::from(angle));
         if !map.planets.is_empty()
             && state
                 .map_belief
@@ -1315,12 +1322,9 @@ impl TargetingPolicy {
         // Deliberately repeating an already-observed shot supplies no new field information,
         // so rank only candidates with unknown outcomes when any exist. If every legal
         // candidate is known, fall back to the full pool rather than skipping the shot.
-        let start_point = start.clone();
         let mut pool: Vec<ShotChoice> = candidates
             .iter()
-            .filter(|candidate| {
-                !state.is_known_shot(&start_point, candidate.velocity, candidate.angle_degrees)
-            })
+            .filter(|candidate| !state.is_known_shot(candidate.velocity, candidate.angle_degrees))
             .copied()
             .collect();
         if pool.is_empty() {
@@ -1394,7 +1398,7 @@ impl TargetingPolicy {
         };
 
         let mut confirm = |velocity, angle, victim, observed_tick: Option<f64>| {
-            if !running() || state.is_known_shot(start, velocity, angle) {
+            if !running() || state.is_known_shot(velocity, angle) {
                 return None;
             }
             decision.candidates += 1;
@@ -1828,8 +1832,8 @@ mod tests {
                 velocity: 3.0,
             });
         }
-        assert!(!state.is_known_shot(&launch, 3, 0.125));
-        assert!(state.is_known_shot(&launch, 3, 15.0));
+        assert!(!state.is_known_shot(3, 0.125));
+        assert!(state.is_known_shot(3, 15.0));
 
         for angle in [0.125, 15.0] {
             state.observe(&ServerEvent::ShotFin {
@@ -1857,7 +1861,7 @@ mod tests {
                 "angle_degrees": 0.125
             }));
         let restored = BotState::from_diagnostic_snapshot(&snapshot).unwrap();
-        assert!(restored.is_known_shot(&launch, 3, 15.0));
+        assert!(restored.is_known_shot(3, 15.0));
         assert_eq!(
             restored.diagnostic_snapshot()["known_shots"],
             serde_json::json!([deliberate])
@@ -1880,9 +1884,8 @@ mod tests {
         assert_eq!(restored.own_id, state.own_id);
         assert_eq!(restored.player_positions, state.player_positions);
         assert_eq!(restored.known_shots.ordered, state.known_shots.ordered);
-        let launch = Point { x: 100.0, y: 100.0 };
-        assert!(restored.is_known_shot(&launch, 7, -14.375));
-        assert!(!restored.is_known_shot(&launch, 7, -14.376));
+        assert!(restored.is_known_shot(7, -14.375));
+        assert!(!restored.is_known_shot(7, -14.376));
         assert_eq!(restored.covered_cells, state.covered_cells);
         assert_eq!(restored.in_flight, state.in_flight);
         assert_eq!(
@@ -2078,9 +2081,9 @@ mod tests {
         let snapshot = state.snapshot_for_aim();
 
         state.observe(&observed_shot((launch.x, launch.y), 8.0, 5));
-        assert!(snapshot.is_known_shot(&launch, 8, 4));
-        assert!(!snapshot.is_known_shot(&launch, 8, 5));
-        assert!(state.is_known_shot(&launch, 8, 5));
+        assert!(snapshot.is_known_shot(8, 4));
+        assert!(!snapshot.is_known_shot(8, 5));
+        assert!(state.is_known_shot(8, 5));
         let recorded = state.decision_history(prefix, &[]).unwrap();
         assert_eq!(
             recorded
@@ -2321,20 +2324,62 @@ mod tests {
     fn map_change_forgets_completed_and_in_flight_shots() {
         // Old-map paths must not exclude shots when a new map reuses a launch position.
         let mut state = flat_field_state();
-        let launch = Point { x: 100.0, y: 100.0 };
         state.observe(&observed_shot((100.0, 100.0), 3.0, 0));
         state.observe(&ServerEvent::ShotBegin {
             player_id: 1,
             angle: 10.0,
             velocity: 4.0,
         });
-        assert!(state.is_known_shot(&launch, 3, 0));
-        assert!(state.is_known_shot(&launch, 4, 10));
+        assert!(state.is_known_shot(3, 0));
+        assert!(state.is_known_shot(4, 10));
 
         state.observe(&ServerEvent::Planets { planets: vec![] });
 
-        assert!(!state.is_known_shot(&launch, 3, 0));
-        assert!(!state.is_known_shot(&launch, 4, 10));
+        assert!(!state.is_known_shot(3, 0));
+        assert!(!state.is_known_shot(4, 10));
+    }
+
+    #[test]
+    fn respawn_forgets_the_previous_lifes_shots() {
+        let mut state = flat_field_state();
+        state.observe(&observed_shot((100.0, 100.0), 3.0, 0));
+        state.observe(&ServerEvent::ShotBegin {
+            player_id: 1,
+            angle: 10.0,
+            velocity: 4.0,
+        });
+        assert!(state.is_known_shot(3, 0));
+        assert!(state.is_known_shot(4, 10));
+
+        state.observe(&ServerEvent::PlayerPosition {
+            player_id: 1,
+            x: 700.0,
+            y: 300.0,
+        });
+        assert!(!state.is_known_shot(3, 0));
+        assert!(!state.is_known_shot(4, 10));
+        // The old life's shot survives the death and finishes later: it stays out of this life.
+        state.observe(&ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 10.0,
+            velocity: 4.0,
+            points: vec![Point { x: 100.0, y: 100.0 }, Point { x: 150.0, y: 100.0 }],
+        });
+        assert!(!state.is_known_shot(4, 10));
+        assert_eq!(
+            state.known_shots.ordered.len(),
+            2,
+            "the map history keeps both"
+        );
+
+        // An opponent's respawn keeps our life's shots.
+        state.observe(&observed_shot((700.0, 300.0), 5.0, 20));
+        state.observe(&ServerEvent::PlayerPosition {
+            player_id: 2,
+            x: 520.0,
+            y: 100.0,
+        });
+        assert!(state.is_known_shot(5, 20));
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use crate::in_flight::FlightPaths;
-use crate::protocol::Point;
 use crate::strategy::{BotState, PreparedRoute, TargetingPolicy, TargetingSettings};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +11,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 pub(super) struct RouteBatch {
     epoch: u64,
     pub belief_version: Option<u64>,
-    own: u32,
-    origin: Point,
     pub routes: Arc<[PreparedRoute]>,
     pub search_time: Duration,
     pub ready_at: Instant,
@@ -87,18 +84,11 @@ impl RoutePool {
             .spawn(move || {
                 while let Ok(work) = jobs.recv() {
                     let started = Instant::now();
-                    let own = work
-                        .state
-                        .own_id()
-                        .expect("placement checked before submission");
-                    let origin = work.state.player_positions()[&own].clone();
                     let routes = TargetingPolicy::new(work.settings).prepare_routes(&work.state);
                     let search_time = started.elapsed();
                     let _ = work.reply.send(RouteBatch {
                         epoch: work.epoch,
                         belief_version: work.belief_version,
-                        own,
-                        origin,
                         routes: routes.into(),
                         search_time,
                         ready_at: Instant::now(),
@@ -169,7 +159,8 @@ pub(super) struct RouteSearch<'a> {
     pending: bool,
     new_projectile: bool,
     last_flight_submit: Option<Instant>,
-    // Old-roster routes can still propose an unchanged pair. Validation checks all blockers.
+    // Routes from the current own life on this map. Opponent moves keep the batch:
+    // verification drops routes whose victim moved and checks all blockers.
     batch: Option<RouteBatch>,
 }
 
@@ -274,19 +265,24 @@ impl<'a> RouteSearch<'a> {
         self.pending
     }
 
-    pub fn usable(&self, state: &BotState, epoch: u64) -> Option<&RouteBatch> {
-        self.batch.as_ref().filter(|batch| {
-            epoch == batch.epoch
-                && state.own_id() == Some(batch.own)
-                && state.player_positions().get(&batch.own) == Some(&batch.origin)
-        })
+    pub fn usable(&self, epoch: u64) -> Option<&RouteBatch> {
+        self.batch.as_ref().filter(|batch| epoch == batch.epoch)
+    }
+
+    /// Our life or the map ended: drop the batch and ignore replies to earlier submissions.
+    /// Spawns are random, so routes from an old placement never apply again.
+    pub fn reset(&mut self) {
+        (self.reply, self.replies) = mpsc::channel();
+        self.batch = None;
+        self.pending = false;
+        self.last_submitted = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ServerEvent;
+    use crate::protocol::{Point, ServerEvent};
 
     #[test]
     fn worker_publishes_routes_without_a_firing_request() {
@@ -316,9 +312,43 @@ mod tests {
         assert!(search.flight_paths(6, Some(7)).is_none());
         assert!(search.flight_paths(5, None).is_none());
         search.batch = Some(prepared);
-        assert!(search.usable(&state, 5).is_some());
-        assert!(search.usable(&state, 6).is_none());
-        state.set_player_position(1, Point { x: 105.0, y: 100.0 });
-        assert!(search.usable(&state, 5).is_none());
+        assert!(search.usable(5).is_some());
+        assert!(search.usable(6).is_none());
+    }
+
+    #[test]
+    fn routes_from_a_previous_life_are_not_offered_after_respawn() {
+        let pool = RoutePool::spawn().unwrap();
+        let mut search = RouteSearch::new(&pool);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        search.start(TargetingSettings::default(), || {
+            Some((5, None, state.clone()))
+        });
+        assert!(search.pending());
+
+        // Respawn while the old life's routes are still being prepared.
+        search.reset();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pool.idle.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "route worker did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        search.accept_results();
+        assert!(search.usable(5).is_none());
+
+        // The new life submits at once and gets its own batch.
+        state.set_player_position(1, Point { x: 100.0, y: 300.0 });
+        search.start(TargetingSettings::default(), || {
+            Some((5, None, state.clone()))
+        });
+        assert!(search.pending());
+        let fresh = search.replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        search.batch = Some(fresh);
+        assert!(search.usable(5).is_some());
+        search.reset();
+        assert!(search.usable(5).is_none());
     }
 }
