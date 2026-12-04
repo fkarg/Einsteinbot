@@ -116,7 +116,7 @@ cargo run -- --config einsteinbot.toml
 
 For example, `record = false`, `EINSTEINBOT_RECORD=false` or `--no-record` all disable recording; `dummy = true`, `EINSTEINBOT_DUMMY=true` or `--dummy` all enable dummy shots.
 
-During the first 12 completed paths in each map, a strong exact planet fit can skip its backup fits, and each accepted planet birth ends the current search slice for earlier publication. That slice does not count against the slices owed for the path. The estimator uses the existing evidence check and needs no model file. [M4 replay results](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
+During the first 12 completed paths in each map, a strong exact planet fit can skip its backup fits, and each accepted planet birth ends the current search slice for earlier publication. The estimator uses the existing evidence check and needs no model file. [M4 replay results](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
 
 ## Planet count
 

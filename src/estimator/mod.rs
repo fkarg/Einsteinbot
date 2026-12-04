@@ -732,10 +732,6 @@ impl Estimator {
                 self.slices_left += usize::from(spent < self.settings.slice_evaluations);
                 return None;
             }
-            // Neither is a slice that ended early to publish an opening birth.
-            if result == SearchStep::YieldedBirth {
-                self.slices_left += usize::from(spent < self.settings.slice_evaluations);
-            }
             if changed {
                 let theta = self.search.theta.clone();
                 return Some(self.publish(&theta, None, false));
