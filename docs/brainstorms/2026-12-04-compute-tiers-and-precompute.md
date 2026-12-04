@@ -51,6 +51,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - Assumption (session, 2026-12-04, from D7's wording): D7's goal is better shot choices with calibrated probabilities; explicit marginalization is the user's suggested means, kept while it earns its place by measurement.
 
+- D10 (user, 2026-12-04, on P5): worth including if we get a proper uncertainty estimate from the leftover map correction along the path (as far as known) plus a term for what we don't know, calibrated to accuracy or at least to a spread measure by flight ticks. Use it to aim for the middle: pick or refine controls that centre the predicted spread on the target. Added to P5b.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
