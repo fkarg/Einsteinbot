@@ -45,7 +45,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | ID | Scope | Status |
 | --- | --- | --- |
 | P1 | Deferred opening backup (D1) | accepted 2026-12-04, delegated |
-| P2 | Spawn-cache cleanup (U3) | accepted 2026-12-04, delegated |
+| P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check owed: no server on 3490. `observed_spawn_locations` (viewer and coordination contract) left for the user |
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
 
