@@ -15,9 +15,12 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - Live, M4 Low Power Mode, 1 bot vs 3 sample bots, 4 min: 1.9 of 10 cores on average (0.05–3.8 per 10 s). No thread QoS is set. Low Power Mode roughly halves throughput; compare arms, not absolute ms.
 - Spawns: every spawn and respawn is a fresh uniform draw inside a potential band `[0.9·mean, +40]` with 208-unit spacing (NewtonWars `simulation.c:136-197`); planets re-roll every round. 99.4% of 1,913 recorded spawns fall in the recomputed band. Own respawns land within 20 units of an earlier own spawn 3% of the time (chance level). Own position is fixed for a life.
-- Targeting on a mature map: 13/75 ms median/p95 serial; recomputed from scratch on each 1 s energy poll. `--precompute-targets` (off) prepares up to 4 nearest opponents at energy caps 12/24/50; its warm shadow had 0 usable of 238 aims. No Pareto frontier over accuracy, ticks and energy is precomputed at spawn time.
+- Targeting on a mature map: 13/75 ms median/p95 serial; recomputed from scratch on each 1 s energy poll. `--precompute-targets` (off) prepares up to 4 nearest opponents at energy caps 12/24/50; its warm shadow had 0 usable of 238 aims. A Pareto filter over launch velocity, flight ticks and geometric miss offset exists only in that opt-in lane (`prepared.rs:22-31, 216-301`); it refreshes on a 300 ms timer, not on spawns, and its accuracy axis is not a hit confidence (I2).
+- Verification (I2): re-simulates every prepared route with diagnostics (repeating the preparation's simulation), forecasts own-projectile races, may repeat for fractional routes, then checks residual agreement. 6–7 ms p95 in M4 replay, 14–16 ms p95 at eight clients on Jolly; no per-stage breakdown. Prepared shots are rejected on any `world_revision` change (any player's position, shot or planet event). Shadow 0/238 breakdown: 128 no batch, 102 world events, 3 belief change.
 - Offline spawn wave: 24–26 oracle race-safe choices vs 23 fresh Newton vs 8 stale routes on 80 moved-target pairs; build 2.6 ms, verification 3.9 ms. Not wired live.
 - Opening guard: bars of 3, 5, 10 nats did not fix capture 186 (stays ~700 ms sustained); no guard gives ~195 ms on 186 but loses synthetic gains (35414 ~1,020 vs ~723 ms).
+
+- Energy (I3): server adds `rate/60` per step (default rate 4, cap 200); shot costs its velocity; kill gives half the victim's energy; death and new map reset to 20. The server keeps a sent shot pending and fires it on the first step with enough energy (`simulation.c:441-447`). Replies only on request (`u`, 16-byte reply). Remote byte budget about 20 B/s, loopback exempt; polls are 21% of sent bytes. Measured rate: local exactly 4.00/s; remote LAN server 1.60–2.01/s (sd 4.4% within a capture). Local count predicts the next report to p99 0.07 (local) / 0.42 (remote) between kills and deaths; own kills and deaths break it by about 10. 24% of 7,636 recent decisions waited on low energy. `PlayerLedger` already counts energy for every player.
 
 ## User policies
 
@@ -43,9 +46,21 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | --- | --- | --- |
 | P1 | Deferred opening backup (D1) | accepted 2026-12-04, delegated |
 | P2 | Spawn-cache cleanup (U3) | accepted 2026-12-04, delegated |
-| I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | running |
-| I3 | Read-only: energy rate, timing and polling | running |
+| I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
+| I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
+
+## Round 1 (prepared 2026-12-04)
+
+Session assessment before the peer:
+- Q1 energy: ledger-triggered decisions with a sparse poll (I3 design 1): poll fast for the first seconds of a map to learn the rate, after own kills and deaths, and every 3 s otherwise; trigger decisions when the ledger says a useful shot is affordable. Server-side arming later, as its own closed-loop test.
+- Q2 architecture: B (wave plus per-opponent Pareto set, rebuilt on own spawn, opponent spawn and substantial map change), after I2's architecture-independent fixes (stored exact paths per belief version, lazy rank-order verification, narrowed invalidation, diagnostics only for the chosen shot).
+- Q3 fire-time check: roster, blockers, own projectiles and energy exact at fire time (µs on a stored path); map may be stale within the change detector and timer.
+- Q4 change detector: planet-set change plus a timer first; per-path field-change bound as a follow-up experiment.
+- Q5 accuracy axis: keep the geometric offset now; add a hit-probability score once measured.
+- Decided by the session (small): precompute threads at utility QoS, verification and estimator at user-initiated.
 
 ## Peer record
 
 - 2026-12-04 Codex `gpt-6.2-sol`, design mode, tiers brief: proposed the deferred backup independently (D1 matched), added M1/M2 (added verification), argued against fixed early/mid/late settings and against audits and respawn speculation in the first budget. OpenCode failed.
+- 2026-12-04 Round 1, Codex `gpt-6.2-sol`, design mode (OpenCode failed again). Impact: Q1 added a distinction (deciding on predicted energy vs sending on it; a sent shot cannot be cancelled), adopted. Q2 matched B. Q3 added that the fast path must be tied to the exact outgoing control (fractional adjustments need exact verification), adopted. Q4 dissent: geometry trigger on active paths plus maximum age and coalescing, vs session's planet-set change plus timer. Q5 dissent: robustness score over a panel of belief perturbations, vs session's keep-offset-for-now. Five falsifications named.
+
