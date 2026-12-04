@@ -485,11 +485,15 @@ fn run_session(
         let read = if let Some(wake) = &mut target_wake {
             // Wake for the firing controller's next deadline, at most every 20 ms (a fixed 20 ms
             // timer can miss a 16.7 ms server step).
+            // A deadline already passed is one the loop could not act on yet (map wait, board
+            // mode, a running refresh): the 20 ms timer covers it, no busy loop.
             let now = Instant::now();
-            let timeout = firing
-                .next_wake(now)
-                .saturating_duration_since(now)
-                .min(AIM_POLL_INTERVAL);
+            let deadline = firing.next_wake(now);
+            let timeout = if deadline > now {
+                (deadline - now).min(AIM_POLL_INTERVAL)
+            } else {
+                AIM_POLL_INTERVAL
+            };
             match wake.wait(stream, timeout) {
                 Ok(true) => stream.read(&mut buffer),
                 Ok(false) => Err(io::ErrorKind::WouldBlock.into()),
@@ -858,7 +862,9 @@ fn run_session(
                     );
                 } else if let Some(shot) = result.outcome.choice {
                     let max_age = if result.verified.is_some() {
+                        // Prepared ages count from the dispatch (`prepared_state_changed`).
                         PREPARED_HELD_MAX_AGE
+                            .saturating_sub(now.saturating_duration_since(result.job.dispatched_at))
                     } else {
                         HELD_MAX_AGE
                     };
@@ -1086,6 +1092,7 @@ fn run_session(
 
         let now = Instant::now();
         planner.budget().set_step_rate(bot_state.step_rate(), now);
+        firing.set_step_rate_hint(bot_state.measured_step_rate());
         firing.set_budget_tight(planner.budget().level(now) < TIGHT_LEVEL);
         if firing.poll_due(now) {
             match planner.energy_poll(now) {

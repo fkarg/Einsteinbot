@@ -31,7 +31,7 @@ pub const MAX_ARM_LEAD_TICKS: i64 = 2;
 /// A measured period this close to 1000/60 ms is taken as the pinned 60 Hz clock.
 const PINNED_TOLERANCE: f64 = 0.003;
 /// Anchors this many steps apart measure the period.
-const PERIOD_MIN_STEPS: i64 = 120;
+const PERIOD_MIN_STEPS: i64 = 300;
 const ANCHOR_HISTORY: Duration = Duration::from_secs(10);
 /// Without a pinned clock only recent anchors place the step boundaries (E2: the remote period
 /// drifts by a step within 2-5 s).
@@ -82,31 +82,48 @@ fn signed_ms(at: Instant, base: Instant) -> f64 {
 /// Server step index of local arrival times.
 #[derive(Clone, Debug)]
 pub struct StepClock {
-    /// Arrival time of a message sent in a known step, oldest first.
-    anchors: VecDeque<(Instant, i64)>,
+    /// Arrival time of a message sent in a known step, oldest first, with its chain: steps of
+    /// one chain are counted from each other (energy, armed shots); a step the clock labelled
+    /// itself starts a new chain, since it may be off by one from the previous one.
+    anchors: VecDeque<(Instant, i64, u64)>,
+    chain: u64,
     period_ms: f64,
     pinned: bool,
+    /// The period was measured (not the assumed 1000/60 ms).
+    measured: bool,
 }
 
 impl Default for StepClock {
     fn default() -> Self {
         Self {
             anchors: VecDeque::new(),
+            chain: 0,
             period_ms: PINNED_STEP_MS,
             pinned: false,
+            measured: false,
         }
     }
 }
 
 impl StepClock {
-    /// A message sent in `step` arrived at `at`.
-    pub fn anchor(&mut self, at: Instant, step: i64) {
-        self.anchors.push_back((at, step));
+    /// A message sent in `step` arrived at `at`. `counted` steps were counted from an earlier
+    /// anchor (energy, an armed shot); others were labelled by this clock and start a new chain.
+    /// Only a chain measures the period: clock labels would just repeat the assumed one.
+    pub fn anchor(&mut self, at: Instant, step: i64, counted: bool) {
+        if !counted {
+            self.chain += 1;
+        }
+        self.anchors.push_back((at, step, self.chain));
         while self.anchors.len() > 2 && at.duration_since(self.anchors[0].0) > ANCHOR_HISTORY {
             self.anchors.pop_front();
         }
-        let (first_at, first_step) = self.anchors[0];
+        let chain = self.chain;
+        let Some(&(first_at, first_step, _)) = self.anchors.iter().find(|anchor| anchor.2 == chain)
+        else {
+            return;
+        };
         if step - first_step >= PERIOD_MIN_STEPS {
+            self.measured = true;
             let measured = signed_ms(at, first_at) / (step - first_step) as f64;
             self.pinned = (measured / PINNED_STEP_MS - 1.0).abs() < PINNED_TOLERANCE;
             self.period_ms = if self.pinned {
@@ -130,13 +147,13 @@ impl StepClock {
     }
 
     pub fn latest_anchor(&self) -> Option<Instant> {
-        self.anchors.back().map(|&(at, _)| at)
+        self.anchors.back().map(|&(at, _, _)| at)
     }
 
     /// The recent anchor that arrived earliest relative to its step: arrival delay is never
     /// negative, so it places the step boundaries best.
     fn reference(&self) -> Option<(Instant, i64)> {
-        let &(last_at, last_step) = self.anchors.back()?;
+        let &(last_at, last_step, _) = self.anchors.back()?;
         let window = if self.pinned {
             ANCHOR_HISTORY
         } else {
@@ -147,7 +164,7 @@ impl StepClock {
         };
         self.anchors
             .iter()
-            .copied()
+            .map(|&(at, step, _)| (at, step))
             .filter(|(at, _)| last_at.duration_since(*at) <= window)
             .min_by(|a, b| lateness(a).total_cmp(&lateness(b)))
     }
@@ -270,6 +287,8 @@ impl EnergyLedger {
     }
 
     fn shot(&mut self, step: i64, velocity: f64) {
+        // A shot reported after a reply cannot have fired before that reply's step.
+        let step = self.anchor.map_or(step, |anchor| step.max(anchor.step));
         self.shots.push((step, velocity));
     }
 
@@ -287,14 +306,20 @@ impl EnergyLedger {
 /// Candidate rates (`rate`, steps) that turn `from` into `to` in steps consistent with
 /// `elapsed_ms`, repeating the server's per-step addition. Rates are multiples of 0.1 (server
 /// configuration values); integer rates first, then by distance from the nominal step count.
-fn rate_candidates(from: f64, to: f64, spent: f64, elapsed_ms: f64) -> Vec<(f64, i64)> {
+fn rate_candidates(
+    from: f64,
+    to: f64,
+    spent: f64,
+    elapsed_ms: f64,
+    step_ms: f64,
+) -> Vec<(f64, i64)> {
     let gained = to - from + spent;
-    let nominal = elapsed_ms / PINNED_STEP_MS;
+    let nominal = elapsed_ms / step_ms;
     if gained <= 0.0 || nominal < 3.0 {
         return Vec::new();
     }
     let mut candidates = Vec::new();
-    let lowest = ((0.6 * nominal).floor() as i64).max(1);
+    let lowest = ((0.4 * nominal).floor() as i64).max(1);
     let highest = (1.15 * nominal).ceil() as i64 + 1;
     for steps in lowest..=highest {
         let rate = 60.0 * gained / steps as f64;
@@ -325,6 +350,7 @@ fn rate_candidates(from: f64, to: f64, spent: f64, elapsed_ms: f64) -> Vec<(f64,
 #[derive(Clone, Copy, Debug)]
 struct LastReply {
     at: Instant,
+    step: i64,
     energy: f64,
     /// Own shot velocities since (their steps are not needed to learn the rate).
     spent: f64,
@@ -490,6 +516,10 @@ pub struct FiringController<T> {
     policy: PollPolicy,
     tight: bool,
     lead_ticks: i64,
+    /// Server steps per second measured from shot lengths, when known (`BotState::step_rate`).
+    step_rate_hint: Option<f64>,
+    /// An armed shot that went stale while its re-aim replacement is held.
+    stale_armed: Option<Armed>,
 }
 
 impl<T> FiringController<T> {
@@ -514,6 +544,8 @@ impl<T> FiringController<T> {
             policy,
             tight: false,
             lead_ticks: lead_ticks.clamp(0, MAX_ARM_LEAD_TICKS),
+            step_rate_hint: None,
+            stale_armed: None,
         }
     }
 
@@ -680,14 +712,18 @@ impl<T> FiringController<T> {
                 velocity,
                 max_age,
             } => {
-                if let Phase::Armed(armed) = &self.phase {
-                    if armed.stale
-                        && let Some((send_at, plan)) = self.plan(velocity, now)
+                if let Phase::Armed(armed) = self.phase {
+                    if !armed.stale {
+                        return SearchAction::None;
+                    }
+                    if let Some((send_at, plan)) = self.plan(velocity, now)
                         && send_at <= now
                     {
                         return SearchAction::Replace(payload, plan);
                     }
-                    return SearchAction::None;
+                    // Hold the replacement: sent on its own schedule (never early), it replaces
+                    // the stale pending shot unless that fires first.
+                    self.stale_armed = Some(armed);
                 }
                 self.waited = None;
                 self.phase = Phase::Held(Held {
@@ -720,7 +756,9 @@ impl<T> FiringController<T> {
             return None;
         };
         let (send_at, plan) = self.plan(held.velocity, now)?;
-        if now < send_at {
+        if now < send_at
+            || (held.refreshing && now.saturating_duration_since(held.received) > held.max_age)
+        {
             return None;
         }
         let Phase::Held(held) = std::mem::replace(&mut self.phase, Phase::Idle) else {
@@ -730,6 +768,7 @@ impl<T> FiringController<T> {
     }
 
     pub fn sent(&mut self, now: Instant, plan: FirePlan) {
+        self.stale_armed = None;
         self.phase = Phase::Armed(Armed {
             plan,
             sent_at: now,
@@ -768,14 +807,18 @@ impl<T> FiringController<T> {
                 let spent: f64 = self.ledger.shots.iter().map(|shot| shot.1).sum();
                 let step =
                     anchor.step + ((energy - anchor.energy + spent) / per_step).round() as i64;
-                let plausible = clock_step.is_none_or(|clock| {
-                    (step - clock).abs() <= 3.max((step - anchor.step).abs() / 20)
-                });
+                // Before the period is measured the clock may run at the wrong speed.
+                let plausible = !self.clock.measured
+                    || clock_step.is_none_or(|clock| {
+                        (step - clock).abs() <= 3.max((step - anchor.step).abs() / 20)
+                    });
                 (step >= anchor.step && plausible).then_some(step)
             });
-        let step = from_energy.or(clock_step).unwrap_or(0);
-        self.learn_rate(now, energy);
-        let predicted = self.ledger.reply(step, energy);
+        let had_rate = self.ledger.per_step.is_some();
+        let learned_step = self.learn_rate(now, energy);
+        let step = from_energy.or(learned_step).or(clock_step).unwrap_or(0);
+        // The reply that teaches the rate is no prediction of it.
+        let predicted = self.ledger.reply(step, energy).filter(|_| had_rate);
         let residual = predicted.map(|predicted| energy - predicted);
         if let (Some(residual), Some(per_step)) = (residual, self.ledger.per_step) {
             if residual.abs() > per_step / 2.0 {
@@ -790,10 +833,12 @@ impl<T> FiringController<T> {
                 self.rate_mismatches = 0;
             }
         }
-        self.clock.anchor(now, step);
+        self.clock
+            .anchor(now, step, from_energy.or(learned_step).is_some());
         self.first_anchor.get_or_insert(now);
         self.last_reply = Some(LastReply {
             at: now,
+            step,
             energy,
             spent: 0.0,
             disturbed: false,
@@ -811,10 +856,12 @@ impl<T> FiringController<T> {
     }
 
     /// Learn `rate / 60` from consecutive undisturbed replies: a candidate after two, confirmed
-    /// by a third.
-    fn learn_rate(&mut self, now: Instant, energy: f64) {
+    /// by a third. Returns the reply's step from the candidate's step count. Energy alone cannot
+    /// tell rate 4 at 60 steps per second from rate 2 at 30; the step rate measured from shot
+    /// lengths (`set_step_rate_hint`) or else 60 per second picks among them.
+    fn learn_rate(&mut self, now: Instant, energy: f64) -> Option<i64> {
         if self.ledger.per_step.is_some() {
-            return;
+            return None;
         }
         let Some(last) = self.last_reply.filter(|last| {
             !last.disturbed
@@ -822,17 +869,30 @@ impl<T> FiringController<T> {
                 && energy < ENERGY_LIMIT - 1.0
                 && now.duration_since(last.at) >= Duration::from_millis(150)
         }) else {
-            return;
+            return None;
         };
         let elapsed = signed_ms(now, last.at);
-        let candidates = rate_candidates(last.energy, energy, last.spent, elapsed);
-        match self.rate_learning {
-            Some(rate) if candidates.iter().any(|&(candidate, _)| candidate == rate) => {
-                self.ledger.per_step = Some(rate / 60.0);
-                self.rate_learning = None;
-            }
-            _ => self.rate_learning = candidates.first().map(|&(rate, _)| rate),
+        let step_ms = self
+            .step_rate_hint
+            .filter(|rate| rate.is_finite() && *rate > 1.0)
+            .map_or(PINNED_STEP_MS, |rate| 1000.0 / rate);
+        let candidates = rate_candidates(last.energy, energy, last.spent, elapsed, step_ms);
+        let chosen = match self.rate_learning {
+            Some(rate) => candidates.iter().find(|&&(candidate, _)| candidate == rate),
+            None => None,
+        };
+        if let Some(&(rate, steps)) = chosen {
+            self.ledger.per_step = Some(rate / 60.0);
+            self.rate_learning = None;
+            return Some(last.step + steps);
         }
+        self.rate_learning = candidates.first().map(|&(rate, _)| rate);
+        None
+    }
+
+    /// Server steps per second measured from shot lengths.
+    pub fn set_step_rate_hint(&mut self, steps_per_second: Option<f64>) {
+        self.step_rate_hint = steps_per_second;
     }
 
     fn disturb(&mut self) {
@@ -846,14 +906,19 @@ impl<T> FiringController<T> {
         let observed = self.clock.sent_step(now).unwrap_or(0);
         let armed = match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Armed(armed) if armed.plan.velocity == velocity => Some(armed),
-            _ => None,
+            _ => self
+                .stale_armed
+                .filter(|armed| armed.plan.velocity == velocity),
         };
+        self.stale_armed = None;
         let lateness = armed.map(|armed| observed - armed.plan.affordable_step);
         let fire_step = match (armed, lateness) {
             // The shot waited for energy, so it fired exactly on its first affordable step: a
             // free anchor (E2: arrival jitter is about a step at p90).
-            (Some(armed), Some(late)) if armed.plan.energy_limited && late.abs() <= 1 => {
-                self.clock.anchor(now, armed.plan.affordable_step);
+            (Some(armed), Some(late))
+                if armed.plan.energy_limited && armed.plan.ledger_exact && late.abs() <= 1 =>
+            {
+                self.clock.anchor(now, armed.plan.affordable_step, true);
                 armed.plan.affordable_step
             }
             (Some(armed), Some(_)) if armed.plan.energy_limited => {
@@ -879,6 +944,7 @@ impl<T> FiringController<T> {
     }
 
     fn respawned(&mut self, now: Instant) {
+        self.stale_armed = None;
         let step = self.clock.next_step(now).unwrap_or(0);
         self.ledger.reset(step);
         self.disturb();
@@ -1123,24 +1189,82 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_server_gets_its_measured_period_and_never_an_early_send() {
+        // 48 steps per second, rate 2, replies every 250 ms then every 5 s.
+        let start = Instant::now();
+        let step_ms = 1000.0 / 48.0;
+        let per_step = 2.0 / 60.0;
+        let arrival = |step: i64| shifted(start, step as f64 * step_ms);
+        let mut firing = FiringController::<u32>::new(start, PollPolicy::Ledger, 2);
+        let mut step = 0;
+        for _ in 0..4 {
+            firing.poll_sent(arrival(step));
+            firing.energy_reply(arrival(step), server_energy(20.0, per_step, step));
+            step += 12;
+        }
+        assert_eq!(firing.ledger.per_step, Some(per_step));
+        for _ in 0..3 {
+            step += 240;
+            let record = firing.energy_reply(arrival(step), server_energy(20.0, per_step, step));
+            assert!(record.step_from_energy);
+            assert_eq!(record.residual, Some(0.0));
+        }
+        assert!(!firing.clock.pinned());
+        assert!((firing.clock.period_ms() - step_ms).abs() < 0.01);
+        let now = arrival(step) + Duration::from_millis(2);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 50.0,
+                max_age: Duration::from_secs(60),
+            },
+        );
+        // Step labels may be offset from the server's by a constant (the first replies are
+        // labelled by the clock); compare with the server's own first affordable step.
+        let (send_at, _) = firing.plan(50.0, now).unwrap();
+        let affordable = (0..)
+            .find(|&n| server_energy(20.0, per_step, n) >= 50.0)
+            .unwrap();
+        assert!(send_at + Duration::from_micros(10) >= arrival(affordable - 2));
+        assert!(send_at <= arrival(affordable - 1));
+    }
+
+    #[test]
+    fn a_shot_reported_after_a_reply_is_charged_from_that_reply_on() {
+        let per_step = 4.0 / 60.0;
+        let mut ledger = EnergyLedger {
+            per_step: Some(per_step),
+            ..Default::default()
+        };
+        ledger.reply(10, 30.0);
+        ledger.shot(9, 10.0);
+        assert_eq!(
+            ledger.energy_at(12),
+            Some(server_energy(30.0 - 10.0, per_step, 2))
+        );
+    }
+
+    #[test]
     fn a_pinned_clock_uses_exact_sixtieths_and_the_earliest_anchor() {
         let start = Instant::now();
         let mut clock = StepClock::default();
-        clock.anchor(start + Duration::from_millis(3), 0);
-        clock.anchor(at(start, 60) + Duration::from_millis(1), 60);
-        clock.anchor(at(start, 150), 150);
+        clock.anchor(start + Duration::from_millis(3), 0, true);
+        clock.anchor(at(start, 60) + Duration::from_millis(1), 60, true);
+        clock.anchor(at(start, 350), 350, true);
         assert!(clock.pinned());
         assert_eq!(clock.period_ms(), PINNED_STEP_MS);
-        // The on-time anchor at step 150 places the boundaries.
-        let time = clock.time_of(300).unwrap();
-        assert!(signed_ms(time, at(start, 300)).abs() < 0.01);
-        assert_eq!(clock.next_step(at(start, 300) + STEP / 2), Some(301));
+        // The on-time anchor at step 350 places the boundaries.
+        let time = clock.time_of(600).unwrap();
+        assert!(signed_ms(time, at(start, 600)).abs() < 0.01);
+        assert_eq!(clock.next_step(at(start, 600) + STEP / 2), Some(601));
         // An irregular server: its measured period is used and re-anchoring follows it.
         let mut slow = StepClock::default();
-        slow.anchor(start, 0);
-        slow.anchor(start + Duration::from_millis(2_500), 120);
+        slow.anchor(start, 0, true);
+        slow.anchor(start + Duration::from_millis(6_250), 300, true);
         assert!(!slow.pinned());
-        assert!((slow.period_ms() - 2_500.0 / 120.0).abs() < 1e-9);
+        assert!((slow.period_ms() - 6_250.0 / 300.0).abs() < 1e-9);
     }
 
     #[test]

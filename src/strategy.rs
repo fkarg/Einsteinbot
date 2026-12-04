@@ -519,6 +519,11 @@ impl BotState {
         });
     }
 
+    /// Server steps per second measured from shot lengths, `None` before the first long shot.
+    pub fn measured_step_rate(&self) -> Option<f64> {
+        self.step_rate
+    }
+
     /// Server steps per second: measured, else `in_flight::DEFAULT_STEP_RATE`.
     pub fn step_rate(&self) -> f64 {
         self.step_rate.unwrap_or(DEFAULT_STEP_RATE)

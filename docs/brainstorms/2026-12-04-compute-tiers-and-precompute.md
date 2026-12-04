@@ -177,6 +177,29 @@ Chosen shot, wait reason and verified/unverified agree on 1,289/1,289 `same` dec
 
 Live check (2026-12-04, local server, 150 s each, release, `--precompute-targets` with recording into a scratch database, three sample bots, default map wait): after 140 decisions, 6 prepared shots (5 re-simulated after a belief update, 1 on a stored path, one simulation each), no discards, no panics, `energy_to_write_us` 374–525 ms; main `57ec073` 136 decisions, 12 prepared shots, no discards, no panics, 315–521 ms. Energy-to-write is dominated by the 300/500 ms map wait in both. Most ready batches had no eligible route (energy or moved victims). The runs are too short to show the rejection change.
 
+## P6 results
+
+Branch `worktree-agent-a83b59b0fa3d3ab1e`, `62ac66e`; contracts in [runtime contracts](../runtime-contracts.md#firing-control-p6).
+
+Design as built: a pure `FiringController` (`src/firing.rs`) inside the session loop, with the step clock, an exact energy ledger, the search triggers and deadlines, holding and arming, and the poll schedule; the session keeps socket I/O, the worker, the map wait and the fire-time check, and wakes at the controller's next deadline (at most 20 ms). Decisions now start on named events and deadlines, not on energy replies; the reply-triggered `PendingEnergy` path and its 1 s / 3 s poll are deleted. Interpretations made (not re-decided): the option book is the ranked candidate set of the latest search (`top_hits`, prepared Pareto routes) rather than a store kept across searches, because D5's exact roster makes a stored alternative unusable without a new simulation after the respawn that would trigger it, and every such event searches again at once; the map wait is unchanged as policy but counts from the search request, so in energy-limited shots it lies before the send time and costs nothing, while refreshes, re-aims and retries skip it (as the prepared retry already did). Stricter than before: any player that moved during an ordinary search rejects its result (`roster_changed`, D5), not only with an own projectile in flight. New switch: `EINSTEINBOT_ARM_LEAD_TICKS` (1 or 2) for the lead A/B only.
+
+Offline replay (`devtool firing-replay`, debug build, main DB captures 186-187 remote rate 2 and 195-199 local rate 4, 22 bot sessions): every reply is first checked against the controller (the step its energy pins, the ledger energy there, when the clock expected that step), then every Nth reply anchors it. A shot sent `lead` ticks early counts as late when the step's messages arrive more than `lead` steps earlier than predicted or the ledger counted a step's energy too little. No free anchors from armed shots (the old build armed nothing), so N = 5 (about the 5 s poll) is pessimistic.
+
+| Server, anchors | Replies checked | Rate learned | Ledger misses (residual > rate/120) | Late, lead 0 | Lead 1 | Lead 2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| local, every reply | 657 | after 3 replies (5 in 2 sessions) | 0 | 21.6% | 4.3% | 0.0% |
+| local, every 5th | 488 | after 3 anchoring replies | 0 | 37.7% | 9.4% | 0.4% |
+| remote, every reply | 266 | after 3 replies | 0 | 17.3% | 0.4% | 0.0% |
+| remote, every 5th | 241 | after 3 anchoring replies | 0 | 29.9% | 4.6% | 0.4% |
+
+(After the review fixes below. The first version, which measured the period across clock-labelled anchors, read 0.0% at lead 2 locally but stayed at 60 Hz on servers slower than about 57 steps/s.)
+
+The ledger is exact (residual p99 below 1e-14 energy between kills and deaths). Local arrival jitter around the pinned clock is under a millisecond for most replies; the late cases are almost all exactly one step, from step labels that disagree by one between the clock and an energy chain started after a death or kill (the clock labels the first reply of a chain). Lead 2 absorbs them; lead 1 would fire a tick late in about 3-12% of shots, in line with D9's estimate. E1's lateness (energy-limited median 38 ticks local, 50 remote) is not replayable offline: it is dominated by the reply wait and the map wait, which only a live run measures.
+
+Review (fresh-context Claude reviewer on `62ac66e`, attacks named): found a unique defect class that changed the code. Fixed: the period was measured from steps the clock had labelled itself, so a server slower than about 57 steps/s stayed at 60 Hz, the rate was dropped every 5 s and sends came early (now per-chain period, rate-learning step labels, a wider step window and the shot-length step rate as nominal); a busy loop on deadlines the session could not act on yet (map wait, board mode); a stale armed shot's later replacement was dropped (now held); over-age held results were sent while their refresh ran, and prepared ages were measured from receipt instead of dispatch; a shot reported after a reply could escape its charge; the free anchor did not require an exact ledger. Not changed: "lead 2 arrives about one tick early in practice" is the send-time semantics chosen to never arm early (documented in the contracts; for the live A/B). Rejected as minor: reply steps ignore the energy cap (ledger and clock shift together).
+
+Live (not run): no NewtonWars listener on 127.0.0.1:3490 during this session; the brief's premise did not hold, so the A/B (new build vs main with three sample bots, lateness, points and kills per minute, lead 1 vs 2, paired maps) is pending. Unit tests cover the step order and exact threshold, ledger resets and kills, poll schedules under the budget, the 2-tick deadline, re-aim on stale targets, the wait-vs-cheap ranking, respawn handling and refreshes.
+
 ## Peer record
 
 - 2026-12-04 Codex `gpt-6.2-sol`, design mode, tiers brief: proposed the deferred backup independently (D1 matched), added M1/M2 (added verification), argued against fixed early/mid/late settings and against audits and respawn speculation in the first budget. OpenCode failed.
