@@ -53,6 +53,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - D10 (user, 2026-12-04, on P5): worth including if we get a proper uncertainty estimate from the leftover map correction along the path (as far as known) plus a term for what we don't know, calibrated to accuracy or at least to a spread measure by flight ticks. Use it to aim for the middle: pick or refine controls that centre the predicted spread on the target. Added to P5b.
 
+- D11 (user, 2026-12-04, on P6): remove the wait for the map to settle; it does not settle live, settles in the background while energy accumulates where it can, and only delays shots. Searches use the latest belief; the exact fire-time check stays. Also confirmed: no early send while the rate or period is unknown; P6's option-book and map-wait-overlap choices agreed. Added to P6.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
