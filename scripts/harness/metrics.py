@@ -2,9 +2,11 @@
 """Per-game metrics of the focal bot from a pairs.py run, one JSON line per game.
 
 Kills, deaths and points come from the server's REFEREE kill lines (authoritative); shots,
-velocities and flight ticks from the focal bot's capture (own `shot_begin` / `shot_fin`), and
-fire lateness from its `shot_fired` diagnostics (builds with the P6 firing controller only).
-Only the played rounds 1..R count; every rate is per minute of playing time.
+velocities and flight ticks from the focal bot's capture (own `shot_begin` / `shot_fin`, kill
+debris excluded), and fire lateness from its `shot_fired` diagnostics (builds with the P6 firing
+controller only). Only the played rounds 1..R count; every rate is per minute of playing time
+(the configured round length). Shots still in flight at a round end get no `shot_fin`, so long
+late flights are missing from `flight_ticks`. A game where a player left during play is skipped.
 
 Each metric is reported for the whole game and per phase: `--phases 0,20,60` splits every round
 by seconds since its start into 0-20 and 20-60 (keys `kills_per_min@0-20`, ...), and the rounds
@@ -31,6 +33,12 @@ def referee(path):
     return rows
 
 
+def is_debris(angle, velocity):
+    """The bot's own rule (src/players.rs `is_debris`): a kill launches ten debris shots owned by
+    the victim, at the server's debris speed 3 and a random fractional angle."""
+    return velocity == 3.0 and angle % 1 != 0
+
+
 def capture(path):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     own = {json.loads(e)["event"]["player_id"]
@@ -42,7 +50,7 @@ def capture(path):
     for ts, kind, e in db.execute("select timestamp_unix_ms, event_type, event_json from events "
                                   "where event_type in ('shot_begin', 'shot_fin')"):
         ev = json.loads(e)["event"]
-        if ev["player_id"] != own:
+        if ev["player_id"] != own or is_debris(ev["angle"], ev["velocity"]):
             continue
         if kind == "shot_begin":
             begins.append((ts, ev["velocity"]))
@@ -69,11 +77,18 @@ def game_row(game_dir, bounds):
     played = [r for r in range(1, rounds + 1) if r in start and r in end]
     if len(played) != rounds:
         raise ValueError(f"{game_dir}: rounds {sorted(end)}")
+    left = [f["name"] for k, f in rows if k == "leave"
+            and any(start[r] <= int(f["wall_ms"]) <= end[r] for r in range(1, rounds + 1))]
+    if left:  # a player missing from the paired game changes both layout and opposition
+        raise ValueError(f"{game_dir}: left during play: {left}")
     focal = [int(f["slot"]) for k, f in rows if k == "name" and f["name"] == "Einstein"][-1]
     own, begins, fins, lateness, has_firing = capture(game_dir / "einstein.sqlite3")
     if own != focal:
         raise ValueError(f"{game_dir}: capture own id {own}, server slot {focal}")
-    roundtime = (end[1] - start[1]) / 1000
+    # Exposure is the configured round length (game time: the server plays a fixed number of
+    # steps per round); the wall length of each round is kept to show stalls.
+    roundtime = float(next(f["roundtime"] for k, f in rows if k == "start"))
+    wall = [(end[r] - start[r]) / 1000 for r in played]
 
     def place(ts):
         """(round, seconds into it) of a capture time, or None outside play."""
@@ -104,6 +119,7 @@ def game_row(game_dir, bounds):
 
     out = {"arm": meta["arm"], "rev": meta["rev"], "world": str(meta["seed"]), "rep": 0,
            "game": game_dir.name, "rounds": len(played), "roundtime_s": roundtime,
+           "round_wall_s": wall,
            "focal_cpu_s": meta.get("focal_cpu_s"), "load_start": meta["load_start"],
            "load_end": meta["load_end"],
            "layout": {str(r): layout(rows, r) for r in played}}
@@ -151,7 +167,10 @@ def main():
             if not meta.get("ok"):
                 print(f"skipping {game_dir}: {meta.get('error')}", file=sys.stderr)
                 continue
-            print(json.dumps(game_row(game_dir, bounds)))
+            try:
+                print(json.dumps(game_row(game_dir, bounds)))
+            except ValueError as error:
+                print(f"skipping {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
