@@ -119,6 +119,24 @@ P6 confirmatory, sample pool (pre-registered: new `fda25df` = 9f4fcc1 source vs 
 
 - User (2026-12-04): started the newton-pool pilot on jolly themselves (resolves the classifier block for that run). Observation: Savo / newton-bot looked stronger than Einsteinbot in the early and mid game in the last duel seen. Consistent with the P6 phase split (no kill gain in 0-30 s). Candidate study: per-phase kills focal vs newton-bot in the pilot, and Savo duels 99-170.
 
+## H2 results
+
+P8+P9 and P7 in games, 2026-12-04, run by the harness agent. Metric rows: /tmp/einstein-harness-local/{cmp1,cmp2,pilot-newton}.jsonl.
+
+Pre-registered like the P6 confirmatory: sample pool, dev builds, rate 4, 60 s rounds, 3 rounds per game, N = 60 pairs, primary endpoint kills/min (t CI). Every pair had identical planets and spawns.
+
+| comparison | kills/min diff | 95% CI | up/down | pair sd |
+|---|---|---|---|---|
+| P8+P9 (`4be73d5`) − P6 (`9f4fcc1`), seeds 10000–10059 | +0.42 | [−0.40, +1.23] | 31/27 | 3.15 |
+| P7 (`da5e74c`) − P8+P9 (`4be73d5`), seeds 11000–11059 | +0.13 | [−0.82, +1.09] | 25/34 | 3.69 |
+
+- Neither detects a kills/min change; neither excludes +1.0. Deaths/min fell slightly in both (ns).
+- P7 fires 0.73 fewer shots/min [−1.44, −0.03], mostly in 0–15 s (−2.5/min), at +0.15 energy/shot, with hits/shot +0.050 [+0.005, +0.095] in 15–30 s and late share −0.013. P8+P9 round 1 kills +1.67 [+0.19, +3.14] is one hit among ~30 secondary windows (chance level).
+- Wasted shots (victim already dead) were not measured: the referee log has no shot records.
+- **U6 application (session call):** no default lost, so P7, P8 and P9 stay on. Their offline replay gains (hits, wasted shots) stand; games show no harm and positive point estimates.
+- **Newton pilot** (user run, 8 clean pairs; pairs 0–1 contaminated, see incident): P6 (`fda25df`) − `d9274f4` kills/min +9.83 [+2.26, +17.4], 8/0, pair sd 9.06; gain mostly 30–60 s (+16.8). Detecting 1.0 needs ~650 pairs, 2.0 ~160 (~12 h): not testable at this sd. Newton-bot never outscores the focal bot in any phase at 60 s rounds (closest in 0–15 s); the real competitor in that pool is the old Einsteinbot. Newton-bot defaults target 300 s rounds (inferred).
+- **Incident:** the agent's first comparison-1 launch reused ports 3700–3703 while the user's pilot ran; its focal bots joined two pilot games for ~10–14 s. Partial output set aside as `runs/aborted-cmp-p6-p89`; `metrics.py` drops the 4 affected games. Fixed in `93631cb` (harness refuses a busy port and waits for the server's listening line).
+
 ## Follow-ups at wind-down (session recommendation, 2026-12-04; user: do not start, list only)
 
 In priority order:
