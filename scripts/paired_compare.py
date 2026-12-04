@@ -12,8 +12,9 @@ repeat means; the panel mean and median difference with a layout-level bootstrap
 (layouts resampled, then repeats within each layout and arm); sign-flip and Wilcoxon p-values;
 win/loss counts; the noise split (repeat sd within a layout vs how the arm effect varies between
 layouts, both robust to the occasional jumping run); and, per `--effect`, the power of the
-Wilcoxon test at 12-80 layouts simulated from this comparison's per-layout differences, plus a
-normal-approximation layout count for 1, 2 and 4 repeats.
+Wilcoxon test against a shift on every layout at 12-80 layouts, simulated from this comparison's
+per-layout differences, and the layouts a change of the mean needs at 1, 2 and 4 repeats (normal
+approximation on the full variances, jumps and flips included).
 
     scripts/paired_compare.py runs.jsonl --base base --metric sustained_field_threshold_ms --effect 50
 """
@@ -169,18 +170,21 @@ def robust_variance(d):
     return (1.4826 * st.median(abs(x - m) for x in d)) ** 2
 
 
-def interaction(pairs, within):
-    """Variance of the true per-layout effect: the robust variance of the per-layout differences
-    minus the part the repeat noise explains."""
+def interaction(pairs, within, robust=True):
+    """Variance of the true per-layout effect: the variance of the per-layout differences (robust:
+    the squared MAD, which ignores the few layouts that flip) minus the part the repeat noise
+    explains."""
     if len(pairs) < 2 or within is None:
         return None
+    d = diffs(pairs)
     repeat_part = st.fmean(within * (1 / len(a) + 1 / len(b)) for _, a, b in pairs)
-    return max(0.0, robust_variance(diffs(pairs)) - repeat_part)
+    return max(0.0, (robust_variance(d) if robust else st.variance(d)) - repeat_part)
 
 
 def layouts_needed(effect, between, within, repeats):
-    """Layouts for 80% power of a two-sided 5% test of the mean difference, normal approximation
-    without jumps."""
+    """Layouts for 80% power of a two-sided 5% test of the mean difference (normal
+    approximation) when the per-layout effect varies with variance `between` and one run's repeat
+    noise has variance `within`."""
     var = between + 2 * within / repeats
     return math.ceil((Z_ALPHA + Z_POWER) ** 2 * var / effect ** 2)
 
@@ -195,6 +199,7 @@ def simulated_power(d, effect, layouts, rng, sims=1000):
 
 
 def compare(rows, metric, base, arm, tie=0.0, boot=2000, seed=1, effects=()):
+    """`tie`: |diff| up to it counts as a tie in the win/loss counts."""
     rng = random.Random(seed)
     by_world = cells(rows, metric)
     pairs = paired(by_world, base, arm)
@@ -207,6 +212,9 @@ def compare(rows, metric, base, arm, tie=0.0, boot=2000, seed=1, effects=()):
     jumps = jumpy(by_world, [base, arm])
     within, steady = noise(by_world, [base, arm], {(w, a) for w, a, _ in jumps})
     between = interaction(pairs, within)
+    # With the jumps and flips: what the mean difference actually has to beat.
+    within_all, _ = noise(by_world, [base, arm])
+    between_all = interaction(pairs, within_all, robust=False)
     result = {
         "metric": metric, "base": base, "arm": arm, "layouts": len(d),
         "repeats": st.fmean(len(a) + len(b) for _, a, b in pairs) / 2,
@@ -223,14 +231,16 @@ def compare(rows, metric, base, arm, tie=0.0, boot=2000, seed=1, effects=()):
         "steady_cells": steady,
         "jumpy_cells": jumps,
         "between_sd": None if between is None else math.sqrt(between),
+        "within_sd_all": None if within_all is None else math.sqrt(within_all),
+        "between_sd_all": None if between_all is None else math.sqrt(between_all),
         "diff_sd": st.stdev(d) if len(d) > 1 else None,
         "power": [],
     }
     for effect in effects:
         power = {"effect": effect,
                  "simulated": {n: simulated_power(d, effect, n, rng) for n in (12, 24, 40, 80)}}
-        if within is not None and between is not None and effect:
-            power["layouts_needed"] = {r: layouts_needed(effect, between, within, r)
+        if within_all is not None and between_all is not None and effect:
+            power["layouts_needed"] = {r: layouts_needed(effect, between_all, within_all, r)
                                        for r in (1, 2, 4)}
         result["power"].append(power)
     return result
@@ -256,16 +266,18 @@ def report(res):
     lines.append(f"  better {res['better']}, worse {res['worse']}, ties {res['ties']} "
                  f"(sign test p {fmt(res['sign_test_p'])})")
     lines.append(f"  sd: repeat within a layout {fmt(res['within_sd'])} ({res['steady_cells']} steady cells); "
-                 f"effect between layouts {fmt(res['between_sd'])}; per-layout diff {fmt(res['diff_sd'])}")
+                 f"effect between layouts {fmt(res['between_sd'])}; with jumps and flips: repeat "
+                 f"{fmt(res['within_sd_all'])}, between {fmt(res['between_sd_all'])}; per-layout diff "
+                 f"{fmt(res['diff_sd'])}")
     if res["jumpy_cells"]:
         lines.append(f"  jumpy cells, repeat range > 4x typical ({len(res['jumpy_cells'])}): "
                      + ", ".join(f"{w}/{a} {r:.4g}" for w, a, r in res["jumpy_cells"]))
     for p in res["power"]:
         sim = ", ".join(f"{n}: {v:.2f}" for n, v in p["simulated"].items())
-        line = f"  effect {p['effect']:g}: simulated power by layouts ({sim})"
+        line = f"  effect {p['effect']:g}: shift on every layout, Wilcoxon power by layouts ({sim})"
         if "layouts_needed" in p:
             need = ", ".join(f"{r} rep: {n}" for r, n in p["layouts_needed"].items())
-            line += f"; normal approx layouts for 80% ({need})"
+            line += f"; mean change, layouts for 80% power ({need})"
         lines.append(line)
     return "\n".join(lines)
 
@@ -277,7 +289,8 @@ def main(argv=None):
     ap.add_argument("--arms", help="comma-separated arms to compare (default: all others)")
     ap.add_argument("--metric", action="append",
                     help=f"repeatable (default: {', '.join(DEFAULT_METRICS)})")
-    ap.add_argument("--tie", type=float, default=0.0, help="|diff| up to this counts as a tie")
+    ap.add_argument("--tie", action="append", default=[], metavar="METRIC=X",
+                    help="|diff| up to X counts as a tie for METRIC (repeatable; default 0)")
     ap.add_argument("--effect", type=float, action="append", default=[],
                     help="effect for the power estimate, in metric units (repeatable)")
     ap.add_argument("--boot", type=int, default=2000)
@@ -288,10 +301,11 @@ def main(argv=None):
     arms = list(dict.fromkeys(r["arm"] for r in rows))
     base = args.base or arms[0]
     others = args.arms.split(",") if args.arms else [a for a in arms if a != base]
+    ties = {k: float(v) for k, v in (t.split("=", 1) for t in args.tie)}
     out = []
     for metric in args.metric or DEFAULT_METRICS:
         for arm in others:
-            res = compare(rows, metric, base, arm, args.tie, args.boot, args.seed, args.effect)
+            res = compare(rows, metric, base, arm, ties.get(metric, 0.0), args.boot, args.seed, args.effect)
             if res:
                 out.append(res)
                 if not args.json:

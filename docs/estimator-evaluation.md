@@ -10,6 +10,31 @@ The primary estimator target is **accuracy of the gravity field in explored area
 
 Keep separate values rather than hiding field, geometry, calibration and outcome failure in a single weighted number. Measure change after each observation and over real elapsed time, including the age of the latest published map. Performance and stale map age are reported alongside accuracy, not substituted for it.
 
+## Comparing variants in replay
+
+Adopted 2026-12-04 (policy U5). Evidence: P4 in the [compute-tiers log](brainstorms/2026-12-04-compute-tiers-and-precompute.md#p4-measurements).
+
+**What the noise is.** In a paced replay (`devtool schedule --opening-quality`, 32 paths at 85 ms), the same binary on the same layout repeats within 5–8 ms (sd) on most runs. About 5% of runs jump 60–200 ms later, which is one or two path periods. Layouts differ from each other by 250–300 ms (sd), so every comparison must be paired by layout. The large term is the change itself: a code change shifts most layouts by under 10 ms but flips a few by 100–300 ms. The flips repeat on every run, so they are real effects of that layout, not timing noise. The panel mean follows those few flips; the median and win/loss counts do not.
+
+**Which replay to use.**
+- Settled `devtool eval` is deterministic (one run per layout, no repeats). Use it first for changes to the fit, the search or its constants. Report explored RMSE relative to flat and recall at checkpoints 8, 12, 16 and 32.
+- Paced `devtool schedule` is needed for changes to scheduling, budgets or pre-emption. Settled replay cannot judge those: for the deferred-backup change (P1), settled and paced per-layout differences were uncorrelated (Spearman about 0 over 40 layouts).
+- Changes to the fit can still move paced timing, so finish them with a paced panel.
+
+**Panel and repeats.** Use 40 layouts: 24 synthetic seeds and 16 disclosed captures, the default of `scripts/paced_panel.sh`. Run 2 repeats per arm in a paced replay, interleaved, with the 1-minute load below 6.5 on a 10-core machine. One repeat already gives most of the power: more repeats shrink only the small within-layout term, never the layout-to-layout spread. The second repeat is there to expose jumps. More layouts with fewer repeats beats few layouts with many repeats. For P1, detecting a 50 ms change of the mean needs about 79, 55 or 43 layouts at 1, 2 or 4 repeats, so one repeat costs the fewest runs. `devtool games --min-paths 32` lists 93 usable captures if more layouts are needed.
+
+**Metrics.**
+- Primary (paced): `sustained_field_threshold_ms` and `mean_explored_rmse_ratio`, the time-weighted mean explored RMSE relative to flat. Primary (settled): explored RMSE ratio at 12 and 32 paths.
+- Secondary: `first_field_threshold_ms`, final `recall2`, final explored RMSE, CPU per path, publish lag and `slice_stops`.
+- Final explored RMSE and recall jump between runs too: 27% and 12% of repeats lie off their layout's median by more than 0.01 and 1.5. Do not use them alone.
+
+**Reading a comparison.** Run `scripts/paired_compare.py runs.jsonl --base BASE --tie sustained_field_threshold_ms=10 --tie mean_explored_rmse_ratio=0.005`.
+- Report the per-layout median difference with its layout-bootstrap interval, the Wilcoxon p-value, and wins, losses and ties within the tie band.
+- List the layouts that flip by more than 100 ms in either direction.
+- A change counts as better when the median interval excludes 0 in its favour and flips do not favour the base.
+- Quote the mean only together with the flips. Without a tie band, even an A/A run gave a "significant" sign test (28 to 12, p = 0.017) on a median difference of 0.0007.
+- Under U1, one layout never decides.
+
 ## Frozen evidence and scoring fields
 
 Compare estimators on the same recorded paths, map epoch, evaluation positions and checkpoints. For a predictive check of a shot, freeze the belief and all fit/selection data **before that shot is launched**, not when it completes. At a reset, clear the snapshot and its explored mask; never combine different map epochs. For a complete manager capture use the established shared-event/session attribution contract. Also report submitted/processed watermarks and age when available: a published stale belief and an offline replay using every completed path are different evaluations.
