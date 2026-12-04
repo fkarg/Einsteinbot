@@ -143,10 +143,12 @@ fn peak_sd(noise: &Noise) -> f64 {
     noise.model.scale * 100.0 / noise.rho0.max(MIN_DISTANCE)
 }
 
-/// One observed row: its centre, the smoothed process (both axes) and the process length there.
+/// One observed row: its centre, the smoothed process (both axes), its posterior variance over
+/// the prior variance (both axes; 1 when not computed) and the process length there.
 struct Row {
     center: [f64; 2],
     mean: [f64; 2],
+    relative: [f64; 2],
     length: f64,
 }
 
@@ -165,10 +167,43 @@ pub(super) fn build(
             ResidualGate::NoEvidence
         });
     }
+    let rows = observed_rows(planets, shots, noise, threads, false);
+    if rows.is_empty() {
+        return Err(ResidualGate::NoEvidence);
+    }
+    let correction = spread(
+        &rows,
+        median_length(&rows),
+        planets,
+        ResidualModel::new(noise.model, noise.total),
+    );
+    if correction.max_magnitude < GATE_ACCELERATION {
+        return Err(ResidualGate::MagnitudeBelowThreshold);
+    }
+    Ok(correction)
+}
+
+/// The process length the fields decay at: the median over the rows (not empty).
+fn median_length(rows: &[Row]) -> f64 {
+    let mut lengths: Vec<f64> = rows.iter().map(|r| r.length).collect();
+    let middle = lengths.len() / 2;
+    let (_, &mut length, _) = lengths.select_nth_unstable_by(middle, f64::total_cmp);
+    length
+}
+
+/// The observed rows of every path with the smoothed process, in path order; with `variance`
+/// also their relative posterior variance.
+fn observed_rows(
+    planets: &[Planet],
+    shots: &[Shot],
+    noise: &Noise,
+    threads: usize,
+    variance: bool,
+) -> Vec<Row> {
     let excess = noise.model.white * noise.model.white;
     let paths: Vec<&PathData> = shots.iter().filter_map(|shot| shot.path.as_ref()).collect();
     // Paths are smoothed independently, so in parallel; the rows keep the path order.
-    let rows: Vec<Row> = par_map(&paths, threads, |path| {
+    par_map(&paths, threads, |path| {
         let n = path.row_count();
         let mut prediction = [vec![0.0; n], vec![0.0; n]];
         for p in planets {
@@ -187,7 +222,7 @@ pub(super) fn build(
             return Vec::new();
         }
         let shape: Vec<(f64, f64)> = centers.iter().map(|c| noise.shape(*c)).collect();
-        let means = [0, 1].map(|axis| {
+        let posteriors = [0, 1].map(|axis| {
             let mut raw = vec![0.0; n];
             path.raw_residual(axis, &prediction[axis], &mut raw);
             let ticks = path
@@ -200,50 +235,52 @@ pub(super) fn build(
                 .iter()
                 .map(|w| w + excess)
                 .collect();
-            smooth(&path.floor().arc, &shape, &ticks, &white, &missing, &raw)
+            smooth_posterior(
+                &path.floor().arc,
+                &shape,
+                &ticks,
+                &white,
+                &missing,
+                &raw,
+                variance,
+            )
         });
+        let relative = |axis: usize, r: usize| {
+            let prior = shape[r].0 * shape[r].0;
+            match posteriors[axis].1.get(r) {
+                Some(v) if prior > 0.0 => (v / prior).min(1.0),
+                _ => 1.0,
+            }
+        };
         (0..n)
             .filter(|r| !missing[*r])
             .map(|r| Row {
                 center: centers[r],
-                mean: [means[0][r], means[1][r]],
+                mean: [posteriors[0].0[r], posteriors[1].0[r]],
+                relative: [relative(0, r), relative(1, r)],
                 length: shape[r].1,
             })
             .collect()
     })
     .into_iter()
     .flatten()
-    .collect();
-    if rows.is_empty() {
-        return Err(ResidualGate::NoEvidence);
-    }
-    let mut lengths: Vec<f64> = rows.iter().map(|r| r.length).collect();
-    let middle = lengths.len() / 2;
-    let (_, &mut length, _) = lengths.select_nth_unstable_by(middle, f64::total_cmp);
-    let correction = spread(
-        &rows,
-        length,
-        planets,
-        ResidualModel::new(noise.model, noise.total),
-    );
-    if correction.max_magnitude < GATE_ACCELERATION {
-        return Err(ResidualGate::MagnitudeBelowThreshold);
-    }
-    Ok(correction)
+    .collect()
 }
 
 /// Posterior mean of the process `f` at each row of one path axis (Kalman filter and RTS
 /// smoother of the `noise.rs` state-space model). `shape` is the process (sd, length) per row,
 /// `ticks` the rounding variance per tick (rows + 2), `white` the white variance per row; rows
-/// with `missing` are not observed.
-fn smooth(
+/// with `missing` are not observed. With `variance` also the posterior variance of `f` at each
+/// row (the smoothed covariance; empty without); the means do not depend on `variance`.
+fn smooth_posterior(
     arc: &[f64],
     shape: &[(f64, f64)],
     ticks: &[f64],
     white: &[f64],
     missing: &[bool],
     y: &[f64],
-) -> Vec<f64> {
+    variance: bool,
+) -> (Vec<f64>, Vec<f64>) {
     let n = arc.len();
     let h = Vector5::new(1.0, 0.0, 1.0, -2.0, 1.0);
     let mut transitions = Vec::with_capacity(n);
@@ -306,6 +343,13 @@ fn smooth(
     }
     let mut smoothed = vec![Vector5::zeros(); n];
     smoothed[n - 1] = filtered[n - 1].0;
+    // Smoothed covariance of the next row (only with `variance`).
+    let mut next_covariance = filtered[n - 1].1;
+    let mut variances = Vec::new();
+    if variance {
+        variances = vec![0.0; n];
+        variances[n - 1] = next_covariance[(0, 0)];
+    }
     for t in (0..n - 1).rev() {
         let (mf, pf) = &filtered[t];
         let (mp, pp) = &predicted[t + 1];
@@ -321,8 +365,144 @@ fn smooth(
             Some(ct) => mf + ct.transpose() * (smoothed[t + 1] - mp),
             None => *mf,
         };
+        if variance {
+            // P_s = P_f + C (P_s,next - P_p) C'.
+            next_covariance = match gain_t {
+                Some(ct) => pf + ct.transpose() * (next_covariance - pp) * ct,
+                None => *pf,
+            };
+            variances[t] = next_covariance[(0, 0)].max(0.0);
+        }
     }
-    smoothed.iter().map(|m| m[0]).collect()
+    (smoothed.iter().map(|m| m[0]).collect(), variances)
+}
+
+/// The posterior sd of the model-error process off the observed paths (P5b, offline): the prior
+/// sd (`Noise::shape`) times the square root of a relative posterior variance on a 15-unit raster
+/// (bilinear in between, 1 outside). The correction (`ResidualCorrection`) is its mean.
+///
+/// On a path the relative variance is exact (the smoothed variance over the prior variance per
+/// row and axis). Off the paths it is conditioned on the nearest observed cell only, as the mean
+/// is spread: with Matern-3/2 correlation `rho` of the distance at the process length and
+/// relative variance `u` there, `1 - rho^2 (1 - u)`. Ignoring the other paths overstates the
+/// variance between paths; it tends to the prior far from every path.
+#[derive(Clone, Debug)]
+pub struct ResidualPosterior {
+    origin: [f64; 2],
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    relative: Vec<[f64; 2]>,
+    noise: Noise,
+    /// The process length the variance relaxes at (world units).
+    pub length: f64,
+    /// Observed rows that contributed.
+    pub rows: usize,
+}
+
+impl ResidualPosterior {
+    /// Posterior variance over prior variance at `p`, per axis (1 outside the raster or without
+    /// rows).
+    pub fn relative_at(&self, p: Vec2) -> Vec2 {
+        let u = (p.x - self.origin[0]) / self.cell;
+        let v = (p.y - self.origin[1]) / self.cell;
+        if !(u >= 0.0 && v >= 0.0) {
+            return Vec2::new(1.0, 1.0);
+        }
+        let (i, j) = (u.floor() as usize, v.floor() as usize);
+        if i + 1 >= self.nx || j + 1 >= self.ny {
+            return Vec2::new(1.0, 1.0);
+        }
+        let (fu, fv) = (u - i as f64, v - j as f64);
+        let at = |i: usize, j: usize| self.relative[j * self.nx + i];
+        let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+        let mix = |k: usize| {
+            (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv
+        };
+        Vec2::new(mix(0), mix(1))
+    }
+
+    /// Posterior sd of the process at `p` per axis (acceleration units).
+    pub fn sd_at(&self, p: Vec2) -> Vec2 {
+        let prior = self.noise.shape([p.x, p.y]).0;
+        let u = self.relative_at(p);
+        Vec2::new(prior * u.x.max(0.0).sqrt(), prior * u.y.max(0.0).sqrt())
+    }
+
+    /// Prior (sd, length) of the process at `p` (`Noise::shape`).
+    pub fn prior_at(&self, p: Vec2) -> (f64, f64) {
+        self.noise.shape([p.x, p.y])
+    }
+}
+
+/// The posterior of the model-error process for the map `planets` from the paths of `shots` under
+/// `noise`, as `build` conditions it (no gates: without rows it is the prior).
+pub(super) fn posterior(
+    planets: &[Planet],
+    shots: &[Shot],
+    noise: &Noise,
+    threads: usize,
+) -> ResidualPosterior {
+    let rows = observed_rows(planets, shots, noise, threads, true);
+    let length = if rows.is_empty() {
+        f64::INFINITY
+    } else {
+        median_length(&rows)
+    };
+    let (origin, nx, ny) = raster();
+    let cell = CELL;
+    let index = |c: [f64; 2]| -> Option<usize> {
+        let i = ((c[0] - origin[0]) / cell).round();
+        let j = ((c[1] - origin[1]) / cell).round();
+        (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny)
+            .then(|| j as usize * nx + i as usize)
+    };
+    // Channels: weight, weighted relative x, weighted relative y.
+    let mut grid = vec![[0.0f64; 3]; nx * ny];
+    let mut observed = vec![false; nx * ny];
+    for row in &rows {
+        if let Some(k) = index(row.center) {
+            grid[k][0] += 1.0;
+            grid[k][1] += row.relative[0];
+            grid[k][2] += row.relative[1];
+            observed[k] = true;
+        }
+    }
+    blur(&mut grid, nx, ny, 1.0);
+    let nearest = nearest_seed(&observed, nx, ny);
+    let root3 = 3f64.sqrt();
+    let relative = (0..nx * ny)
+        .map(|k| {
+            let Some(seed) = nearest[k] else {
+                return [1.0; 2];
+            };
+            let (i, j, si, sj) = (k % nx, k / nx, seed % nx, seed / nx);
+            let d = cell * (i as f64 - si as f64).hypot(j as f64 - sj as f64);
+            let z = root3 * d / length;
+            let rho = (1.0 + z) * (-z).exp();
+            let [w, ux, uy] = grid[seed];
+            [ux / w, uy / w].map(|u| 1.0 - rho * rho * (1.0 - u.clamp(0.0, 1.0)))
+        })
+        .collect();
+    ResidualPosterior {
+        origin,
+        cell,
+        nx,
+        ny,
+        relative,
+        noise: noise.clone(),
+        length,
+        rows: rows.len(),
+    }
+}
+
+/// Origin and node counts of the 15-unit raster over the battlefield and its margin.
+fn raster() -> ([f64; 2], usize, usize) {
+    let world = WorldParameters::default();
+    let origin = [-world.margin, -world.margin];
+    let nx = ((world.battlefield_width + 2.0 * world.margin) / CELL).ceil() as usize + 1;
+    let ny = ((world.battlefield_height + 2.0 * world.margin) / CELL).ceil() as usize + 1;
+    (origin, nx, ny)
 }
 
 /// Spread the row values over a raster of the battlefield and its margin: each cell holding rows
@@ -335,11 +515,8 @@ fn spread(
     planets: &[Planet],
     model: ResidualModel,
 ) -> ResidualCorrection {
-    let world = WorldParameters::default();
     let cell = CELL;
-    let origin = [-world.margin, -world.margin];
-    let nx = ((world.battlefield_width + 2.0 * world.margin) / cell).ceil() as usize + 1;
-    let ny = ((world.battlefield_height + 2.0 * world.margin) / cell).ceil() as usize + 1;
+    let (origin, nx, ny) = raster();
     let index = |c: [f64; 2]| -> Option<usize> {
         let i = ((c[0] - origin[0]) / cell).round();
         let j = ((c[1] - origin[1]) / cell).round();
@@ -525,6 +702,7 @@ mod tests {
         let rows = [Row {
             center: [100.0, 100.0],
             mean: [0.2, 0.1],
+            relative: [1.0; 2],
             length: 600.0,
         }];
         let nominal = spread(&rows, 600.0, &[], model);
@@ -543,12 +721,12 @@ mod tests {
         sd * sd * (1.0 + z) * (-z).exp()
     }
 
-    /// The smoother is the exact posterior mean of the process: the dense Gaussian conditional
-    /// mean `K_f (K_f + N)^-1 y` under the Matern-3/2 process and the banded rounding floor, with
+    /// The smoother is the exact posterior of the process: the dense Gaussian conditional mean
+    /// `K_f (K_f + N)^-1 y` and variance under the Matern-3/2 process and the banded rounding floor, with
     /// missing rows left out of the conditioning; and with a high signal-to-noise ratio it
     /// recovers an injected smooth field.
     #[test]
-    fn smoother_is_the_dense_conditional_mean_and_recovers_a_smooth_field() {
+    fn smoother_is_the_dense_conditional_posterior_and_recovers_a_smooth_field() {
         let n = 60;
         let arc: Vec<f64> = (0..n)
             .map(|t| 4.0 * t as f64 + 0.01 * (t * t) as f64)
@@ -567,7 +745,11 @@ mod tests {
             ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1e-4
         };
         let y: Vec<f64> = truth.iter().map(|f| f + noise()).collect();
-        let got = smooth(&arc, &shape, &ticks, &white, &missing, &y);
+        let (got, variances) = smooth_posterior(&arc, &shape, &ticks, &white, &missing, &y, true);
+        // The variance pass leaves the published mean bit for bit unchanged.
+        let (plain, none) = smooth_posterior(&arc, &shape, &ticks, &white, &missing, &y, false);
+        assert_eq!(got, plain);
+        assert!(none.is_empty());
 
         let observed: Vec<usize> = (0..n).filter(|t| !missing[*t]).collect();
         let floor = |i: usize, j: usize| {
@@ -589,7 +771,10 @@ mod tests {
         });
         let k_fy = DMatrix::from_fn(n, m, |i, b| matern(arc[i] - arc[observed[b]], sd, length));
         let y_obs = DVector::from_iterator(m, observed.iter().map(|&t| y[t]));
-        let expected = k_fy * k_yy.cholesky().unwrap().solve(&y_obs);
+        let k_yy = k_yy.cholesky().unwrap();
+        let expected = &k_fy * k_yy.solve(&y_obs);
+        // Posterior variance: diag(K_ff - K_fy K_yy^-1 K_yf).
+        let explained = (&k_fy * k_yy.solve(&k_fy.transpose())).diagonal();
         for t in 0..n {
             assert!(
                 (got[t] - expected[t]).abs() < 1e-6 * sd,
@@ -597,7 +782,16 @@ mod tests {
                 got[t],
                 expected[t]
             );
+            let dense = sd * sd - explained[t];
+            assert!(
+                (variances[t] - dense).abs() < 1e-6 * sd * sd,
+                "row {t}: variance {} vs {dense}",
+                variances[t]
+            );
         }
+        // Observed rows are known far better than the prior; the gap of missing rows less so.
+        assert!(variances[10] < 0.05 * sd * sd);
+        assert!(variances[23] > 2.0 * variances[10]);
         let worst = (0..n)
             .map(|t| (got[t] - truth[t]).abs())
             .fold(0.0, f64::max);
@@ -609,6 +803,7 @@ mod tests {
             .map(|i| Row {
                 center: [400.0 + 5.0 * i as f64, 500.0],
                 mean,
+                relative: [1.0; 2],
                 length: 200.0,
             })
             .collect()
@@ -718,6 +913,77 @@ mod tests {
         assert!(corrected < 0.2 * plain, "{corrected} vs {plain}");
         let (_, built) = crate::estimator::residual_correction(&empty, &[observed], Some(small));
         assert_eq!(built.unwrap_err(), ResidualGate::ScaleBelowThreshold);
+    }
+
+    /// The posterior sd (P5b) is small on an observed path, grows with the distance from it and
+    /// approaches the prior far away; building it leaves the correction unchanged.
+    #[test]
+    fn posterior_sd_shrinks_on_observed_rows_and_relaxes_to_the_prior() {
+        let truth = PlanetMap {
+            planets: vec![Planet {
+                x: 800.0,
+                y: 650.0,
+                radius: 25.0,
+                mass: 0.1 * 25f64.powi(3),
+            }],
+        };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.0,
+            velocity: 6.0,
+            points: vec![Point { x: 300.0, y: 500.0 }],
+        };
+        let points = simulate_sampled_path(&truth, &shot, WorldParameters::default(), 150).unwrap();
+        let observed = ShotObservation { points, ..shot };
+        let empty = PlanetMap { planets: vec![] };
+        let model = ResidualModel {
+            scale: 0.5,
+            length: 600.0,
+            white: 1e-6,
+            total_planets: Some(24),
+        };
+        let observations = [observed.clone()];
+        let (_, before) = crate::estimator::residual_correction(&empty, &observations, Some(model));
+        let posterior = crate::estimator::residual_posterior(&empty, &observations, model);
+        let (_, after) = crate::estimator::residual_correction(&empty, &observations, Some(model));
+        let (before, after) = (before.unwrap(), after.unwrap());
+        let on = Vec2::new(
+            f64::from(observed.points[60].x),
+            f64::from(observed.points[60].y),
+        );
+        assert_eq!(before.at(on), after.at(on));
+        assert!(posterior.rows > 0);
+        let relative = |p: Vec2| {
+            let u = posterior.relative_at(p);
+            u.x.max(u.y)
+        };
+        assert!(
+            relative(on) < 0.1,
+            "on the path: {:?}",
+            posterior.relative_at(on)
+        );
+        let mut previous = relative(on);
+        for d in [30.0, 100.0, 300.0, 1000.0] {
+            let away = Vec2::new(on.x, on.y - d);
+            let u = relative(away);
+            assert!(u > previous, "not growing at {d}: {u} after {previous}");
+            previous = u;
+        }
+        // Far away it follows the nearest-row conditioning at the process length.
+        let far = Vec2::new(on.x, on.y - 1000.0);
+        let z = 3f64.sqrt() * 1000.0 / posterior.length;
+        let rho = (1.0 + z) * (-z).exp();
+        assert!(
+            (previous - (1.0 - rho * rho)).abs() < 0.1,
+            "far away: {previous}, rho {rho}"
+        );
+        let sd = posterior.sd_at(far);
+        let prior = posterior.prior_at(far).0;
+        assert!(
+            sd.x <= prior && sd.x >= 0.9 * prior * previous.sqrt(),
+            "{sd:?} vs prior {prior}"
+        );
+        assert!(posterior.sd_at(on).x < 0.35 * posterior.prior_at(on).0);
     }
 
     /// The estimator publishes the correction with its belief: the model scalars always, and

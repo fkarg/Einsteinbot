@@ -8,7 +8,7 @@ use crate::{
 use einsteinbot::coverage::path_cells;
 use einsteinbot::estimator::{
     FogModel, ResidualCorrection, ResidualModel, belief_uncertainty, residual_correction,
-    unseen_fog,
+    residual_posterior, unseen_fog,
 };
 use einsteinbot::map::{PlanetMap, Vec2};
 use einsteinbot::protocol::{Point, ServerEvent};
@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: devtool aim-rank-data CAPTURE:MAP [--path-features] \
-[--hit-probability NAME=SIGMA,UNSEEN[,shape|fog|correction]]... [--samples N] [DB]";
+[--hit-probability NAME=SIGMA,UNSEEN[,shape|fog|correction|posterior[,FOG]]]... [--samples N] \
+[DB]";
 
 fn hits_victim(
     truth: &PlanetMap,
@@ -483,7 +484,10 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     map.planets.len(),
                     max_ticks,
                 );
-                Ok((uncertainty, factor, fog, draws))
+                let started = Instant::now();
+                let posterior = residual_posterior(&map, &prefix, model);
+                let posterior_ms = started.elapsed().as_secs_f64() * 1e3;
+                Ok((uncertainty, factor, fog, draws, posterior, posterior_ms))
             });
             let context_ms = started.elapsed().as_secs_f64() * 1e3;
             let players: Vec<(u32, Vec2)> = state
@@ -493,9 +497,11 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 .collect();
             let launch = state.player_positions().get(&own)?.clone();
             let menu = match &hp_inputs {
-                Some(Ok((uncertainty, factor, fog, draws))) => Some(Menu {
+                Some(Ok((uncertainty, factor, fog, draws, posterior, _))) => Some(Menu {
                     map: &map,
+                    truth: &truth,
                     correction: correction.as_ref().and_then(Option::as_ref),
+                    posterior: Some(posterior),
                     factor: factor.clone(),
                     identifiability: &uncertainty.identifiability,
                     uncertainty,
@@ -554,6 +560,14 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                                 "near_at_bound": sampled.near_at_bound,
                                 "near_planets": sampled.near_planets,
                                 "nominal_hit": sampled.nominal_hit,
+                                "reference": sampled.reference,
+                                "spread": configs
+                                    .iter()
+                                    .zip(&sampled.estimates)
+                                    .filter_map(|(c, e)| {
+                                        Some((c.name.clone(), json!(e.as_ref().ok()?.spread)))
+                                    })
+                                    .collect::<serde_json::Map<_, _>>(),
                                 "ms": ms,
                                 "configs": configs
                                     .iter()
@@ -597,8 +611,9 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     "noise_scale": noise_scale,
                     "planets": map.planets.len(),
                     "hit_probability": hp_inputs.as_ref().map(|inputs| match inputs {
-                        Ok(_) => json!({
+                        Ok((.., posterior_ms)) => json!({
                             "context_ms": context_ms,
+                            "posterior_ms": posterior_ms,
                             "covariance_recorded": data["map_belief"]["covariance"].is_array(),
                             "covariance_check": covariance_check,
                         }),
@@ -628,6 +643,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     "name": c.name,
                     "sigma": c.sigma,
                     "unseen": c.unseen,
+                    "fog": c.fog,
                     "source": format!("{:?}", c.source).to_lowercase(),
                 })).collect::<Vec<_>>(),
             })),

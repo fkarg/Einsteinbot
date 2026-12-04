@@ -39,14 +39,16 @@ mod work;
 
 pub use count::{CountChange, CountPosterior, CountPrior, LearnedCount};
 pub use eval::{
-    BeliefUncertainty, belief_uncertainty, exact_chi2, position_rmse, shot_observations,
-    shot_position_rmse, synthetic_world,
+    BeliefUncertainty, belief_uncertainty, exact_chi2, position_rmse, residual_posterior,
+    shot_observations, shot_position_rmse, synthetic_world,
 };
 pub use fog::{
     Fog, FogModel, FogSummary, PathInformation, fog as unseen_fog, information as fog_information,
     timeline as fog_timeline,
 };
-pub use residual::{GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel};
+pub use residual::{
+    GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel, ResidualPosterior,
+};
 pub use tuning::SearchTuning;
 pub use work::{CeilingViolation, Part, PartCeilings, PartReport, UpdateReport};
 

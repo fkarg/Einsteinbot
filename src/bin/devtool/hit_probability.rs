@@ -7,13 +7,20 @@
 //!   radii are clamped to the generator's 20-40;
 //! - a model-error acceleration along the path for planets not found yet: per axis a unit
 //!   Matern-3/2 process in the nominal path's arc length, times a local sd (the estimator's
-//!   `Noise::shape`, the fog's root mean square unseen pull per axis, or the magnitude of the
-//!   residual correction itself), applied per tick.
+//!   `Noise::shape`, the fog's root mean square unseen pull per axis, the magnitude of the
+//!   residual correction itself, or the posterior sd of the residual process, P5b), optionally
+//!   with the fog's pull added in quadrature, applied per tick.
+//!
+//! Flights pass through the intended victim (P5b): a sample hits when it comes within the player
+//! radius, which is the outcome of the flight that stops there, and its closest approach gives a
+//! signed miss offset for the spread and the centring refinement (`Spread`).
 //!
 //! Every candidate of a menu sees the same standard normal draws (common random numbers), so
 //! their estimates differ by the candidates, not by the draws. The residual correction (the
 //! process's posterior mean) stays in the field of every sample.
-use einsteinbot::estimator::{BeliefUncertainty, Fog, Identifiability, ResidualCorrection};
+use einsteinbot::estimator::{
+    BeliefUncertainty, Fog, Identifiability, ResidualCorrection, ResidualPosterior,
+};
 use einsteinbot::map::{PlanetMap, Vec2};
 use einsteinbot::protocol::{Planet, Point};
 use einsteinbot::simulation::{Termination, WorldParameters};
@@ -23,6 +30,10 @@ use nalgebra::DMatrix;
 pub(super) const NEAR: f64 = 300.0;
 const RADIUS_RANGE: (f64, f64) = (20.0, 40.0);
 const MASS_PER_RADIUS_CUBED: f64 = 0.1;
+/// Angle step (degrees) of the offset derivative; the live fractional refinement's probe.
+const ANGLE_PROBE: f64 = 0.15;
+/// Largest centring change (degrees), as the live fractional refinement.
+const MAX_ANGLE_CHANGE: f64 = 0.55;
 
 /// Where the unseen process takes its local sd from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +47,9 @@ pub(super) enum Source {
     /// length: the correction is extrapolated off the observed paths by a heuristic, so its
     /// error is taken to scale with its size (zero without a correction).
     Correction,
+    /// The residual process's posterior sd per axis (`ResidualPosterior::sd_at`), with the
+    /// shape's length.
+    Posterior,
 }
 
 #[derive(Clone, Debug)]
@@ -46,28 +60,37 @@ pub(super) struct Config {
     /// Multiplies the unseen process sd; 0 switches it off.
     pub unseen: f64,
     pub source: Source,
+    /// Multiplies the fog's per-axis pull, added to the source's sd in quadrature; 0: none.
+    pub fog: f64,
 }
 
 impl Config {
-    /// `NAME=SIGMA,UNSEEN[,shape|fog|correction]`.
+    /// `NAME=SIGMA,UNSEEN[,shape|fog|correction|posterior[,FOG]]`.
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let bad =
-            || format!("bad config {spec:?}: expected NAME=SIGMA,UNSEEN[,shape|fog|correction]");
+        let bad = || {
+            format!(
+                "bad config {spec:?}: expected \
+                 NAME=SIGMA,UNSEEN[,shape|fog|correction|posterior[,FOG]]"
+            )
+        };
         let (name, rest) = spec.split_once('=').ok_or_else(bad)?;
         let mut parts = rest.split(',');
-        let mut number = || -> Result<f64, String> {
-            parts
-                .next()
-                .and_then(|x| x.parse::<f64>().ok())
+        let number = |part: Option<&str>| -> Result<f64, String> {
+            part.and_then(|x| x.parse::<f64>().ok())
                 .filter(|x| x.is_finite() && *x >= 0.0)
                 .ok_or_else(bad)
         };
-        let (sigma, unseen) = (number()?, number()?);
+        let (sigma, unseen) = (number(parts.next())?, number(parts.next())?);
         let source = match parts.next() {
             None | Some("shape") => Source::Shape,
             Some("fog") => Source::Fog,
             Some("correction") => Source::Correction,
+            Some("posterior") => Source::Posterior,
             Some(_) => return Err(bad()),
+        };
+        let fog = match parts.next() {
+            None => 0.0,
+            part => number(part)?,
         };
         if parts.next().is_some() || name.is_empty() {
             return Err(bad());
@@ -77,6 +100,7 @@ impl Config {
             sigma,
             unseen,
             source,
+            fog,
         })
     }
 }
@@ -174,7 +198,10 @@ pub(super) fn matern32(steps: &[f64], length: f64, draws: &[f64]) -> Vec<f64> {
 /// Everything about one recorded decision the samples need.
 pub(super) struct Menu<'a> {
     pub map: &'a PlanetMap,
+    /// The true planets (oracle replays of the nominal and refined controls only).
+    pub truth: &'a PlanetMap,
     pub correction: Option<&'a ResidualCorrection>,
+    pub posterior: Option<&'a ResidualPosterior>,
     /// Lower Cholesky factor of the `[x, y, radius]` covariance (`None`: no planets).
     pub factor: Option<DMatrix<f64>>,
     pub identifiability: &'a [Identifiability],
@@ -192,6 +219,62 @@ pub(super) struct Menu<'a> {
 pub(super) struct Estimate {
     pub counts: Vec<usize>,
     pub samples: Vec<usize>,
+    pub spread: Spread,
+}
+
+/// The sampled miss distribution of one candidate under one config, and the angle that centres
+/// it on the victim.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(super) struct Spread {
+    /// Samples that reached the nominal closest-approach tick, and the mean and sd of their
+    /// position there relative to the nominal one, along and across the nominal direction.
+    pub reached: usize,
+    pub along_mean: f64,
+    pub along_sd: f64,
+    pub cross_mean: f64,
+    pub cross_sd: f64,
+    /// Samples that passed the victim (not stopped before their closest approach), and the mean,
+    /// sd and median of their signed closest-approach offset (`Closest::offset`).
+    pub passed: usize,
+    pub offset_mean: f64,
+    pub offset_sd: f64,
+    pub offset_median: f64,
+    /// The angle that moves the mean offset to zero (linearized, at most `MAX_ANGLE_CHANGE`,
+    /// rounded to the wire's millidegrees; the candidate's own angle when it cannot be centred),
+    /// and whether its flight hits the victim on the true and on the believed map.
+    pub refined_angle: f64,
+    pub refined_oracle_hit: bool,
+    pub refined_nominal_hit: bool,
+}
+
+/// The closest approach of a flight to the victim after leaving the own player (substeps).
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(super) struct Closest {
+    pub distance: f64,
+    /// Signed: the victim's offset from the flight, positive to the left of the velocity.
+    pub offset: f64,
+    /// Tick during which it happened.
+    pub tick: usize,
+    /// The flight went on after it (false: it stopped while still approaching).
+    pub passed: bool,
+}
+
+/// The candidate's nominal and true flights (config independent).
+#[derive(Clone, Debug, serde::Serialize)]
+pub(super) struct Reference {
+    pub nominal: Closest,
+    /// d offset / d angle (per degree) of the nominal flight; `None` when a probe fails.
+    pub derivative: Option<f64>,
+    /// The true map's flight (no correction): its closest approach, and its position at the
+    /// nominal closest-approach tick relative to the nominal one, along and across.
+    pub actual: Closest,
+    pub actual_along: Option<f64>,
+    pub actual_cross: Option<f64>,
+    /// Root mean square along the nominal path of the posterior sd (norm of both axes), the
+    /// prior sd (per axis) and the fog pull.
+    pub posterior_sd_rms: Option<f64>,
+    pub prior_sd_rms: f64,
+    pub fog_pull_rms: Option<f64>,
 }
 
 /// Why a candidate has no estimate.
@@ -200,6 +283,7 @@ pub(super) struct Estimate {
 pub(super) enum Unavailable {
     NominalPath,
     NoFog,
+    NoPosterior,
 }
 
 pub(super) struct Candidate {
@@ -240,6 +324,28 @@ pub(super) struct Sampled {
     pub near_at_bound: bool,
     pub near_planets: usize,
     pub nominal_hit: bool,
+    pub reference: Reference,
+}
+
+/// Whether `flight` hits the victim (it passes within the player radius).
+fn hits(flight: &Flight) -> bool {
+    flight.closest.distance <= crate::targeting::PLAYER_RADIUS
+}
+
+fn rms(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, n) = values.fold((0.0, 0usize), |(s, n), v| (s + v * v, n + 1));
+    if n == 0 { 0.0 } else { (sum / n as f64).sqrt() }
+}
+
+/// Mean and sd (population) of `values` (zeros when empty).
+fn moments(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    (mean, variance.sqrt())
 }
 
 /// Sample `candidate` under every config. `checkpoints` are the sample counts reported.
@@ -251,10 +357,11 @@ pub(super) fn sample(
 ) -> Result<Sampled, Unavailable> {
     let ticks = menu.max_samples;
     let none = vec![Vec2::default(); ticks + 1];
-    let nominal = fly(menu, menu.map, candidate, &none).ok_or(Unavailable::NominalPath)?;
-    let nominal_hit = nominal.1 == Termination::PlayerCollision(candidate.victim);
+    let nominal = fly(menu, menu.map, menu.correction, candidate, &none, true)
+        .ok_or(Unavailable::NominalPath)?;
+    let nominal_hit = hits(&nominal);
     let points: Vec<Vec2> = nominal
-        .0
+        .points
         .iter()
         .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
         .collect();
@@ -276,34 +383,141 @@ pub(super) fn sample(
     let mut lengths: Vec<f64> = shapes.iter().map(|s| s.1).collect();
     lengths.sort_by(f64::total_cmp);
     let length = lengths[lengths.len() / 2];
+
+    // The nominal closest-approach tick and the along/across frame there.
+    let t_star = nominal.closest.tick.min(points.len() - 1);
+    let direction = {
+        let (a, b) = if t_star + 1 < points.len() {
+            (points[t_star], points[t_star + 1])
+        } else if t_star > 0 {
+            (points[t_star - 1], points[t_star])
+        } else {
+            (points[0], points[0])
+        };
+        let d = Vec2::new(b.x - a.x, b.y - a.y);
+        let norm = d.norm_squared().sqrt();
+        if norm > 0.0 {
+            Vec2::new(d.x / norm, d.y / norm)
+        } else {
+            Vec2::new(1.0, 0.0)
+        }
+    };
+    let frame = |p: &Point| {
+        let d = Vec2::new(
+            f64::from(p.x) - points[t_star].x,
+            f64::from(p.y) - points[t_star].y,
+        );
+        (
+            d.x * direction.x + d.y * direction.y,
+            direction.x * d.y - direction.y * d.x,
+        )
+    };
+    let at_angle = |angle: f64| Candidate {
+        velocity: candidate.velocity,
+        angle,
+        victim: candidate.victim,
+    };
+    let probe = |delta: f64| {
+        fly(
+            menu,
+            menu.map,
+            menu.correction,
+            &at_angle(candidate.angle + delta),
+            &none,
+            true,
+        )
+        .filter(|f| f.closest.distance.is_finite())
+        .map(|f| f.closest.offset)
+    };
+    let derivative = match (probe(ANGLE_PROBE), probe(-ANGLE_PROBE)) {
+        (Some(a), Some(b)) => Some((a - b) / (2.0 * ANGLE_PROBE)),
+        _ => None,
+    };
+    let actual =
+        fly(menu, menu.truth, None, candidate, &none, true).ok_or(Unavailable::NominalPath)?;
+    let actual_frame = actual.points.get(t_star).map(frame);
+    let reference = Reference {
+        nominal: nominal.closest,
+        derivative,
+        actual: actual.closest,
+        actual_along: actual_frame.map(|f| f.0),
+        actual_cross: actual_frame.map(|f| f.1),
+        posterior_sd_rms: menu.posterior.map(|posterior| {
+            rms(points
+                .iter()
+                .map(|&p| posterior.sd_at(p).norm_squared().sqrt()))
+        }),
+        prior_sd_rms: rms(shapes.iter().map(|s| s.0)),
+        fog_pull_rms: menu
+            .fog
+            .map(|fog| rms(points.iter().map(|&p| fog.pull_at(p)))),
+    };
+
     let mut estimates = Vec::with_capacity(configs.len());
     for config in configs {
-        let mut sds: Vec<f64> = match (config.unseen > 0.0, config.source, menu.fog) {
-            (false, _, _) => vec![0.0; points.len()],
-            (true, Source::Shape, _) => shapes.iter().map(|s| s.0).collect(),
-            (true, Source::Fog, Some(fog)) => points
+        let source: Option<Vec<Vec2>> = match (config.unseen > 0.0, config.source) {
+            (false, _) => Some(vec![Vec2::default(); points.len()]),
+            (true, Source::Shape) => Some(shapes.iter().map(|s| Vec2::new(s.0, s.0)).collect()),
+            (true, Source::Fog) => menu.fog.map(|fog| {
+                points
+                    .iter()
+                    .map(|&p| {
+                        let sd = fog.pull_at(p) / 2f64.sqrt();
+                        Vec2::new(sd, sd)
+                    })
+                    .collect()
+            }),
+            (true, Source::Correction) => Some(
+                points
+                    .iter()
+                    .map(|&p| {
+                        let sd = menu
+                            .correction
+                            .map_or(0.0, |c| c.at(p).norm_squared().sqrt() / 2f64.sqrt());
+                        Vec2::new(sd, sd)
+                    })
+                    .collect(),
+            ),
+            (true, Source::Posterior) => menu
+                .posterior
+                .map(|posterior| points.iter().map(|&p| posterior.sd_at(p)).collect()),
+        };
+        let Some(source) = source else {
+            estimates.push(Err(if config.source == Source::Posterior {
+                Unavailable::NoPosterior
+            } else {
+                Unavailable::NoFog
+            }));
+            continue;
+        };
+        let fog_sd: Vec<f64> = match (config.fog > 0.0, menu.fog) {
+            (false, _) => vec![0.0; points.len()],
+            (true, Some(fog)) => points
                 .iter()
                 .map(|&p| fog.pull_at(p) / 2f64.sqrt())
                 .collect(),
-            (true, Source::Correction, _) => points
-                .iter()
-                .map(|&p| {
-                    menu.correction
-                        .map_or(0.0, |c| c.at(p).norm_squared().sqrt() / 2f64.sqrt())
-                })
-                .collect(),
-            (true, Source::Fog, None) => {
+            (true, None) => {
                 estimates.push(Err(Unavailable::NoFog));
                 continue;
             }
         };
-        let last_sd = *sds.last().unwrap_or(&0.0);
+        let mut sds: Vec<Vec2> = source
+            .iter()
+            .zip(&fog_sd)
+            .map(|(s, f)| {
+                let (u, w) = (config.unseen, config.fog * f);
+                Vec2::new((u * s.x).hypot(w), (u * s.y).hypot(w))
+            })
+            .collect();
+        let last_sd = sds.last().copied().unwrap_or_default();
         sds.resize(ticks + 1, last_sd);
+        let process = config.unseen > 0.0 || config.fog > 0.0;
         let samples = *checkpoints.last().unwrap_or(&0);
         let mut counts = Vec::with_capacity(checkpoints.len());
-        let mut hits = 0;
+        let mut hit_count = 0;
         let mut map = menu.map.clone();
         let mut extra = vec![Vec2::default(); ticks + 1];
+        let (mut along, mut cross, mut offsets) = (vec![], vec![], vec![]);
         for j in 0..samples {
             if config.sigma > 0.0
                 && let Some(factor) = &menu.factor
@@ -326,26 +540,69 @@ pub(super) fn sample(
                     };
                 }
             }
-            if config.unseen > 0.0 {
+            if process {
                 let draws = &menu.draws.process[j];
                 let half = 2 * (ticks + 1);
                 let gx = matern32(&steps, length, &draws[..half]);
                 let gy = matern32(&steps, length, &draws[half..]);
                 for t in 0..=ticks {
-                    let sd = config.unseen * sds[t];
-                    extra[t] = Vec2::new(sd * gx[t], sd * gy[t]);
+                    extra[t] = Vec2::new(sds[t].x * gx[t], sds[t].y * gy[t]);
                 }
             }
-            let hit = fly(menu, &map, candidate, &extra)
-                .is_some_and(|(_, end)| end == Termination::PlayerCollision(candidate.victim));
-            hits += usize::from(hit);
+            if let Some(flight) = fly(menu, &map, menu.correction, candidate, &extra, true) {
+                hit_count += usize::from(hits(&flight));
+                if let Some(p) = flight.points.get(t_star) {
+                    let (a, c) = frame(p);
+                    along.push(a);
+                    cross.push(c);
+                }
+                if flight.closest.passed {
+                    offsets.push(flight.closest.offset);
+                }
+            }
             if checkpoints.contains(&(j + 1)) {
-                counts.push(hits);
+                counts.push(hit_count);
             }
         }
+        let (along_mean, along_sd) = moments(&along);
+        let (cross_mean, cross_sd) = moments(&cross);
+        let (offset_mean, offset_sd) = moments(&offsets);
+        let offset_median = {
+            let mut sorted = offsets.clone();
+            sorted.sort_by(f64::total_cmp);
+            sorted.get(sorted.len() / 2).copied().unwrap_or(0.0)
+        };
+        // Centre the sampled offsets on the victim; speed 3 with a fractional angle is the
+        // protocol's debris convention, so it keeps its angle.
+        let refined_angle = match derivative {
+            Some(d) if d.abs() > 1e-9 && !offsets.is_empty() && candidate.velocity != 3.0 => {
+                let change = (-offset_mean / d).clamp(-MAX_ANGLE_CHANGE, MAX_ANGLE_CHANGE);
+                ((candidate.angle + change) * 1000.0).round() / 1000.0
+            }
+            _ => candidate.angle,
+        };
+        let refined = at_angle(refined_angle);
+        let refined_hit = |map: &PlanetMap, correction: Option<&ResidualCorrection>| {
+            fly(menu, map, correction, &refined, &none, true).is_some_and(|f| hits(&f))
+        };
+        let spread = Spread {
+            reached: along.len(),
+            along_mean,
+            along_sd,
+            cross_mean,
+            cross_sd,
+            passed: offsets.len(),
+            offset_mean,
+            offset_sd,
+            offset_median,
+            refined_angle,
+            refined_oracle_hit: refined_hit(menu.truth, None),
+            refined_nominal_hit: refined_hit(menu.map, menu.correction),
+        };
         estimates.push(Ok(Estimate {
             counts,
             samples: checkpoints.to_vec(),
+            spread,
         }));
     }
     Ok(Sampled {
@@ -353,6 +610,7 @@ pub(super) fn sample(
         near_at_bound,
         near_planets: near.len(),
         nominal_hit,
+        reference,
     })
 }
 
@@ -379,18 +637,30 @@ fn field(map: &PlanetMap, position: Vec2) -> Option<(Vec2, Option<usize>)> {
     Some((result, collision))
 }
 
-/// `simulation::simulate_corrected_targeting_shot` with `extra[t]` added to the field during
-/// tick `t` (the launch acceleration takes `extra[0]`). `None` on a singular field.
+/// A flight's per-tick points, how it ended and its closest approach to the victim.
+pub(super) struct Flight {
+    pub points: Vec<Point>,
+    /// Compared with the library's in tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub termination: Termination,
+    pub closest: Closest,
+}
+
+/// `simulation::simulate_corrected_targeting_shot` under `correction` with `extra[t]` added to
+/// the field during tick `t` (the launch acceleration takes `extra[0]`). With `through` the
+/// victim does not stop the flight. `None` on a singular field.
 pub(super) fn fly(
     menu: &Menu,
     map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
     candidate: &Candidate,
     extra: &[Vec2],
-) -> Option<(Vec<Point>, Termination)> {
+    through: bool,
+) -> Option<Flight> {
     let world = WorldParameters::default();
     let total = |position: Vec2, tick: usize| {
         let (mut a, collision) = field(map, position)?;
-        if let Some(correction) = menu.correction {
+        if let Some(correction) = correction {
             let c = correction.at(position);
             a.x += c.x;
             a.y += c.y;
@@ -419,6 +689,19 @@ pub(super) fn fly(
     let mut left_source = false;
     let dt = 1.0 / world.substeps_per_tick as f64;
     let radius = crate::targeting::PLAYER_RADIUS;
+    let mut closest = Closest {
+        distance: f64::INFINITY,
+        offset: 0.0,
+        tick: 0,
+        passed: false,
+    };
+    let end = |points: Vec<Point>, termination, closest| {
+        Some(Flight {
+            points,
+            termination,
+            closest,
+        })
+    };
     while points.len() < max_samples {
         let tick = points.len() - 1;
         for _ in 0..world.substeps_per_tick {
@@ -433,13 +716,30 @@ pub(super) fn fly(
             acceleration = next_acceleration;
             if let Some(index) = collision {
                 points.push(point(position));
-                return Some((points, Termination::PlanetCollision(index)));
+                return end(points, Termination::PlanetCollision(index), closest);
             }
             for (player, at) in menu.players {
                 let d2 = (position.x - at.x).powi(2) + (position.y - at.y).powi(2);
-                if left_source && d2 <= radius * radius {
+                if left_source && *player == candidate.victim {
+                    let distance = d2.sqrt();
+                    if distance < closest.distance {
+                        let speed = velocity.norm_squared().sqrt().max(f64::MIN_POSITIVE);
+                        closest = Closest {
+                            distance,
+                            offset: (velocity.x * (at.y - position.y)
+                                - velocity.y * (at.x - position.x))
+                                / speed,
+                            tick,
+                            passed: false,
+                        };
+                    } else {
+                        closest.passed = true;
+                    }
+                }
+                if left_source && d2 <= radius * radius && !(through && *player == candidate.victim)
+                {
                     points.push(point(position));
-                    return Some((points, Termination::PlayerCollision(*player)));
+                    return end(points, Termination::PlayerCollision(*player), closest);
                 }
                 if *player == menu.own && d2 > (radius + 1.0).powi(2) {
                     left_source = true;
@@ -451,12 +751,12 @@ pub(super) fn fly(
                 || position.y > world.battlefield_height + world.margin
             {
                 points.push(point(position));
-                return Some((points, Termination::BattlefieldMargin));
+                return end(points, Termination::BattlefieldMargin, closest);
             }
         }
         points.push(point(position));
     }
-    Some((points, Termination::SampleLimit))
+    end(points, Termination::SampleLimit, closest)
 }
 
 #[cfg(test)]
@@ -486,7 +786,9 @@ mod tests {
         let draws = Draws::new(7, samples, map.planets.len(), 180);
         let menu = Menu {
             map,
+            truth: map,
             correction: None,
+            posterior: None,
             factor: uncertainty.covariance_xyr.as_ref().and_then(factor),
             identifiability: &uncertainty.identifiability,
             uncertainty: &uncertainty,
@@ -512,7 +814,14 @@ mod tests {
                     angle,
                     victim: 2,
                 };
-                let ours = fly(menu, &map, &candidate, &[Vec2::default()]).unwrap();
+                let ours = fly(menu, &map, None, &candidate, &[Vec2::default()], false).unwrap();
+                // Passing through the victim gives the same hit by closest approach.
+                let through = fly(menu, &map, None, &candidate, &[Vec2::default()], true).unwrap();
+                assert_eq!(
+                    hits(&through),
+                    ours.termination == Termination::PlayerCollision(2),
+                    "angle {angle}"
+                );
                 let shot = ShotObservation {
                     player_id: 1,
                     angle_degrees: angle,
@@ -529,8 +838,8 @@ mod tests {
                     crate::targeting::PLAYER_RADIUS,
                 )
                 .unwrap();
-                assert_eq!(ours.0, library.points, "angle {angle}");
-                assert_eq!(ours.1, library.termination, "angle {angle}");
+                assert_eq!(ours.points, library.points, "angle {angle}");
+                assert_eq!(ours.termination, library.termination, "angle {angle}");
             }
         });
     }
@@ -587,6 +896,47 @@ mod tests {
         });
     }
 
+    /// Centring a near miss: without perturbations every sample offset is the nominal one, so the
+    /// refinement moves the flight toward the victim; a sample hits exactly when the flight that
+    /// stops at the victim does.
+    #[test]
+    fn refinement_centres_a_near_miss_and_hits_match_stopping_flights() {
+        let map = PlanetMap {
+            planets: vec![planet(410.0, 360.0, 25.0)],
+        };
+        let configs = [Config::parse("nominal=0,0").unwrap()];
+        with_menu(&map, 16, |menu| {
+            let at = |angle: f64| Candidate {
+                velocity: 5.0,
+                angle,
+                victim: 2,
+            };
+            let through = |angle: f64| fly(menu, &map, None, &at(angle), &[Vec2::default()], true);
+            let near_miss = (0..1800)
+                .map(|k| -90.0 + 0.1 * f64::from(k))
+                .find(|&angle| {
+                    through(angle).is_some_and(|f| (4.5..6.0).contains(&f.closest.distance))
+                })
+                .unwrap();
+            let nominal = through(near_miss).unwrap();
+            let sampled = sample(menu, &at(near_miss), &configs, &[16]).unwrap();
+            assert!(!sampled.nominal_hit);
+            let spread = &sampled.estimates[0].as_ref().unwrap().spread;
+            assert_eq!(spread.passed, 16);
+            assert!((spread.offset_mean - nominal.closest.offset).abs() < 1e-9);
+            let after = through(spread.refined_angle).unwrap();
+            assert!(
+                after.closest.distance < 0.5 * nominal.closest.distance,
+                "{} -> {}",
+                nominal.closest.distance,
+                after.closest.distance
+            );
+            // Without a correction the truth is the believed map here.
+            assert_eq!(spread.refined_oracle_hit, spread.refined_nominal_hit);
+            assert_eq!(spread.refined_oracle_hit, hits(&after));
+        });
+    }
+
     #[test]
     fn configs_parse_scales_and_source() {
         let c = Config::parse("j=0.5,2,fog").unwrap();
@@ -596,6 +946,9 @@ mod tests {
             Config::parse("c=1,1,correction").unwrap().source,
             Source::Correction
         );
+        let p = Config::parse("p=1,0.5,posterior,0.25").unwrap();
+        assert_eq!((p.source, p.fog), (Source::Posterior, 0.25));
+        assert!(Config::parse("bad=1,1,posterior,-1").is_err());
         assert!(Config::parse("bad=1").is_err());
         assert!(Config::parse("bad=-1,0").is_err());
     }

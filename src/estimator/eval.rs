@@ -209,3 +209,20 @@ pub fn belief_uncertainty(
         noise,
     }
 }
+
+/// The posterior of the model-error process (`residual::ResidualPosterior`) of `map` from the
+/// paths `observations` of its epoch under the recorded `model`, conditioned as
+/// `residual_correction` builds its mean (offline tools only).
+pub fn residual_posterior(
+    map: &PlanetMap,
+    observations: &[ShotObservation],
+    model: super::ResidualModel,
+) -> super::ResidualPosterior {
+    let world = WorldParameters::default();
+    let shots: Vec<Shot> = observations
+        .iter()
+        .map(|obs| Shot::new(obs.clone(), None, world))
+        .collect();
+    let noise = super::noise::Noise::new(model.into(), &map.planets, &shots, model.total_planets);
+    super::residual::posterior(&map.planets, &shots, &noise, super::work::cores())
+}
