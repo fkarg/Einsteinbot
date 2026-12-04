@@ -116,4 +116,97 @@ Live check (2026-12-04, local server, 150 s each, release, `--precompute-targets
 - 2026-12-04 Codex `gpt-6.2-sol`, design mode, tiers brief: proposed the deferred backup independently (D1 matched), added M1/M2 (added verification), argued against fixed early/mid/late settings and against audits and respawn speculation in the first budget. OpenCode failed.
 - 2026-12-04 Round 1, Codex `gpt-6.2-sol`, design mode (OpenCode failed again). Impact: Q1 added a distinction (deciding on predicted energy vs sending on it; a sent shot cannot be cancelled), adopted. Q2 matched B. Q3 added that the fast path must be tied to the exact outgoing control (fractional adjustments need exact verification), adopted. Q4 dissent: geometry trigger on active paths plus maximum age and coalescing, vs session's planet-set change plus timer. Q5 dissent: robustness score over a panel of belief perturbations, vs session's keep-offset-for-now. Five falsifications named.
 - 2026-12-04 Q6 (firing structure), Codex `gpt-6.2-sol` (OpenCode failed). Session view before the peer: build A now behind B's interface (I6's suggestion). Peer: B inside the session loop with A's step clock first; rescoring driven by a named list of relevant events and deadlines rather than every wake. Impact: changed the plan to B-in-loop, which also matches the user's D3 wording, so Q6 is resolved by D3 and not asked. Added verifications: the exact-threshold case (energy reached by the end-of-step increment fires at step N+1), deadline-aware wake (a 20 ms timer can miss a tick), and early arming vs fire-time checks (a move after arming does not disarm; re-send or validate close to send). Four falsifications named.
+- 2026-12-04 P5 results, Codex `gpt-6.2-sol`, premise mode (OpenCode failed). Agreed with not integrating the sampled probability on its own. Added verifications, all run: configuration chosen on training layouts only, a `residual_rms`-only control, energy-matched hits. It also noted that fired-only live labels cannot rank alternatives. Five falsifications named.
+
+## P5 calibration results
+
+Offline only (D7). Live targeting is unchanged. Tooling: commit `569c6af` on branch `worktree-agent-a3ad5b1e737809cae`.
+
+**Setup.**
+- Estimate: P̂ = k/N, the fraction of N joint samples in which the exact flight hits the intended victim (frozen roster, the same flight as the oracle label).
+- A joint sample combines two draws:
+  - a Laplace draw of `[x, y, radius]` (mass 0.1 r³), applied to planets within 300 units of the nominal path, with radii clamped to 20–40;
+  - a per-axis Matérn-3/2 acceleration process over the nominal path's arc length, applied per tick, with the length taken from `Noise::shape`.
+- Process sd sources:
+  - `shape`: `Noise::shape`, the estimator's prior model-error sd;
+  - `fog`: the fog's RMS unseen pull divided by √2;
+  - `correction`: |residual correction|/√2. This is an ad hoc source added under U4.
+- The residual correction stays in every sample. Each menu uses common random numbers.
+- Scales: Σ multiplies the covariance and `unseen` multiplies the process sd.
+- Σ is rebuilt offline from the recorded map, prefix, residual model and contacts (`estimator::belief_uncertainty`, a new public accessor). On every decision that recorded a covariance, every offline/live sd ratio was 1.00 (b00-2 checked in full; the devtool reports the check per decision). The live Σ was `not_computed` on about 85% of decisions, so every candidate uses the rebuilt Σ. No candidate was unavailable.
+- Platt scaling on logit((k+0.5)/(N+1)) was fitted on the training layouts.
+- Data: train is captures 79–96 (8 layouts, 7,970 candidates). Test is the four fresh E-full layouts (1,099 candidates, 256 menus, 213 of them with an oracle hit), as in "Confidence from the shot path".
+- Builds: dev profile for the exports, release for cost.
+- Commands:
+  - `devtool aim-rank-data CAPTURE:0 --path-features --hit-probability NAME=SIGMA,UNSEEN[,shape|fog|correction]... --samples N DB`
+  - `python scripts/neural/aim_hit_probability.py TRAIN TEST [--live DIR] [--reference DIR_N1024] [--chosen NAME]`
+
+**Results on the oracle labels, test layouts, pooled.**
+
+| Method | Brier | Reliability | Resolution | Log loss | Hits by P | Energy | Hits, live score with −55 ln P |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MLP, path features | 0.0324 | 0.0026 | 0.128 | 0.112 | 206 | 2,747 | 204 |
+| Logistic, path features | 0.0357 | 0.0019 | 0.124 | 0.131 | 206 | 3,098 | 205 |
+| Recorded order | | | | | 200 | 3,225 | |
+| P̂ Σ×1 + correction×0.25, Platt (chosen) | 0.0614 | 0.0029 | 0.099 | 0.218 | 205 | 3,190 | 203 |
+| P̂ correction×0.25 only, Platt | 0.0654 | 0.0053 | 0.097 | 0.228 | 205 | 3,199 | 204 |
+| P̂ Σ×1 + shape×0.1, Platt | 0.0896 | 0.0019 | 0.069 | 0.275 | 204 | 3,209 | 201 |
+| P̂ Σ×1 + fog×0.1, Platt | 0.0947 | 0.0091 | 0.073 | 0.449 | 205 | 3,237 | 201 |
+| P̂ Σ only, Platt | 0.1186 | 0.0072 | 0.046 | 0.433 | 202 | 3,217 | 200 |
+| MLP + logit P̂ (chosen) | 0.0320 | 0.0012 | 0.127 | 0.110 | 208 | 2,672 | 206 |
+| Logistic + logit P̂ | 0.0353 | 0.0024 | 0.125 | 0.129 | 208 | 3,026 | 205 |
+
+- Uncertainty is 0.158 on every row.
+- Reliability table for the chosen P̂ with Platt, as (n, forecast, observed) per tenth: (55, .05, .04), (59, .15, .15), (45, .25, .16), (38, .34, .34), (31, .46, .71), (24, .56, .67), (30, .65, .73), (29, .75, .83), (25, .85, .84), (763, .99, .98).
+- The same table for the MLP: (128, .03, .02), (56, .14, .12), (12, .25, .17), (9, .34, .67), (5, .47, .60), (10, .56, .40), (9, .67, .67), (25, .75, .88), (41, .86, .71), (804, .99, 1.00).
+
+**Ablations (U4), test Brier after Platt.**
+- `shape` process:
+  - every joint Σ{0.5,1,2} × unseen{0.5,1,2} cell and unseen-only gave 0.090–0.097 and 198–200 hits;
+  - the raw P̂ is far too low (mean 0.07 at ×1): the prior-level sd scrambles flights;
+  - ×0.05–0.25 gave 0.0896–0.0901.
+- Σ scale barely matters: Σ-only is 0.1191, 0.1186 and 0.1185 at ×0.5, ×1 and ×2.
+- `correction`: 0.0614–0.0681 across scales 0.125–2. Adding Σ helps a little (correction ×0.25 alone 0.0654, with Σ×1 0.0614).
+- Choosing the configuration by leave-one-layout-out Platt CV on the training layouts alone also picks Σ×1 + correction×0.25 (CV Brier 0.0409), so the choice did not leak from the test layouts.
+- Control: a logistic model on `residual_rms` alone scores 0.0651 with 207 hits at energy 2,799. That is almost the same signal as the chosen P̂, and cheaper. Adding logit P̂ to it gives 0.0541.
+- Energy matched by a per-unit penalty:
+  - P̂ drops to 202 hits at 2,329, because its probabilities saturate near 1;
+  - the MLP gets 206 at 2,562 and MLP + P̂ gets 208 at 2,547.
+- Sample count, against N=1024 on the test layouts (same draws, Platt fitted at N=256):
+
+  | N | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Brier | 0.0650 | 0.0633 | 0.0627 | 0.0615 | 0.0614 | 0.0612 | 0.0613 |
+  | Same top pick as N=1024 | 88% | 90% | 90% | 93% | 95% | 96% | 100% |
+  | Hits | 205 | 205 | 204 | 205 | 205 | 206 | 206 |
+
+  Σ-only is stabler: 95% at N=16 and 98% at N=256.
+
+**Layout-paired statistics (U5).** Layout bootstrap, 4 layouts, 4,000 draws; `scripts/paired_compare.py` was not on this branch.
+- Chosen P̂ minus MLP: Brier +0.029 [+0.007, +0.069], hits −1 [−6, +3]. Per layout, P̂ has Brier 0.090/0.005/0.010/0.018 on b00-2/b00-3/b01-2/b01-3 and hits −2/0/+1/0.
+- MLP + P̂ minus MLP: Brier −0.0004 [−0.0023, +0.0017], hits +2 [0, +4] (+1 on b00-2 and b01-2).
+
+**Live outcomes (separate).** The labels cover the fired choice of each menu: the next own shot with the same control, a hit when it ended within 4.1 units of the victim's tracked position.
+- 240 fired choices: 153 hits live and 187 under the oracle. 34 were oracle hits but live misses; there was no case the other way.
+- Brier against the live labels: logistic 0.172, logistic + P̂ 0.170, MLP + P̂ 0.171, MLP 0.175, chosen P̂ 0.185, Σ-only 0.247.
+- All the models were trained on oracle labels, so they are overconfident live. Fired-only labels cannot rank the alternatives that were not fired.
+
+**Cost.** Release build, one thread, b00-2 and b01-3 (531 candidates, mean 58 flight ticks). The shared M4 was loaded (load average 13) while other agents ran.
+- Per candidate, median/p95: 4.4/10.1 ms at N=64 and 16.9/40.0 ms at N=256.
+- Per menu: 18/42 ms at N=64 and 70/166 ms at N=256.
+- Rebuilding Σ, the noise shape and the fog: 54/124 ms per decision. Live, Σ exists only after a full-row refit.
+
+**Verdict.**
+- P̂ on its own fails the pass criterion: Brier 0.0614 against 0.0324, and fewer hits at equal energy.
+- The physically motivated parts, the Laplace Σ and the estimator's prior unseen process, carry little ranking signal on these menus. Almost all of P̂'s signal comes from the size of the residual correction along the path, which `residual_rms` already captures.
+- As an added feature, P̂ technically passes with the chosen configuration (MLP + P̂ 0.0320, 208 hits, 75 less energy). The Brier gain is inside noise, and with correction×0.5 the same test gives 0.0327, a fail. Treat it as unconfirmed.
+
+**Limitations.**
+- Only 4 test layouts.
+- The `correction` source is a heuristic, not a posterior variance.
+- The process is indexed by the nominal path.
+- Each Σ draw is held fixed against an unchanged correction.
+- Radii are clamped, and 14 of 255 candidates on b00-2 moved an `AtBound` planet.
+- Live labels exist only for fired choices.
+- Cost was measured on a loaded machine.
 
