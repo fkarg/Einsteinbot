@@ -43,7 +43,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - D6 (Q4, user, mostly with the peer): both a cheap detector and an accurate per-path check, chosen by measurement; invalidate and re-simulate paths in areas the map change affected, when that is cheap to know.
 - D7 (Q5, user): rank by hit probability integrated over map uncertainty along the trajectory, for example a calibrated tight Gaussian perturbation from local uncertainty. Priority over wave extras (D4 beyond basics).
 - Idea (user, interpretation pending): late game, compute the energy plane (potential band where spawns can land) and precompute toward it.
-- Spawn route retention (user): routes kept for other observed spawns likely never help; per U4 measure, then remove the contract note if confirmed. The existing data (own respawn within 20 units 3%, chance level) already points that way.
+- Spawn route retention (user, confirmed by P4): routes from other observed spawns never serve as-is (6.7% still hit from 20 units away); the Q-FV retention clause is removed from the coordination contract. The Q-SPAWN viewer overlay stays as a diagnostic.
 
 - D8 (user, 2026-12-04, on P6): the local server is pinned to 60 steps/s; the live server may lack that fix and runs on a Raspberry Pi, so the step clock must adapt to an unknown, possibly irregular step rate. Firing control may sleep until discrete wakeups: approaching energy levels (early enough to pre-target), a number of events, target respawns that bring new options to weigh against the others, or a timeout. Losing energy to a pending shot whose target dies is acceptable if earlier firing nets more hits; the user expects up to ~0.5 s earlier firing on average. Kinks are to be measured, not asked.
 
