@@ -152,6 +152,8 @@ impl FlightPaths {
                 &observation(shot, launch.clone()),
                 world,
                 samples,
+                &[],
+                0.0,
             ) {
                 self.paths.insert(key, Arc::new(path));
             }

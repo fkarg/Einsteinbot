@@ -712,8 +712,7 @@ fn run_session(
                 let control_started = Instant::now();
                 let prepared_rejection = result.verified.as_ref().and_then(|verified| {
                     let progress = map_feed.progress();
-                    if world_revision != result.job.world_revision
-                        || progress.epoch != result.job.progress.epoch
+                    if progress.epoch != result.job.progress.epoch
                         || !progress.matches_boundary(local_boundary.as_deref())
                         || result.job.dispatched_at.elapsed()
                             > crate::strategy::ROUTE_VERIFICATION_AGE
@@ -723,6 +722,11 @@ fn run_session(
                     let energy = latest_energy.unwrap_or(0.0);
                     result.firing_inputs = Some((now_ms, energy));
                     result.outcome = verified.choose(&bot_state, energy, now_ms);
+                    if let Some(shot) = result.outcome.choice
+                        && let Some(reason) = verified.fire_time_change(shot, &bot_state)
+                    {
+                        return Some(reason);
+                    }
                     (result.outcome.choice.is_none()
                         && result.outcome.wait_reason != Some(WaitReason::OwnHitPending))
                     .then_some("prepared_no_safe_hit")
@@ -1219,14 +1223,15 @@ impl TargetWorker {
                     let verified = job
                         .route_input
                         .as_ref()
-                        .and_then(|routes| routes.hints.as_deref())
-                        .filter(|hints| !hints.is_empty() && running.load(Ordering::Relaxed))
-                        .and_then(|hints| {
+                        .and_then(|routes| Some((routes.hints.as_deref()?, routes.belief_version)))
+                        .filter(|(hints, _)| !hints.is_empty() && running.load(Ordering::Relaxed))
+                        .and_then(|(hints, prepared_on)| {
                             let started = Instant::now();
                             let (result, stages) = policy.verify_routes(
                                 &job.state,
                                 job.energy,
                                 hints,
+                                prepared_on.is_some() && prepared_on == job.progress.belief_version,
                                 flight_paths.as_deref(),
                             );
                             route_verification_us = Some(started.elapsed().as_micros());

@@ -89,7 +89,8 @@ fn replay(world: &World, min_paths: u64) -> Vec<Value> {
             let started = Instant::now();
             let routes = policy.prepare_routes(&source);
             let prepare_us = started.elapsed().as_micros();
-            let (verified, timing) = policy.verify_routes(&current, energy, &routes, None);
+            let (verified, timing) =
+                policy.verify_routes(&current, energy, &routes, arm == "same", None);
             let outcome = verified.map(|v| v.choose(&current, energy, decision.ts));
             let choice = outcome.as_ref().and_then(|o| o.choice);
             lines.push(json!({

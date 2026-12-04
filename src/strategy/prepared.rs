@@ -1,8 +1,8 @@
 //! Newton route proposals are generated before energy is known. Only revalidated paths
 //! reach firing control, which ranks them using the latest ledger and race clock.
 use super::*;
-use crate::in_flight::{FlightPaths, PredictedKill, predict_kills_with_paths};
-use std::cell::Cell;
+use crate::in_flight::{FlightPaths, InFlightShot, PredictedKill, predict_kills_with_paths};
+use crate::simulation::ProjectilePath;
 use std::time::{Duration, Instant};
 
 const MAX_TICKS: usize = 48;
@@ -12,12 +12,23 @@ const RESIDUAL_AGREEMENT_CHECKS: usize = 3;
 const NEAR_PLANET_CLEARANCE: f64 = 20.0;
 pub(crate) const VERIFICATION_AGE: Duration = Duration::from_millis(200);
 
+/// A control that hit `victim` on the preparation belief, with its exact path through the hit.
 #[derive(Clone)]
 pub struct PreparedRoute {
-    velocity: i32,
-    angle: f64,
     victim: u32,
+    /// The victim's position at preparation; the route only applies while it holds.
     position: Point,
+    /// Our launch position at preparation.
+    origin: Point,
+    /// The exact result on the preparation belief, without diagnostics.
+    hit: ShotChoice,
+    path: Arc<ProjectilePath>,
+}
+
+impl PreparedRoute {
+    fn fractional(&self) -> bool {
+        self.hit.angle_degrees.fract() != 0.0
+    }
 }
 
 /// Pareto order over energy, time and impact offset. The offset is a geometric
@@ -36,13 +47,15 @@ fn dominates(a: &ShotChoice, b: &ShotChoice) -> bool {
 pub struct VerificationTiming {
     pub routes: usize,
     pub eligible: usize,
+    /// Stored paths re-tested against the current roster.
+    pub path_checks: usize,
     /// Full trajectory simulations of prepared routes.
     pub simulations: usize,
-    /// Simulations plus diagnostics.
+    /// Path checks plus simulations.
     pub confirm_us: u64,
     pub diagnostics_us: u64,
     pub race_us: u64,
-    /// The whole fractional pass, when it runs (its confirms and races are also counted above).
+    /// The whole fractional pass, when it runs (its confirms are also counted above).
     pub fractional_us: u64,
     pub agreement_us: u64,
     pub total_us: u64,
@@ -52,12 +65,26 @@ fn micros(since: Instant) -> u64 {
     since.elapsed().as_micros() as u64
 }
 
+/// The exact path a verified hit was accepted on, for the fire-time roster check.
+#[derive(Clone)]
+struct VerifiedPath {
+    velocity: i32,
+    angle: f64,
+    victim_position: Point,
+    path: Arc<ProjectilePath>,
+}
+
+#[derive(Clone)]
 pub struct VerifiedRoutes {
     hits: Vec<ShotChoice>,
+    paths: Vec<VerifiedPath>,
     residual_agreement: Vec<(i32, f64, bool)>,
     kills: Vec<PredictedKill>,
     own: u32,
+    origin: Point,
+    own_projectiles: Vec<InFlightShot>,
     settings: TargetingSettings,
+    samples: usize,
     verified_at_ms: i64,
 }
 
@@ -78,8 +105,55 @@ impl VerifiedRoutes {
             })
     }
 
-    fn ranked_hits(&self, state: &BotState, energy: f64, now_ms: i64) -> Vec<ShotChoice> {
+    /// Why `shot` can no longer fire as verified, judged on the inputs that decide it: our
+    /// identity, placement and projectiles in flight, the victim's position, and every current
+    /// player along the stored path. Events elsewhere (other players' shots, a far opponent's
+    /// respawn) do not matter here; the caller still checks energy, the round and the age.
+    pub(crate) fn fire_time_change(
+        &self,
+        shot: ShotChoice,
+        state: &BotState,
+    ) -> Option<&'static str> {
+        if state.own_id != Some(self.own)
+            || state.player_positions.get(&self.own) != Some(&self.origin)
+        {
+            return Some("prepared_own_changed");
+        }
+        if !state.own_projectiles().eq(self.own_projectiles.iter()) {
+            return Some("prepared_projectiles_changed");
+        }
+        let victim = shot.predicted_victim?;
+        let Some(verified) = self
+            .paths
+            .iter()
+            .find(|path| (path.velocity, path.angle) == (shot.velocity, shot.angle_degrees))
+        else {
+            return Some("prepared_state_changed");
+        };
+        if state.player_positions.get(&victim) != Some(&verified.victim_position) {
+            return Some("victim_changed");
+        }
+        let first = verified.path.first_hit(
+            self.own,
+            &roster(state),
+            self.settings.target_radius,
+            self.samples,
+        );
+        (first != Some((victim, shot.flight_ticks - 1))).then_some("prepared_path_blocked")
+    }
+
+    /// Set the race and value fields `compare_hit_quality` ranks by.
+    fn annotate(&self, hit: &mut ShotChoice, state: &BotState, now_ms: i64) {
         let ms_per_tick = 1000.0 / state.step_rate();
+        let victim = hit.predicted_victim.expect("verified hits have a victim");
+        let deadline = race_deadline(*hit, now_ms, ms_per_tick);
+        let impact = deadline - ms_per_tick;
+        hit.victim_energy = state.player_energy(victim, impact as i64);
+        hit.victim_bounty = state.player_bounty(victim);
+        hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
+    }
+
+    fn ranked_hits(&self, state: &BotState, energy: f64, now_ms: i64) -> Vec<ShotChoice> {
         let mut hits = self
             .hits
             .iter()
@@ -90,12 +164,7 @@ impl VerifiedRoutes {
             })
             .collect::<Vec<_>>();
         for hit in &mut hits {
-            let victim = hit.predicted_victim.expect("verified hits have a victim");
-            let deadline = race_deadline(*hit, now_ms, ms_per_tick);
-            let impact = deadline - ms_per_tick;
-            hit.victim_energy = state.player_energy(victim, impact as i64);
-            hit.victim_bounty = state.player_bounty(victim);
-            hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
+            self.annotate(hit, state, now_ms);
         }
         hits.sort_by(|a, b| compare_hit_quality(a, b, &self.settings));
         hits
@@ -292,17 +361,7 @@ impl TargetingPolicy {
                             {
                                 continue;
                             }
-                            let route = PreparedRoute {
-                                velocity,
-                                angle,
-                                victim,
-                                position: state.player_positions[&victim].clone(),
-                            };
-                            let Some(hit) = self.confirm_route(state, &players, &route, None)
-                            else {
-                                continue;
-                            };
-                            candidates.push((hit, route));
+                            candidates.extend(self.trace(state, &players, velocity, angle, victim));
                         }
                     }
                 }
@@ -310,57 +369,74 @@ impl TargetingPolicy {
             routes.extend(
                 candidates
                     .iter()
-                    .filter(|(hit, route)| {
-                        !candidates.iter().any(|(other, alternate)| {
-                            (route.angle.fract() != 0.0 || alternate.angle.fract() == 0.0)
-                                && dominates(other, hit)
+                    .filter(|route| {
+                        !candidates.iter().any(|alternate| {
+                            (route.fractional() || !alternate.fractional())
+                                && dominates(&alternate.hit, &route.hit)
                         })
                     })
-                    .map(|(_, route)| route.clone()),
+                    .cloned(),
             );
         }
         routes
     }
 
+    /// Verify prepared routes against `state` at fire time. Routes are ranked with the current
+    /// energy and races first and verified in that order until the first race-safe hit (and the
+    /// close same-victim alternatives the residual agreement check compares it with), integer
+    /// routes before fractional ones. An integer route prepared on the current belief
+    /// (`prepared_on_current_belief`, from the same launch position) is exact on its stored path,
+    /// so only the current roster is re-tested there; every other route is simulated again.
     pub fn verify_routes(
         &self,
         state: &BotState,
         energy: f64,
         routes: &[PreparedRoute],
+        prepared_on_current_belief: bool,
         paths: Option<&FlightPaths>,
     ) -> (Option<VerifiedRoutes>, VerificationTiming) {
         let started = Instant::now();
-        let timing = Cell::new(VerificationTiming {
+        let mut timing = VerificationTiming {
             routes: routes.len(),
             ..VerificationTiming::default()
-        });
-        let add = |update: &dyn Fn(&mut VerificationTiming)| {
-            let mut t = timing.get();
-            update(&mut t);
-            timing.set(t);
         };
-        let verified = self.verify_routes_timed(state, energy, routes, paths, &add);
-        add(&|t| t.total_us = micros(started));
-        (verified, timing.get())
+        let verified = self.verify_ranked(
+            state,
+            energy,
+            routes,
+            prepared_on_current_belief,
+            paths,
+            &mut timing,
+        );
+        timing.total_us = micros(started);
+        (verified, timing)
     }
 
-    fn verify_routes_timed(
+    fn verify_ranked(
         &self,
         state: &BotState,
         energy: f64,
         routes: &[PreparedRoute],
+        prepared_on_current_belief: bool,
         paths: Option<&FlightPaths>,
-        add: &dyn Fn(&dyn Fn(&mut VerificationTiming)),
+        timing: &mut VerificationTiming,
     ) -> Option<VerifiedRoutes> {
         let own = state.own_id?;
         let origin = state.player_positions.get(&own)?;
         let now = state.clock_ms.unwrap_or_default();
         let players = roster(state);
-        let eligible = |route: &&PreparedRoute| {
-            energy >= f64::from(route.velocity)
-                && state.player_positions.get(&route.victim) == Some(&route.position)
-                && !state.is_known_shot(route.velocity, route.angle)
-        };
+        let eligible = routes
+            .iter()
+            .filter(|route| {
+                energy >= f64::from(route.hit.velocity)
+                    && state.player_positions.get(&route.victim) == Some(&route.position)
+                    && !state.is_known_shot(route.hit.velocity, route.hit.angle_degrees)
+            })
+            .collect::<Vec<_>>();
+        timing.eligible = eligible.len();
+        if eligible.is_empty() {
+            return None;
+        }
         let empty = PlanetMap {
             planets: Vec::new(),
         };
@@ -368,69 +444,74 @@ impl TargetingPolicy {
         let correction = self.route_correction(state.map_belief.as_ref());
         let rate = state.step_rate();
         let own_projectiles = state.own_projectiles().cloned().collect::<Vec<_>>();
-        let verify = |fractional: bool| {
-            let hits = routes
-                .iter()
-                .filter(|route| (route.angle.fract() != 0.0) == fractional)
-                .filter(eligible)
-                .filter_map(|route| {
-                    let started = Instant::now();
-                    let diagnostics = Cell::new(0);
-                    let hit = self.confirm_route(state, &players, route, Some(&diagnostics));
-                    add(&|t| {
-                        t.eligible += 1;
-                        t.simulations += 1;
-                        t.confirm_us += micros(started);
-                        t.diagnostics_us += diagnostics.get();
-                    });
-                    hit
-                })
-                .collect::<Vec<_>>();
-            if hits.is_empty() {
-                return None;
-            }
-            let race_started = Instant::now();
-            let kills = predict_kills_with_paths(
-                map,
-                correction,
-                &own_projectiles,
-                &players,
-                now,
-                rate,
-                self.world,
-                |_| self.settings.max_simulation_ticks,
-                self.settings.target_radius,
-                paths,
-            );
-            add(&|t| t.race_us += micros(race_started));
-            Some(VerifiedRoutes {
-                hits,
-                residual_agreement: Vec::new(),
-                kills,
-                own,
-                settings: self.settings,
-                verified_at_ms: now,
-            })
+        let race_started = Instant::now();
+        let kills = predict_kills_with_paths(
+            map,
+            correction,
+            &own_projectiles,
+            &players,
+            now,
+            rate,
+            self.world,
+            |_| self.settings.max_simulation_ticks,
+            self.settings.target_radius,
+            paths,
+        );
+        timing.race_us = micros(race_started);
+        let short_range = correction.and_then(|field| Some((field, field.short_range()?)));
+        let empty_result = VerifiedRoutes {
+            hits: Vec::new(),
+            paths: Vec::new(),
+            residual_agreement: Vec::new(),
+            kills,
+            own,
+            origin: origin.clone(),
+            own_projectiles,
+            settings: self.settings,
+            samples: self.route_samples(),
+            verified_at_ms: now,
         };
         // Prefer exact and race-safe integer routes over the fractional set.
-        let safe = |routes: &VerifiedRoutes| {
-            routes
-                .hits
-                .iter()
-                .any(|&hit| routes.can_fire(hit, rate, now))
-        };
-        let integer = verify(false);
-        let mut verified = if integer.as_ref().is_some_and(safe) {
+        // Routes at targets our own projectiles cover are not verified, but they still let
+        // firing control report the `own_hit_pending` wait.
+        let covered = eligible.iter().any(|route| {
+            !route.fractional() && own_hit_pending(&empty_result.kills, own, route.victim)
+        });
+        let mut integer = empty_result.clone();
+        let integer_safe = self.verify_in_rank_order(
+            state,
+            &players,
+            eligible.iter().copied().filter(|route| !route.fractional()),
+            prepared_on_current_belief,
+            short_range.is_some(),
+            &mut integer,
+            timing,
+        );
+        let mut verified = if integer_safe {
             integer
         } else {
             let started = Instant::now();
-            let fractional = verify(true);
-            add(&|t| t.fractional_us = micros(started));
-            fractional.filter(safe).or(integer)
-        }?;
+            let mut fractional = empty_result;
+            let fractional_safe = self.verify_in_rank_order(
+                state,
+                &players,
+                eligible.iter().copied().filter(|route| route.fractional()),
+                false,
+                short_range.is_some(),
+                &mut fractional,
+                timing,
+            );
+            timing.fractional_us = micros(started);
+            if fractional_safe {
+                fractional
+            } else if !integer.hits.is_empty() || covered {
+                integer
+            } else {
+                return None;
+            }
+        };
         if verified.hits.len() > 1
-            && let Some(field) = correction
-            && let Some(short) = field.short_range()
+            && let Some((field, short)) = short_range
         {
             let started = Instant::now();
             verified.check_residual_agreement(state, energy, now, |shot| {
@@ -444,7 +525,7 @@ impl TargetingPolicy {
                         points: vec![origin.clone()],
                     },
                     self.world,
-                    (MAX_TICKS + 1).min(self.settings.max_simulation_ticks),
+                    self.route_samples(),
                     &players,
                     self.settings.target_radius,
                 )
@@ -465,100 +546,214 @@ impl TargetingPolicy {
                     Some(false)
                 }
             });
-            add(&|t| t.agreement_us = micros(started));
+            timing.agreement_us = micros(started);
         }
         Some(verified)
     }
 
-    fn confirm_route(
+    /// Verify `routes` in ranking order into `into` and stop after the first race-safe hit,
+    /// or, with `alternatives`, after the close same-victim hits the residual agreement check
+    /// compares it with. Returns whether a race-safe hit was found. Ranking uses the prepared
+    /// flight time and impact offset, which are exact when `stored` holds.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_in_rank_order<'a>(
+        &self,
+        state: &BotState,
+        players: &[(u32, Vec2)],
+        routes: impl Iterator<Item = &'a PreparedRoute>,
+        stored: bool,
+        alternatives: bool,
+        into: &mut VerifiedRoutes,
+        timing: &mut VerificationTiming,
+    ) -> bool {
+        let now = into.verified_at_ms;
+        let mut ranked = routes
+            .filter(|route| !own_hit_pending(&into.kills, into.own, route.victim))
+            .map(|route| {
+                let mut hit = route.hit;
+                into.annotate(&mut hit, state, now);
+                (hit, route)
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|a, b| compare_hit_quality(&a.0, &b.0, &self.settings));
+        let wanted_alternatives = if alternatives {
+            RESIDUAL_AGREEMENT_CHECKS - 1
+        } else {
+            0
+        };
+        let mut best: Option<ShotChoice> = None;
+        let mut found_alternatives = 0;
+        for (ranked_hit, route) in ranked {
+            if let Some(best) = best {
+                if found_alternatives == wanted_alternatives
+                    || hit_score(&ranked_hit, &self.settings)
+                        > hit_score(&best, &self.settings) + RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS
+                {
+                    break;
+                }
+                if ranked_hit.predicted_victim != best.predicted_victim {
+                    continue;
+                }
+            }
+            let started = Instant::now();
+            let confirmed = if stored && route.origin == into.origin {
+                timing.path_checks += 1;
+                route
+                    .path
+                    .first_hit(into.own, players, self.settings.target_radius, into.samples)
+                    .filter(|&hit| hit == (route.victim, route.hit.flight_ticks - 1))
+                    .map(|_| route.clone())
+            } else {
+                timing.simulations += 1;
+                self.trace(
+                    state,
+                    players,
+                    route.hit.velocity,
+                    route.hit.angle_degrees,
+                    route.victim,
+                )
+            };
+            timing.confirm_us += micros(started);
+            let Some(confirmed) = confirmed else {
+                continue;
+            };
+            let started = Instant::now();
+            let diagnosed = self.diagnose(state, players, &confirmed);
+            timing.diagnostics_us += micros(started);
+            let Some(mut hit) = diagnosed else {
+                continue;
+            };
+            into.annotate(&mut hit, state, now);
+            let safe = hit.victim_doom.unwrap() < self.settings.doom_threshold;
+            into.hits.push(hit);
+            into.paths.push(VerifiedPath {
+                velocity: hit.velocity,
+                angle: hit.angle_degrees,
+                victim_position: confirmed.position,
+                path: confirmed.path,
+            });
+            match best {
+                None if safe => best = Some(hit),
+                Some(_) if safe => found_alternatives += 1,
+                _ => {}
+            }
+        }
+        best.is_some()
+    }
+
+    fn route_samples(&self) -> usize {
+        (MAX_TICKS + 1).min(self.settings.max_simulation_ticks)
+    }
+
+    /// Simulate one control from our position on `state`'s belief, through its first player
+    /// hit on `roster`. A route results only when that hit is `victim`.
+    fn trace(
         &self,
         state: &BotState,
         roster: &[(u32, Vec2)],
-        route: &PreparedRoute,
-        diagnostics: Option<&Cell<u64>>,
-    ) -> Option<ShotChoice> {
+        velocity: i32,
+        angle: f64,
+        victim: u32,
+    ) -> Option<PreparedRoute> {
         let own = state.own_id?;
         let origin = state.player_positions.get(&own)?;
+        let position = state.player_positions.get(&victim)?;
         let empty = PlanetMap {
             planets: Vec::new(),
         };
         let belief = state.map_belief.as_ref();
         let map = belief.map_or(&empty, |b| &b.map);
-        let correction = self.route_correction(belief);
-        let path = simulate_corrected_targeting_shot(
+        let samples = self.route_samples();
+        let path = ProjectilePath::integrate(
             map,
-            correction,
+            self.route_correction(belief),
             &ShotObservation {
                 player_id: own,
-                angle_degrees: route.angle,
-                velocity: f64::from(route.velocity),
+                angle_degrees: angle,
+                velocity: f64::from(velocity),
                 points: vec![origin.clone()],
             },
             self.world,
-            (MAX_TICKS + 1).min(self.settings.max_simulation_ticks),
+            samples,
             roster,
             self.settings.target_radius,
-        )
-        .ok()?;
-        if path.termination != Termination::PlayerCollision(route.victim) {
+        )?;
+        let (hit, _) = path.first_hit(own, roster, self.settings.target_radius, samples)?;
+        if hit != victim {
             return None;
         }
-        let ticks = path.points.len();
-        let end = &path.points[ticks - 1];
-        let before = &path.points[ticks - 2];
+        let points = path.tick_points(origin.clone());
+        let ticks = points.len();
+        let end = &points[ticks - 1];
+        let before = &points[ticks - 2];
         let dx = f64::from(end.x - before.x);
         let dy = f64::from(end.y - before.y);
         let length = dx.hypot(dy);
-        let tx = f64::from(route.position.x - end.x);
-        let ty = f64::from(route.position.y - end.y);
+        let tx = f64::from(position.x - end.x);
+        let ty = f64::from(position.y - end.y);
         let miss_distance = if length > 0.0 {
             (tx * dy - ty * dx).abs() / length
         } else {
             tx.hypot(ty)
         };
-        let mut information_score = 0.0;
-        let mut covered_fraction = 0.0;
-        let mut contact_before_target = false;
-        if let Some(diagnostics_us) = diagnostics {
-            let started = Instant::now();
-            let (_, passage) = roster
-                .iter()
-                .filter(|&&(id, _)| id != own)
-                .map(|(_, target)| {
-                    closest_path_passage(target, &path.points, self.settings.target_radius)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))?;
-            let cells = path_cells(&path.points);
-            let covered = cells.intersection(&state.covered_cells).count();
-            information_score = (cells.len() - covered) as f64;
-            covered_fraction = if cells.is_empty() {
+        Some(PreparedRoute {
+            victim,
+            position: position.clone(),
+            origin: origin.clone(),
+            hit: ShotChoice {
+                velocity,
+                angle_degrees: angle,
+                miss_distance,
+                information_score: 0.0,
+                covered_fraction: 0.0,
+                contact_before_target: false,
+                reason: ShotReason::Hit,
+                predicted_hit: true,
+                predicted_victim: Some(victim),
+                flight_ticks: ticks,
+                uncertainty_available: belief.is_some_and(|b| b.parameter_covariance.is_some()),
+                victim_doom: None,
+                doomed_hits_skipped: 0,
+                victim_energy: None,
+                victim_bounty: None,
+            },
+            path: Arc::new(path),
+        })
+    }
+
+    /// The recorded explanation of a verified route: unobserved coverage cells and whether a
+    /// possible planet contact precedes the target. Ranking does not use these.
+    fn diagnose(
+        &self,
+        state: &BotState,
+        roster: &[(u32, Vec2)],
+        route: &PreparedRoute,
+    ) -> Option<ShotChoice> {
+        let own = state.own_id?;
+        let belief = state.map_belief.as_ref();
+        let points = route.path.tick_points(route.origin.clone());
+        let (_, passage) = roster
+            .iter()
+            .filter(|&&(id, _)| id != own)
+            .map(|(_, target)| closest_path_passage(target, &points, self.settings.target_radius))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let cells = path_cells(&points);
+        let covered = cells.intersection(&state.covered_cells).count();
+        Some(ShotChoice {
+            information_score: (cells.len() - covered) as f64,
+            covered_fraction: if cells.is_empty() {
                 1.0
             } else {
                 covered as f64 / cells.len() as f64
-            };
-            contact_before_target = map
-                .planets
-                .iter()
-                .any(|planet| super::contact_before_target(planet, &path.points, passage))
-                || belief.is_some_and(|b| b.contacts.any_before(&path.points, passage));
-            diagnostics_us.set(micros(started));
-        }
-        Some(ShotChoice {
-            velocity: route.velocity,
-            angle_degrees: route.angle,
-            miss_distance,
-            information_score,
-            covered_fraction,
-            contact_before_target,
-            reason: ShotReason::Hit,
-            predicted_hit: true,
-            predicted_victim: Some(route.victim),
-            flight_ticks: ticks,
-            uncertainty_available: belief.is_some_and(|b| b.parameter_covariance.is_some()),
-            victim_doom: None,
-            doomed_hits_skipped: 0,
-            victim_energy: None,
-            victim_bounty: None,
+            },
+            contact_before_target: belief.is_some_and(|b| {
+                b.map
+                    .planets
+                    .iter()
+                    .any(|planet| super::contact_before_target(planet, &points, passage))
+                    || b.contacts.any_before(&points, passage)
+            }),
+            ..route.hit
         })
     }
 }
@@ -763,11 +958,10 @@ mod tests {
         state.set_player_position(1, Point { x: 100.0, y: 100.0 });
         let target = Point { x: 304.0, y: 100.0 };
         state.set_player_position(2, target.clone());
-        let routes = [12, 7].map(|velocity| PreparedRoute {
-            velocity,
-            angle: 0.0,
-            victim: 2,
-            position: target.clone(),
+        let routes = [12, 7].map(|velocity| {
+            TargetingPolicy::default()
+                .trace(&state, &roster(&state), velocity, 0.0, 2)
+                .unwrap()
         });
         for (settings, expected_velocity) in [
             ("{}", 12),
@@ -777,7 +971,7 @@ mod tests {
             let policy = TargetingPolicy::new(serde_json::from_str(settings).unwrap());
             let ordinary = policy.choose(&state, 12.0).unwrap();
             let prepared = policy
-                .verify_routes(&state, 12.0, &routes, None)
+                .verify_routes(&state, 12.0, &routes, true, None)
                 .0
                 .unwrap()
                 .choose(&state, 12.0, 0)
@@ -855,20 +1049,133 @@ mod tests {
                 },
             );
             let routes = policy.prepare_routes(&state);
-            let choice = policy
-                .verify_routes(&state, 24.0, &routes, None)
-                .0
-                .unwrap()
-                .choose(&state, 24.0, 0)
-                .choice
-                .unwrap();
+            let (verified, timing) = policy.verify_routes(&state, 24.0, &routes, true, None);
+            let choice = verified.unwrap().choose(&state, 24.0, 0).choice.unwrap();
             assert_eq!(choice.predicted_victim, Some(2));
             assert_eq!(
                 choice.angle_degrees.fract() != 0.0,
                 fractional,
                 "{choice:?}"
             );
+            // Integer routes on the current belief only re-test their stored paths; a
+            // fractional control is always simulated again.
+            assert_eq!(timing.path_checks > 0, !fractional, "{timing:?}");
+            assert_eq!(timing.simulations > 0, fractional, "{timing:?}");
         }
+    }
+
+    fn bent_field_state() -> BotState {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 400.0, y: 120.0 });
+        state.set_player_position(3, Point { x: 150.0, y: 420.0 });
+        state.set_map_belief(Some(MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 250.0,
+                    y: 160.0,
+                    radius: 25.0,
+                    mass: 1500.0,
+                }],
+            },
+            None,
+        )));
+        state
+    }
+
+    #[test]
+    fn a_route_on_the_current_belief_is_rechecked_on_its_stored_path_with_the_same_result() {
+        let state = bent_field_state();
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        let (stored, stored_timing) = policy.verify_routes(&state, 50.0, &routes, true, None);
+        // A newer belief version: every route is simulated again.
+        let (fresh, fresh_timing) = policy.verify_routes(&state, 50.0, &routes, false, None);
+        let (stored, fresh) = (stored.unwrap(), fresh.unwrap());
+        assert_eq!(stored_timing.simulations, 0, "{stored_timing:?}");
+        assert!(stored_timing.path_checks > 0, "{stored_timing:?}");
+        assert_eq!(fresh_timing.path_checks, 0, "{fresh_timing:?}");
+        assert_eq!(fresh_timing.simulations, stored_timing.path_checks);
+        assert_eq!(stored.hits, fresh.hits);
+        let choice = stored.choose(&state, 50.0, 0);
+        assert!(choice.choice.is_some());
+        assert_eq!(choice, fresh.choose(&state, 50.0, 0));
+        // Lazy verification stops at the first race-safe hit, which is the best ranked one.
+        assert_eq!(stored.hits.len(), 1);
+        assert!(stored_timing.eligible > stored.hits.len());
+    }
+
+    #[test]
+    fn fire_time_check_ignores_far_events_but_not_our_shot_inputs() {
+        let state = bent_field_state();
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        let verified = policy
+            .verify_routes(&state, 50.0, &routes, true, None)
+            .0
+            .unwrap();
+        let shot = verified.choose(&state, 50.0, 0).choice.unwrap();
+        let victim = shot.predicted_victim.unwrap();
+        let other = 5 - victim;
+        let changed = |change: &dyn Fn(&mut BotState)| {
+            let mut later = state.clone();
+            change(&mut later);
+            verified.fire_time_change(shot, &later)
+        };
+        assert_eq!(changed(&|_| {}), None);
+        // Another player's shot and the other opponent's respawn are not inputs of this shot.
+        assert_eq!(
+            changed(&|s| s.observe_at(
+                &ServerEvent::ShotBegin {
+                    player_id: other,
+                    angle: 90.0,
+                    velocity: 20.0,
+                },
+                0,
+            )),
+            None
+        );
+        assert_eq!(
+            changed(&|s| s.set_player_position(other, Point { x: 700.0, y: 500.0 })),
+            None
+        );
+        let victim_at = state.player_positions[&victim].clone();
+        assert_eq!(
+            changed(&|s| s.set_player_position(
+                victim,
+                Point {
+                    x: victim_at.x + 5.0,
+                    ..victim_at.clone()
+                }
+            )),
+            Some("victim_changed")
+        );
+        // A newcomer on the stored path, halfway to the impact.
+        let path = &verified.paths[0];
+        let midway = path
+            .path
+            .tick_points(Point { x: 100.0, y: 100.0 })
+            .swap_remove(shot.flight_ticks / 2);
+        assert_eq!(
+            changed(&|s| s.set_player_position(4, midway.clone())),
+            Some("prepared_path_blocked")
+        );
+        assert_eq!(
+            changed(&|s| s.observe_at(
+                &ServerEvent::ShotBegin {
+                    player_id: 1,
+                    angle: 180.0,
+                    velocity: 5.0,
+                },
+                0,
+            )),
+            Some("prepared_projectiles_changed")
+        );
+        assert_eq!(
+            changed(&|s| s.set_player_position(1, Point { x: 90.0, y: 100.0 })),
+            Some("prepared_own_changed")
+        );
     }
 
     #[test]
@@ -882,16 +1189,24 @@ mod tests {
         assert!(
             routes
                 .iter()
-                .any(|route| route.velocity <= 12 && route.victim == 2)
+                .any(|route| route.hit.velocity <= 12 && route.victim == 2)
         );
         let cheap_velocities = routes
             .iter()
-            .filter(|route| route.victim == 2 && route.velocity <= 12)
-            .map(|route| route.velocity)
+            .filter(|route| route.victim == 2 && route.hit.velocity <= 12)
+            .map(|route| route.hit.velocity)
             .collect::<BTreeSet<_>>();
         assert!(cheap_velocities.len() >= 2, "{cheap_velocities:?}");
-        assert!(policy.verify_routes(&state, 1.0, &routes, None).0.is_none());
-        let verified = policy.verify_routes(&state, 12.0, &routes, None).0.unwrap();
+        assert!(
+            policy
+                .verify_routes(&state, 1.0, &routes, true, None)
+                .0
+                .is_none()
+        );
+        let verified = policy
+            .verify_routes(&state, 12.0, &routes, true, None)
+            .0
+            .unwrap();
         let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
         assert_eq!(shot.predicted_victim, Some(2));
         assert!(shot.velocity <= 12);
@@ -900,7 +1215,7 @@ mod tests {
         state.set_player_position(3, Point { x: 200.0, y: 100.0 });
         assert!(
             policy
-                .verify_routes(&state, 12.0, &routes, None)
+                .verify_routes(&state, 12.0, &routes, true, None)
                 .0
                 .is_none()
         );
@@ -908,7 +1223,7 @@ mod tests {
         state.set_player_position(2, Point { x: 305.0, y: 100.0 });
         assert!(
             policy
-                .verify_routes(&state, 12.0, &routes, None)
+                .verify_routes(&state, 12.0, &routes, true, None)
                 .0
                 .is_none()
         );
@@ -930,14 +1245,20 @@ mod tests {
             },
             0,
         );
-        let verified = policy.verify_routes(&state, 24.0, &routes, None).0.unwrap();
+        let verified = policy
+            .verify_routes(&state, 24.0, &routes, true, None)
+            .0
+            .unwrap();
         let held = verified.choose(&state, 24.0, 0);
         assert_eq!(held.choice, None);
         assert_eq!(held.wait_reason, Some(WaitReason::OwnHitPending));
 
         state.set_player_position(3, Point { x: 100.0, y: 350.0 });
         let routes = policy.prepare_routes(&state);
-        let verified = policy.verify_routes(&state, 24.0, &routes, None).0.unwrap();
+        let verified = policy
+            .verify_routes(&state, 24.0, &routes, true, None)
+            .0
+            .unwrap();
         let other = verified.choose(&state, 24.0, 0).choice.unwrap();
         assert_eq!(other.predicted_victim, Some(3));
     }
@@ -951,7 +1272,10 @@ mod tests {
         state.set_player_position(3, Point { x: 500.0, y: 100.0 });
         let policy = TargetingPolicy::default();
         let routes = policy.prepare_routes(&state);
-        let verified = policy.verify_routes(&state, 12.0, &routes, None).0.unwrap();
+        let verified = policy
+            .verify_routes(&state, 12.0, &routes, true, None)
+            .0
+            .unwrap();
         let shot = verified.choose(&state, 12.0, 0).choice.unwrap();
         assert_eq!(shot.predicted_victim, Some(2));
         state.observe_at(
@@ -962,7 +1286,10 @@ mod tests {
             },
             0,
         );
-        let verified = policy.verify_routes(&state, 12.0, &routes, None).0.unwrap();
+        let verified = policy
+            .verify_routes(&state, 12.0, &routes, true, None)
+            .0
+            .unwrap();
         assert_eq!(verified.choose(&state, 12.0, 20).choice, Some(shot));
         assert!(verified.can_fire(shot, state.step_rate(), 20));
         assert!(verified.choose(&state, 12.0, 201).choice.is_none());
@@ -976,7 +1303,10 @@ mod tests {
         state.set_player_position(2, Point { x: 300.0, y: 100.0 });
         let policy = TargetingPolicy::default();
         let routes = policy.prepare_routes(&state);
-        let mut verified = policy.verify_routes(&state, 24.0, &routes, None).0.unwrap();
+        let mut verified = policy
+            .verify_routes(&state, 24.0, &routes, true, None)
+            .0
+            .unwrap();
         let selected = verified.choose(&state, 24.0, 0).choice.unwrap();
         let agrees = ShotChoice {
             velocity: selected.velocity + 1,

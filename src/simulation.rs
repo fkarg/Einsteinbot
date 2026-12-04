@@ -65,8 +65,9 @@ pub struct PredictedTrajectory {
     pub termination: Termination,
 }
 
-/// Exact substep positions through the first planet or world exit. Player
-/// positions are deliberately absent, so respawns need no new integration.
+/// Exact substep positions through the first planet or world exit, or through the first hit
+/// on the players given to `integrate`. The flight cache passes no players, so respawns need no
+/// new integration; prepared routes stop at their victim and are re-tested on later rosters.
 pub(crate) struct ProjectilePath {
     positions: Vec<Vec2>,
     substeps_per_tick: usize,
@@ -262,6 +263,8 @@ impl ProjectilePath {
         shot: &ShotObservation,
         world: WorldParameters,
         samples: usize,
+        stop_at: &[(u32, Vec2)],
+        player_radius: f64,
     ) -> Option<Self> {
         if world.substeps_per_tick == 0 {
             return None;
@@ -273,6 +276,7 @@ impl ProjectilePath {
             substeps_per_tick: world.substeps_per_tick,
             terminated: false,
         };
+        let mut left_source = false;
         for _ in 0..path.substeps(samples) {
             let planet = integrate_substep::<true>(
                 map,
@@ -289,13 +293,44 @@ impl ProjectilePath {
                 break;
             }
             path.positions.push(position);
-            if outside_world(position, world) {
-                // The exit point itself can still hit a player.
+            let hit = player_collision(
+                position,
+                stop_at,
+                shot.player_id,
+                player_radius,
+                &mut left_source,
+            );
+            // The exit point itself can still hit a player.
+            if hit.is_some() || outside_world(position, world) {
                 path.terminated = true;
                 break;
             }
         }
         Some(path)
+    }
+
+    /// The per-tick samples `simulate_corrected_targeting_shot` reports for this path: the
+    /// launch, each completed tick, and the final position when the path ends inside a tick.
+    pub(crate) fn tick_points(&self, launch: Point) -> Vec<Point> {
+        let last = self.positions.len().checked_sub(1);
+        let full_ticks = last.map_or(0, |last| {
+            if self.terminated {
+                last / self.substeps_per_tick
+            } else {
+                self.positions.len() / self.substeps_per_tick
+            }
+        });
+        let mut points = vec![launch];
+        points.extend(
+            (1..=full_ticks)
+                .map(|tick| to_point(self.positions[tick * self.substeps_per_tick - 1])),
+        );
+        if self.terminated
+            && let Some(last) = last
+        {
+            points.push(to_point(self.positions[last]));
+        }
+        points
     }
 
     fn substeps(&self, samples: usize) -> usize {
@@ -522,7 +557,7 @@ mod tests {
             (&planet, Vec2::new(150.0, 100.0), None),
         ] {
             let players = [(1, Vec2::new(100.0, 100.0)), (2, target)];
-            let path = ProjectilePath::integrate(map, None, &shot, world, 25).unwrap();
+            let path = ProjectilePath::integrate(map, None, &shot, world, 25, &[], 4.0).unwrap();
             assert!(path.covers(25));
             assert_eq!(path.first_hit(1, &players, 4.0, 25), expected);
             let fresh = simulate_targeting_shot(map, &shot, world, 25, &players, 4.0).unwrap();
@@ -535,6 +570,52 @@ mod tests {
                 None => assert_eq!(fresh.termination, Termination::PlanetCollision(0)),
             }
         }
+    }
+
+    #[test]
+    fn a_path_stopped_at_its_first_player_reports_the_simulator_samples() {
+        let world = WorldParameters::default();
+        let map = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 240.0,
+                y: 160.0,
+                radius: 30.0,
+                mass: 2700.0,
+            }],
+        };
+        let launch = Point { x: 100.0, y: 100.0 };
+        let players = [
+            (1, Vec2::new(100.0, 100.0)),
+            (2, Vec2::new(300.0, 100.0)),
+            (3, Vec2::new(180.0, 40.0)),
+        ];
+        let mut ends = std::collections::BTreeSet::new();
+        for angle in (-60..=60).step_by(3) {
+            let shot = ShotObservation {
+                player_id: 1,
+                angle_degrees: f64::from(angle),
+                velocity: 9.0,
+                points: vec![launch.clone()],
+            };
+            let fresh = simulate_targeting_shot(&map, &shot, world, 49, &players, 4.0).unwrap();
+            let path =
+                ProjectilePath::integrate(&map, None, &shot, world, 49, &players, 4.0).unwrap();
+            let hit = path.first_hit(1, &players, 4.0, 49);
+            ends.insert(format!("{:?}", fresh.termination));
+            match fresh.termination {
+                Termination::PlayerCollision(victim) => {
+                    assert_eq!(hit, Some((victim, fresh.points.len() - 1)));
+                    assert_eq!(path.tick_points(launch.clone()), fresh.points);
+                }
+                Termination::PlanetCollision(_) => assert_eq!(hit, None),
+                _ => {
+                    assert_eq!(hit, None);
+                    assert_eq!(path.tick_points(launch.clone()), fresh.points);
+                }
+            }
+        }
+        // The sweep covers both victims, the planet and the open field.
+        assert!(ends.len() >= 4, "{ends:?}");
     }
 
     #[test]
