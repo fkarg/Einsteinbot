@@ -28,10 +28,21 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - **U2 Delayed information** (2026-12-04, on verification and waves): precomputed targeting data may use a somewhat stale map if it is recomputed regularly and on substantial map updates. Exact checks against the current state remain where a shot is fired.
 - **U3 Spawn reality** (2026-12-04): caching and precompute must assume random spawns. Keys by previous spawn locations are to be cleaned up.
 
+- **U4 Test, don't ask** (2026-12-04): anything that can be settled experimentally is tested, not asked.
+- Context (2026-12-04): Low Power Mode is off from now on; earlier numbers ran under it.
+
 ## Decisions
 
 - D1 Opening: publish the first-ranked birth early, then fit the skipped backups with spare budget and switch when one is better on the same rows (user: "try the approach").
 - D2 Wire the spawn wave live and keep following it up (user). How it combines with the Pareto precompute and verification is open (Q2).
+
+- D3 (Q1, user 2026-12-04): learn the energy rate in an early fast-poll phase, then count locally and fire tick-precisely: target one tick between enough energy and the shot. Sending ahead of affordability risks dying before the shot fires, so arm at most about a tick early. Firing control runs continuously, ranking targets and making wait-vs-slow-shot calls even while energy is short.
+- D4 (Q2, user): build a finer wave at own spawn, cached per client; from it refine exact trajectories into a Pareto list for every opponent; rebuild on larger map changes or continuously in the background. Other caches mostly not.
+- D5 (Q3, user): exact at fire time: own life and position, target position, blockers, own shots in flight, energy, using the stored path when the map version matches; the map itself may be delayed. Fractional refinements get a full check.
+- D6 (Q4, user, mostly with the peer): both a cheap detector and an accurate per-path check, chosen by measurement; invalidate and re-simulate paths in areas the map change affected, when that is cheap to know.
+- D7 (Q5, user): rank by hit probability integrated over map uncertainty along the trajectory, for example a calibrated tight Gaussian perturbation from local uncertainty. Priority over wave extras (D4 beyond basics).
+- Idea (user, interpretation pending): late game, compute the energy plane (potential band where spawns can land) and precompute toward it.
+- Spawn route retention (user): routes kept for other observed spawns likely never help; per U4 measure, then remove the contract note if confirmed. The existing data (own respawn within 20 units 3%, chance level) already points that way.
 
 ## Backlog
 
@@ -47,6 +58,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P1 | Deferred opening backup (D1) | not adopted 2026-12-04: panel median flat (−1 ms at full power), 35414 gives back ~270 ms, 34021 −81 ms, 186 unchanged; settled path 32 better on 35412, worse on 186. Code on branch `worktree-agent-a4c9c0085ebc8a364`; results in the performance log, "Deferred opening backups" |
 | P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check owed: no server on 3490. `observed_spawn_locations` (viewer and coordination contract) left for the user |
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
+| P3 | Cheaper verification (I2 fixes) | accepted 2026-12-04 |
+| P4 | Measurements (verification stages, event rates, spawn-to-decision, M1, M2) | accepted 2026-12-04 |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
 
 ## Round 1 (prepared 2026-12-04)
