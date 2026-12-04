@@ -38,11 +38,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PROTOCOL_VERSION: u32 = 8;
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const AIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const MAP_QUIET_PERIOD: Duration = Duration::from_millis(300);
-const OPENING_MAP_BYPASS: Duration = Duration::from_secs(5);
-// A busy game queues paths faster than they are fitted; a 5 s wait stalled every bot for
-// seconds (capture 55). Wait briefly, then aim with the latest published belief.
-const MAX_MAP_WAIT: Duration = Duration::from_millis(500);
+/// Positions arriving this long after a detected boundary still belong to its burst (a `Planets`
+/// boundary can precede the rest of the positions).
+const BOUNDARY_POSITION_WINDOW: Duration = Duration::from_secs(5);
 /// An ordinary search result is held at most this long before its shot is sent; older, the
 /// firing controller searches again shortly before the send (the map may be delayed, D5).
 const HELD_MAX_AGE: Duration = Duration::from_secs(1);
@@ -75,7 +73,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
         names.join(", ")
     );
     let capture = if config.record {
-        Some(EventLog::create_session_with_wait_policy(
+        Some(EventLog::create_session(
             &config.db_path,
             &CaptureMetadata {
                 started_at_unix_ms: now_unix_ms()?,
@@ -85,7 +83,6 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
                 client_name: names.join(","),
                 protocol_version: PROTOCOL_VERSION,
             },
-            config.staged_map_wait,
         )?)
     } else {
         None
@@ -352,7 +349,6 @@ fn run_worker(
         config.dummy,
         config.targeting,
         config.oracle_map_for_policy,
-        config.staged_map_wait,
         config.targeting_settings,
         running,
         event_log,
@@ -371,7 +367,6 @@ fn run_session(
     dummy: bool,
     targeting: bool,
     oracle_map_for_policy: bool,
-    staged_map_wait: bool,
     mut targeting_settings: TargetingSettings,
     running: &AtomicBool,
     event_log: Option<Arc<Mutex<Recording>>>,
@@ -457,7 +452,6 @@ fn run_session(
     );
     poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
     let mut buffer = [0u8; 4096];
-    let mut last_map_event = Instant::now();
     let mut full_search_next = false;
     // The latest finished shot (shooter, end): a reposition at its end was its kill.
     let mut last_shot_end: Option<(u32, Point)> = None;
@@ -466,7 +460,7 @@ fn run_session(
     let mut board = BoardModeDetector::default();
     let mut routes = route_pool.map(RouteSearch::new);
     let mut local_boundary = None;
-    let mut opening_started_at = None;
+    let mut boundary_seen_at = None;
     let mut world_revision = 0u64;
     // The first session records shared world events and owns the map fit and capture rollover;
     // every session detects boundaries itself for its own targeting state and firing pause.
@@ -479,7 +473,7 @@ fn run_session(
         let read = if let Some(wake) = &mut target_wake {
             // Wake for the firing controller's next deadline, at most every 20 ms (a fixed 20 ms
             // timer can miss a 16.7 ms server step).
-            // A deadline already passed is one the loop could not act on yet (map wait, board
+            // A deadline already passed is one the loop could not act on yet (worker busy, board
             // mode, a running refresh): the 20 ms timer covers it, no busy loop.
             let now = Instant::now();
             let deadline = firing.next_wake(now);
@@ -660,7 +654,7 @@ fn run_session(
                     if let Some(source) = boundary {
                         if aiming {
                             local_boundary = Some(map_change.boundary_positions().to_vec());
-                            opening_started_at = Some(received_at);
+                            boundary_seen_at = Some(received_at);
                         }
                         // Shots, coverage and the belief of the old map no longer apply.
                         bot_state.start_new_map();
@@ -685,8 +679,8 @@ fn run_session(
                             )?;
                         }
                     } else if let ServerEvent::PlayerPosition { player_id, x, y } = &event
-                        && opening_started_at.is_some_and(|start| {
-                            received_at.duration_since(start) < OPENING_MAP_BYPASS
+                        && boundary_seen_at.is_some_and(|start| {
+                            received_at.duration_since(start) < BOUNDARY_POSITION_WINDOW
                         })
                         && let Some(positions) = &mut local_boundary
                         && !positions.iter().any(|(id, _, _)| id == player_id)
@@ -721,7 +715,6 @@ fn run_session(
                         )
                     {
                         map_feed.observe(&event)?;
-                        last_map_event = Instant::now();
                     }
                     let own_energy = match &event {
                         ServerEvent::OwnEnergy { energy, .. } => Some(*energy),
@@ -842,12 +835,7 @@ fn run_session(
                     full_search_next |=
                         result.verified.is_some() && !matches!(reason, "board" | "cancelled");
                     record_discard(&event_log, name, now_ms, &result, reason, None)?;
-                    firing.search_finished(
-                        now,
-                        SearchOutcome::Discarded {
-                            immediate: !matches!(reason, "board" | "cancelled"),
-                        },
-                    );
+                    firing.search_finished(now, SearchOutcome::Discarded);
                 } else if let Some(shot) = result.outcome.choice {
                     let max_age = if result.verified.is_some() {
                         // Prepared ages count from the dispatch (`prepared_state_changed`).
@@ -922,7 +910,7 @@ fn run_session(
                 if let Some(reason) = rejection {
                     record_discard(&event_log, name, now_ms, &result, reason, Some(&plan))?;
                     full_search_next |= result.verified.is_some();
-                    firing.rejected(now, !matches!(reason, "board" | "cancelled"));
+                    firing.rejected(now);
                 } else {
                     let held_ms =
                         now.saturating_duration_since(held.received).as_secs_f64() * 1000.0;
@@ -942,7 +930,7 @@ fn run_session(
                     )? {
                         Commit::Sent => firing.sent(now, plan, shot.angle_degrees),
                         Commit::Deferred => firing.deferred(now),
-                        Commit::NotSent => firing.rejected(now, true),
+                        Commit::NotSent => firing.rejected(now),
                     }
                 }
             }
@@ -952,42 +940,19 @@ fn run_session(
                 && !awaiting_own_position
                 && let Some(request) = firing.search_request(now)
             {
-                let wait = MapWait {
-                    started: request.map_wait_from,
-                    last_map_event: last_map_event.max(request.map_wait_from),
-                };
-                let skip_wait = request.immediate || full_search_next;
-                let dispatch = if oracle_map_for_policy {
-                    Some((
-                        (MapWaitTier::Oracle, false),
-                        (map_feed.progress(), oracle_belief.clone(), None),
-                    ))
+                // D11: no map wait. The search uses the latest published belief; the fire-time
+                // check stays exact on roster and own state (D5).
+                let (progress, belief, report) = if oracle_map_for_policy {
+                    (map_feed.progress(), oracle_belief.clone(), None)
                 } else {
-                    map_feed.snapshot_when(|progress, belief| {
-                        let tier = if opening_map_ready(
-                            opening_started_at,
-                            now,
-                            local_boundary.as_deref(),
-                            &bot_state,
-                            progress,
-                        ) {
-                            MapWaitTier::Opening
-                        } else {
-                            MapWaitTier::online(
-                                staged_map_wait,
-                                belief.and_then(|b| b.paths_fitted),
-                            )
-                        };
-                        let (ready, fallback) = wait.status(progress, now, tier);
-                        (skip_wait || ready || fallback).then_some((tier, fallback))
-                    })
+                    map_feed.snapshot_with_progress()
                 };
-                if let Some(((wait_tier, fallback), (progress, belief, report))) = dispatch {
+                {
                     let full_search_only = std::mem::take(&mut full_search_next);
-                    let (map_source, wait_ms) = if oracle_map_for_policy {
-                        ("oracle", 0)
+                    let map_source = if oracle_map_for_policy {
+                        "oracle"
                     } else {
-                        ("online", wait.started.elapsed().as_millis() as u64)
+                        "online"
                     };
                     let mut state = bot_state.snapshot_for_aim();
                     state.set_map_belief(belief.clone());
@@ -1028,7 +993,8 @@ fn run_session(
                             belief_version: batch.and_then(|batch| batch.belief_version),
                             age_ms: batch.map(|batch| batch.ready_at.elapsed().as_millis()),
                             search_us: batch.map(|batch| batch.search_time.as_micros()),
-                            ready_before_energy: batch.map(|batch| batch.ready_at <= wait.started),
+                            ready_before_energy: batch
+                                .map(|batch| batch.ready_at <= request.requested_at),
                         }
                     });
                     firing.search_started();
@@ -1036,7 +1002,7 @@ fn run_session(
                         state,
                         history: bot_state.history_prefix(),
                         dispatched_at: Instant::now(),
-                        requested_at: wait.started,
+                        requested_at: request.requested_at,
                         world_revision,
                         route_input,
                         belief,
@@ -1045,10 +1011,6 @@ fn run_session(
                         energy: request.energy,
                         outlook: request.outlook,
                         trigger: request.trigger,
-                        fallback,
-                        wait_ms,
-                        wait_tier,
-                        staged_map_wait,
                         map_source,
                         capture_id,
                     })?;
@@ -1090,8 +1052,6 @@ fn run_session(
             Activity::BoardMode
         } else if aim.as_ref().is_some_and(TargetWorker::busy) {
             Activity::Aiming
-        } else if aiming && !firing.holding() && firing.search_request(now).is_some() {
-            Activity::MapWait
         } else {
             Activity::WaitingEnergy
         };
@@ -1179,76 +1139,11 @@ fn report_board_change(
     Ok(())
 }
 
-/// The map wait of one search request: it counts from `started` (the request), and the map is
-/// quiet once no map event arrived for `MAP_QUIET_PERIOD` since the later of the two.
-struct MapWait {
-    started: Instant,
-    last_map_event: Instant,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum MapWaitTier {
-    Standard,
-    Shortened,
-    Immediate,
-    Opening,
-    Oracle,
-}
-
-fn opening_map_ready(
-    started_at: Option<Instant>,
-    now: Instant,
-    local_boundary: Option<&[(u32, f32, f32)]>,
-    state: &BotState,
-    progress: MapProgress,
-) -> bool {
-    started_at.is_some_and(|start| now.duration_since(start) < OPENING_MAP_BYPASS)
-        && local_boundary.is_some_and(|boundary| {
-            let players = state.player_positions();
-            players.len() > 1
-                && state.own_id().is_some_and(|id| players.contains_key(&id))
-                && players
-                    .keys()
-                    .all(|id| boundary.iter().any(|(seen, _, _)| seen == id))
-                && progress.matches_boundary(Some(boundary))
-        })
-}
-
-impl MapWaitTier {
-    fn online(staged: bool, fitted_paths: Option<usize>) -> Self {
-        if !staged {
-            return Self::Standard;
-        }
-        match fitted_paths.unwrap_or(0) {
-            192.. => Self::Immediate,
-            96..=191 => Self::Shortened,
-            _ => Self::Standard,
-        }
-    }
-}
-
-impl MapWait {
-    fn status(&self, progress: MapProgress, now: Instant, tier: MapWaitTier) -> (bool, bool) {
-        let wait_limit = match tier {
-            MapWaitTier::Standard => MAX_MAP_WAIT,
-            MapWaitTier::Shortened => Duration::from_millis(150),
-            MapWaitTier::Immediate | MapWaitTier::Opening | MapWaitTier::Oracle => {
-                return (true, false);
-            }
-        };
-        let ready = progress.processed >= progress.submitted
-            && now.duration_since(self.last_map_event) >= MAP_QUIET_PERIOD;
-        let fallback = !ready && now.duration_since(self.started) >= wait_limit;
-        (ready, fallback)
-    }
-}
-
 struct TargetJob {
     state: BotState,
     history: HistoryPrefix,
     dispatched_at: Instant,
-    /// When the firing controller asked for this search (the map wait counts from here).
+    /// When the firing controller asked for this search.
     requested_at: Instant,
     world_revision: u64,
     route_input: Option<RouteInput>,
@@ -1259,10 +1154,6 @@ struct TargetJob {
     energy: f64,
     outlook: Option<EnergyOutlook>,
     trigger: Trigger,
-    fallback: bool,
-    wait_ms: u64,
-    wait_tier: MapWaitTier,
-    staged_map_wait: bool,
     map_source: &'static str,
     capture_id: Option<i64>,
 }
@@ -1546,8 +1437,6 @@ fn record_discard(
                 "trigger": result.job.trigger,
                 "aim_queue_delay_ms": result.queue_delay.as_millis(),
                 "search_duration_ms": result.search_duration_ms,
-                "map_wait_tier": result.job.wait_tier,
-                "map_wait_ms": result.job.wait_ms,
                 "route_search": result.route_diagnostics(),
                 "fire_plan": plan,
             }),
@@ -1644,8 +1533,6 @@ fn commit_target_result(
     let prepared = result.verified.is_some();
     let requested_at = job.requested_at;
     let paths_fitted = job.belief.as_ref().and_then(|belief| belief.paths_fitted);
-    let map_wait_ms = job.wait_ms;
-    let fallback = job.fallback;
     if let Some(log) = log.as_deref_mut() {
         let contacts = job
             .belief
@@ -1673,8 +1560,6 @@ fn commit_target_result(
                         "decision_sequence": sequence,
                         "aim_queue_delay_ms": result.queue_delay.as_millis(),
                         "search_duration_ms": result.search_duration_ms,
-                        "map_wait_tier": result.job.wait_tier,
-                        "map_wait_ms": result.job.wait_ms,
                         "route_search": result.route_diagnostics(),
                     }),
                 )?;
@@ -1712,7 +1597,7 @@ fn commit_target_result(
         }
         recording::print(console, || {
             format!(
-                "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3} map_wait_ms={map_wait_ms} fallback={fallback}",
+                "TargetChoice reason={:?} velocity={} angle={} miss={:.2} information={:.3}",
                 shot.reason,
                 shot.velocity,
                 shot.angle_degrees,
@@ -1743,10 +1628,6 @@ fn target_diagnostic(
         report: update_report,
         progress,
         energy,
-        fallback,
-        wait_ms,
-        wait_tier,
-        staged_map_wait,
         map_source,
         ..
     } = job;
@@ -1786,10 +1667,6 @@ fn target_diagnostic(
             "angle_step_degrees": angle_step_degrees,
             "search_duration_ms": search_duration_ms,
             "aim_queue_delay_ms": queue_delay.as_millis(),
-            "map_wait_ms": wait_ms,
-            "map_wait_tier": wait_tier,
-            "map_wait_policy": if *staged_map_wait { "staged" } else { "legacy" },
-            "map_wait_fallback": fallback,
             "route_search": result.route_diagnostics(),
             "choice": decision,
             "decision": outcome.diagnostic_json(),
@@ -2039,154 +1916,23 @@ mod tests {
     }
 
     #[test]
-    fn map_wait_allows_slow_fits_but_has_a_short_maximum() {
-        let now = Instant::now();
-        let pending = MapWait {
-            started: now,
-            last_map_event: now,
-        };
-        let progress = MapProgress {
-            epoch: 1,
-            submitted: 2,
-            processed: 1,
-            pending: 1,
-            pending_paths: 1,
-            belief_version: None,
-            ..MapProgress::default()
-        };
-
-        assert_eq!(
-            pending.status(
-                progress,
-                now + MAX_MAP_WAIT - Duration::from_millis(1),
-                MapWaitTier::Standard
-            ),
-            (false, false)
-        );
-        assert_eq!(
-            pending.status(progress, now + MAX_MAP_WAIT, MapWaitTier::Standard),
-            (false, true)
-        );
-
-        let drained = MapProgress {
-            submitted: progress.processed,
-            pending: 0,
-            ..progress
-        };
-        assert_eq!(
-            pending.status(
-                drained,
-                now + MAP_QUIET_PERIOD - Duration::from_millis(1),
-                MapWaitTier::Standard
-            ),
-            (false, false)
-        );
-        assert_eq!(
-            pending.status(drained, now + MAP_QUIET_PERIOD, MapWaitTier::Standard),
-            (true, false)
-        );
-        assert_eq!(
-            pending.status(drained, now + MAX_MAP_WAIT, MapWaitTier::Standard),
-            (true, false)
-        );
+    fn targeting_does_not_wait_for_pending_map_work() {
+        check_targeting_while_map_work_is_pending(false, false);
     }
 
     #[test]
-    fn staged_wait_uses_published_fitted_paths_even_with_pending_work() {
-        let now = Instant::now();
-        let pending = MapWait {
-            started: now,
-            last_map_event: now,
-        };
-        let progress = MapProgress {
-            submitted: 300,
-            processed: 250,
-            pending: 50,
-            pending_paths: 50,
-            ..MapProgress::default()
-        };
-        let before = now + Duration::from_millis(149);
-        let cap = now + Duration::from_millis(150);
-        for fitted in [None, Some(95)] {
-            let tier = MapWaitTier::online(true, fitted);
-            assert_eq!(tier, MapWaitTier::Standard);
-            assert_eq!(pending.status(progress, cap, tier), (false, false));
-        }
-        for fitted in [Some(96), Some(191)] {
-            let tier = MapWaitTier::online(true, fitted);
-            assert_eq!(tier, MapWaitTier::Shortened);
-            assert_eq!(pending.status(progress, before, tier), (false, false));
-            assert_eq!(pending.status(progress, cap, tier), (false, true));
-        }
-        for fitted in [Some(192), Some(193)] {
-            let tier = MapWaitTier::online(true, fitted);
-            assert_eq!(tier, MapWaitTier::Immediate);
-            assert_eq!(pending.status(progress, now, tier), (true, false));
-            assert_eq!(MapWaitTier::online(false, fitted), MapWaitTier::Standard);
-        }
-    }
-
-    #[test]
-    fn opening_wait_requires_fresh_positions_and_matching_boundary_for_five_seconds() {
-        let start = Instant::now();
-        let positions = [(1, 100.0f32, 100.0f32), (2, 200.0, 100.0)];
-        let mut state = BotState::default();
-        state.observe_at(&ServerEvent::OwnId { player_id: 1 }, 0);
-        for (player_id, x, y) in positions {
-            state.observe_at(&ServerEvent::PlayerPosition { player_id, x, y }, 0);
-        }
-        let current = MapProgress {
-            epoch: 1,
-            boundary_anchor: Some((1, 100.0f32.to_bits(), 100.0f32.to_bits())),
-            ..MapProgress::default()
-        };
-        let just_before_expiry = start + OPENING_MAP_BYPASS - Duration::from_millis(1);
-        let ready = |timer, now, boundary, progress| {
-            opening_map_ready(timer, now, boundary, &state, progress)
-        };
-        assert!(ready(
-            Some(start),
-            just_before_expiry,
-            Some(&positions),
-            current
-        ));
-        assert!(!ready(
-            Some(start),
-            start + OPENING_MAP_BYPASS,
-            Some(&positions),
-            current
-        ));
-        assert!(!ready(None, start, Some(&positions), current));
-        assert!(!ready(Some(start), start, Some(&positions[..1]), current));
-        assert!(!ready(
-            Some(start),
-            start,
-            Some(&positions),
-            MapProgress::default()
-        ));
-    }
-
-    #[test]
-    fn targeting_fires_with_the_latest_belief_after_a_bounded_map_wait() {
-        check_targeting_while_map_work_is_pending(false, false, false);
-    }
-
-    #[test]
-    fn targeting_skips_queued_map_work_after_a_matching_opening_boundary() {
-        check_targeting_while_map_work_is_pending(false, false, true);
-    }
-
-    #[test]
-    fn staged_targeting_dispatches_from_a_mature_publication_during_pending_work() {
-        check_targeting_while_map_work_is_pending(true, false, false);
+    fn targeting_aims_with_the_latest_publication_during_pending_work() {
+        check_targeting_while_map_work_is_pending(true, false);
     }
 
     #[test]
     fn targeting_uses_a_newton_batch_prepared_before_the_energy_reply() {
-        check_targeting_while_map_work_is_pending(true, true, false);
+        check_targeting_while_map_work_is_pending(true, true);
     }
 
-    fn check_targeting_while_map_work_is_pending(staged: bool, prepared: bool, opening: bool) {
+    /// D11: a search starts without waiting for queued map work, on the latest publication
+    /// (`mature`: one with 192 fitted paths was published before the work that blocks).
+    fn check_targeting_while_map_work_is_pending(mature: bool, prepared: bool) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -2202,11 +1948,7 @@ mod tests {
             release_rx.recv().unwrap();
             None
         });
-        let new_positions = [(1u32, 110.0f32, 110.0f32), (2, 210.0, 110.0)];
-        if opening {
-            feed.reset(&new_positions);
-        }
-        if staged {
+        if mature {
             feed.observe(&ServerEvent::PlayerLeave { player_id: 98 })
                 .unwrap();
         }
@@ -2241,14 +1983,6 @@ mod tests {
                 frames.extend(id.to_ne_bytes());
                 frames.extend(x.to_ne_bytes());
                 frames.extend(y.to_ne_bytes());
-            }
-            if opening {
-                for (id, x, y) in new_positions {
-                    frames.extend(3u32.to_ne_bytes());
-                    frames.extend(id.to_ne_bytes());
-                    frames.extend(x.to_ne_bytes());
-                    frames.extend(y.to_ne_bytes());
-                }
             }
             if prepared {
                 socket.write_all(&frames).unwrap();
@@ -2288,7 +2022,7 @@ mod tests {
         let worker_running = Arc::clone(&running);
         let worker_feed = feed.clone();
         let path = std::env::temp_dir().join(format!(
-            "einsteinbot-diagnostic-{staged}-{prepared}-{opening}-{}-{}.sqlite",
+            "einsteinbot-diagnostic-{mature}-{prepared}-{}-{}.sqlite",
             std::process::id(),
             now_unix_ms().unwrap()
         ));
@@ -2320,7 +2054,6 @@ mod tests {
                 false,
                 true,
                 false,
-                staged,
                 TargetingSettings::default(),
                 &worker_running,
                 Some(worker_log),
@@ -2331,12 +2064,14 @@ mod tests {
                 None,
             )
         });
-        // The pending fit has not finished when either policy fires.
+        // The pending fit has not finished when the bot fires, well within the former
+        // 300-500 ms map wait.
         let (shots, elapsed) = shots_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(shots, 2);
-        if !staged && !opening {
-            assert!(elapsed >= MAX_MAP_WAIT, "fired after {elapsed:?}");
-        }
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "fired after {elapsed:?}"
+        );
         release_tx.send(()).unwrap();
         running.store(false, Ordering::SeqCst);
         client.join().unwrap().unwrap();
@@ -2358,11 +2093,11 @@ mod tests {
         }
         assert_eq!(
             decision["map_submitted_watermark"],
-            if staged { 2 } else { 1 }
+            if mature { 2 } else { 1 }
         );
         assert_eq!(
             decision["map_processed_watermark"],
-            if staged { 1 } else { 0 }
+            if mature { 1 } else { 0 }
         );
         assert_eq!(decision["map_pending_paths"], 0);
         // The fake fit reports no update; the key is still recorded (null, not omitted).
@@ -2373,29 +2108,18 @@ mod tests {
                 .unwrap()
                 .contains_key("map_update_report")
         );
-        assert_eq!(decision["map_wait_fallback"], !staged && !opening);
-        assert_eq!(
-            decision["map_wait_policy"],
-            if staged { "staged" } else { "legacy" }
+        assert!(
+            !decision
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("map_wait"))
         );
-        assert_eq!(
-            decision["map_wait_tier"],
-            if opening {
-                "opening"
-            } else if staged {
-                "immediate"
-            } else {
-                "standard"
-            }
-        );
-        assert_eq!(decision["map_belief_version"].as_u64(), staged.then_some(1));
+        assert_eq!(decision["map_belief_version"].as_u64(), mature.then_some(1));
         assert_eq!(
             decision["map_belief"]["paths_fitted"].as_u64(),
-            staged.then_some(192)
+            mature.then_some(192)
         );
-        if !staged && !opening {
-            assert!(decision["map_wait_ms"].as_u64().unwrap() >= 500);
-        }
         drop(db);
         drop(log);
         std::fs::remove_file(path).unwrap();
@@ -2427,7 +2151,6 @@ mod tests {
                 1,
                 false,
                 true,
-                false,
                 false,
                 TargetingSettings::default(),
                 &AtomicBool::new(true),
@@ -2545,7 +2268,6 @@ mod tests {
                 false,
                 true,
                 true,
-                false,
                 TargetingSettings::default(),
                 &AtomicBool::new(true),
                 None,
@@ -2705,7 +2427,6 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
                 TargetingSettings::default(),
                 &worker_running,
                 None,
@@ -2828,7 +2549,6 @@ mod tests {
                 "Einstein",
                 0,
                 true,
-                false,
                 false,
                 false,
                 TargetingSettings::default(),
@@ -2980,7 +2700,6 @@ mod tests {
     #[test]
     fn local_client_names_are_unique_for_parameter_variants() {
         let config = AppConfig {
-            staged_map_wait: false,
             precompute_targets: false,
             host: "127.0.0.1".to_owned(),
             port: 3490,

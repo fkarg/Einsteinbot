@@ -187,7 +187,7 @@ then by lower speed, which costs less energy.
 
 **Doomed targets** ([`src/in_flight.rs`](../src/in_flight.rs)). Every shot in flight, from every player, is simulated on the current map to predict who dies and when. Each prediction comes true with a chance that falls with its flight time (P24, measured on 1,265 predictions: 0.72 under 40 ticks, then 0.57, 0.37, 0.25, 0.10, and 0.05 beyond 120). A predicted hit is skipped if any in-flight shot is predicted to kill its victim before our shot lands (threshold 0.04, below every chance). If our shot lands first, it still counts. Skipping only the likelier kills (threshold 0.15 on the measured chances) lost hits in replays, so the threshold acts as a decision rule, not as a calibrated probability.
 
-**Waiting.** Without a predicted hit the bot waits until it has 15 energy rather than spend small shots that almost never hit. By default it waits for the estimator to catch up and for 300 ms of map quiet, with a 500 ms deadline. The experimental `--staged-map-wait` switches to a 150 ms deadline at 96 fitted paths and skips map waiting at 192. The bot aims with the same published belief that sets its wait tier. See [runtime options](usage.md#targeting).
+**Waiting.** Without a predicted hit the bot waits until it has 15 energy rather than spend small shots that almost never hit. It does not wait for the map (D11): each search uses the latest published belief. See [runtime options](usage.md#targeting).
 
 ### 7. Map changes and round ends
 

@@ -377,17 +377,14 @@ pub enum Trigger {
 #[derive(Clone, Copy, Debug)]
 struct Rescore {
     since: Instant,
-    immediate: bool,
     trigger: Trigger,
 }
 
 /// A search the controller wants now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchRequest {
-    /// The map wait counts from here.
-    pub map_wait_from: Instant,
-    /// Skip the map wait (re-aim, refresh, retry).
-    pub immediate: bool,
+    /// When the search became wanted (its trigger, or the first anchor).
+    pub requested_at: Instant,
     /// Search velocities up to this energy (the ledger `HORIZON_TICKS` ahead).
     pub energy: f64,
     /// Energy now and its growth per step, for the wait term of the ranking.
@@ -485,8 +482,8 @@ pub enum SearchOutcome<T> {
     },
     /// No shot (a wait reason).
     Wait,
-    /// The session rejected the result; search again (`immediate` skips the map wait).
-    Discarded { immediate: bool },
+    /// The session rejected the result; search again.
+    Discarded,
 }
 
 /// What to do with a search result.
@@ -549,7 +546,6 @@ impl<T> FiringController<T> {
             phase: Phase::Idle,
             rescore: Some(Rescore {
                 since: now,
-                immediate: false,
                 trigger: Trigger::Start,
             }),
             waited: None,
@@ -581,19 +577,12 @@ impl<T> FiringController<T> {
         matches!(self.phase, Phase::Armed(_))
     }
 
-    fn request(&mut self, now: Instant, immediate: bool, trigger: Trigger) {
+    /// Ask for a search; the latest trigger labels it.
+    fn request(&mut self, now: Instant, trigger: Trigger) {
         self.waited = None;
-        self.rescore = Some(match self.rescore {
-            Some(pending) => Rescore {
-                since: pending.since.min(now),
-                immediate: pending.immediate || immediate,
-                trigger: if immediate { trigger } else { pending.trigger },
-            },
-            None => Rescore {
-                since: now,
-                immediate,
-                trigger,
-            },
+        self.rescore = Some(Rescore {
+            since: self.rescore.map_or(now, |pending| pending.since.min(now)),
+            trigger,
         });
     }
 
@@ -673,16 +662,16 @@ impl<T> FiringController<T> {
             .then(|| send_at.checked_sub(SEARCH_LEAD).unwrap_or(send_at))
     }
 
-    /// The search wanted now, if any. The session still applies the map wait and starts it
+    /// The search wanted now, if any. The session starts it
     /// only when the targeting worker is idle.
     pub fn search_request(&self, now: Instant) -> Option<SearchRequest> {
         if self.searching || !self.placed || !self.clock.anchored() {
             return None;
         }
-        let (since, immediate, trigger) = match &self.phase {
+        let (since, trigger) = match &self.phase {
             Phase::Armed(armed) if armed.stale => {
                 let rescore = self.rescore?;
-                (rescore.since, true, Trigger::Reaim)
+                (rescore.since, Trigger::Reaim)
             }
             Phase::Armed(_) => return None,
             Phase::Held(_) => {
@@ -690,23 +679,22 @@ impl<T> FiringController<T> {
                 if now < due {
                     return None;
                 }
-                (due, true, Trigger::Refresh)
+                (due, Trigger::Refresh)
             }
             Phase::Idle => match self.rescore {
-                Some(rescore) => (rescore.since, rescore.immediate, rescore.trigger),
+                Some(rescore) => (rescore.since, rescore.trigger),
                 None => {
                     let (due, trigger) = self.waited_due(now)?;
                     if now < due {
                         return None;
                     }
-                    (due, false, trigger)
+                    (due, trigger)
                 }
             },
         };
         let next = self.clock.next_step(now)?;
         Some(SearchRequest {
-            map_wait_from: self.first_anchor.map_or(since, |first| since.max(first)),
-            immediate,
+            requested_at: self.first_anchor.map_or(since, |first| since.max(first)),
             energy: self.search_energy(now)?,
             outlook: self.outlook(next),
             trigger,
@@ -760,10 +748,10 @@ impl<T> FiringController<T> {
                     self.waited = self.search_energy(now).map(|energy| (now, energy));
                 }
             }
-            SearchOutcome::Discarded { immediate } => match &mut self.phase {
+            SearchOutcome::Discarded => match &mut self.phase {
                 Phase::Armed(armed) if !armed.stale => {}
                 Phase::Held(held) => held.refreshing = false,
-                _ => self.request(now, immediate, Trigger::Retry),
+                _ => self.request(now, Trigger::Retry),
             },
         }
         SearchAction::None
@@ -799,11 +787,11 @@ impl<T> FiringController<T> {
     }
 
     /// The fire-time check rejected the held shot (or a result): search again.
-    pub fn rejected(&mut self, now: Instant, immediate: bool) {
+    pub fn rejected(&mut self, now: Instant) {
         if !matches!(self.phase, Phase::Armed(_)) {
             self.phase = Phase::Idle;
         }
-        self.request(now, immediate, Trigger::Retry);
+        self.request(now, Trigger::Retry);
     }
 
     /// The byte budget deferred the shot: search again after the usual wait.
@@ -988,7 +976,7 @@ impl<T> FiringController<T> {
                 });
             }
         } else {
-            self.request(now, false, Trigger::OwnShot);
+            self.request(now, Trigger::OwnShot);
         }
         ShotRecord {
             velocity,
@@ -1013,13 +1001,13 @@ impl<T> FiringController<T> {
     pub fn own_death(&mut self, now: Instant) {
         self.respawned(now);
         self.placed = false;
-        self.request(now, false, Trigger::Placed);
+        self.request(now, Trigger::Placed);
     }
 
     /// A new map: every player respawns with spawn energy.
     pub fn map_reset(&mut self, now: Instant) {
         self.respawned(now);
-        self.request(now, false, Trigger::MapReset);
+        self.request(now, Trigger::MapReset);
     }
 
     /// The server placed our player (join, respawn, new map).
@@ -1028,7 +1016,7 @@ impl<T> FiringController<T> {
         self.placed = true;
         self.polls.asap |= !self.ledger.exact;
         if !was_placed {
-            self.request(now, false, Trigger::Placed);
+            self.request(now, Trigger::Placed);
         }
     }
 
@@ -1045,13 +1033,13 @@ impl<T> FiringController<T> {
         match &mut self.phase {
             Phase::Held(_) => {
                 self.phase = Phase::Idle;
-                self.request(now, true, Trigger::Reaim);
+                self.request(now, Trigger::Reaim);
             }
             Phase::Armed(armed) => {
                 armed.stale = true;
-                self.request(now, true, Trigger::Reaim);
+                self.request(now, Trigger::Reaim);
             }
-            Phase::Idle => self.request(now, false, Trigger::Roster),
+            Phase::Idle => self.request(now, Trigger::Roster),
         }
     }
 
@@ -1060,9 +1048,9 @@ impl<T> FiringController<T> {
         if matches!(self.phase, Phase::Held(_)) {
             // The held shot was searched with that projectile's race: search again.
             self.phase = Phase::Idle;
-            self.request(now, true, Trigger::OwnProjectile);
+            self.request(now, Trigger::OwnProjectile);
         } else if self.waited.is_some() {
-            self.request(now, false, Trigger::OwnProjectile);
+            self.request(now, Trigger::OwnProjectile);
         }
     }
 
@@ -1077,7 +1065,7 @@ impl<T> FiringController<T> {
         let overdue = step - armed.plan.affordable_step as f64;
         if overdue > (2 * ARMED_OVERDUE_TICKS) as f64 {
             self.phase = Phase::Idle;
-            self.request(now, false, Trigger::Timeout);
+            self.request(now, Trigger::Timeout);
         } else if overdue > ARMED_OVERDUE_TICKS as f64 && self.polls.outstanding.is_none() {
             self.polls.asap = true;
         }
@@ -1375,7 +1363,7 @@ mod tests {
         let start = Instant::now();
         let per_step = 3.0 / 60.0;
         let mut firing = FiringController::<()>::new(start, PollPolicy::Ledger, 2);
-        let mut reply = |firing: &mut FiringController<()>, index: u64| {
+        let reply = |firing: &mut FiringController<()>, index: u64| {
             let at = start + Duration::from_millis(250 * index);
             firing.energy_reply(at, server_energy(20.0, per_step, 10 * index as i64));
         };
@@ -1414,7 +1402,7 @@ mod tests {
         );
         // A discarded refresh does not release it either.
         firing.search_started();
-        firing.search_finished(late, SearchOutcome::Discarded { immediate: true });
+        firing.search_finished(late, SearchOutcome::Discarded);
         assert!(firing.take_due(late).is_none());
     }
 
@@ -1474,7 +1462,6 @@ mod tests {
         firing.own_projectile_finished(now);
         assert!(!firing.holding());
         let request = firing.search_request(now).unwrap();
-        assert!(request.immediate);
         assert_eq!(request.trigger, Trigger::OwnProjectile);
     }
 
@@ -1569,10 +1556,9 @@ mod tests {
         assert_eq!(record.lateness_ticks, Some(0));
         assert_eq!(record.plan.unwrap().affordable_step, affordable);
         assert!(!firing.armed());
-        // The next decision starts right away (with the map wait).
+        // The next decision starts right away.
         let next = firing.search_request(at(start, affordable + 1)).unwrap();
         assert_eq!(next.trigger, Trigger::OwnShot);
-        assert!(!next.immediate);
         // Lead 1 sends one tick later.
         let mut late = learned(start);
         late.lead_ticks = 1;
@@ -1637,7 +1623,7 @@ mod tests {
         assert!(firing.poll_due(at(start, 207)));
         assert_eq!(
             firing.search_request(at(start, 201)).unwrap().trigger,
-            Trigger::Placed
+            Trigger::MapReset
         );
     }
 
@@ -1736,7 +1722,6 @@ mod tests {
         firing.roster_changed(now);
         assert!(!firing.holding());
         let request = firing.search_request(now).unwrap();
-        assert!(request.immediate);
         assert_eq!(request.trigger, Trigger::Reaim);
         // Armed and stale: an affordable replacement is sent at once; one that is not is
         // skipped (never armed early), and the stale shot fires.
@@ -1804,7 +1789,6 @@ mod tests {
         );
         let request = firing.search_request(refresh).unwrap();
         assert_eq!(request.trigger, Trigger::Refresh);
-        assert!(request.immediate);
         firing.search_started();
         assert!(firing.search_request(refresh).is_none());
         firing.search_finished(

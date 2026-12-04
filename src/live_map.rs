@@ -653,7 +653,7 @@ impl LiveMap {
         ))
     }
 
-    #[cfg(test)]
+    /// The latest publication with its progress and report.
     pub(crate) fn snapshot_with_progress(&self) -> MapSnapshot {
         self.snapshot_when(|_, _| Some(())).unwrap().1
     }

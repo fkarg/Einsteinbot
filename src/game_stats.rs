@@ -31,10 +31,8 @@ pub struct ShotTally {
 pub enum Activity {
     #[default]
     Connecting,
-    /// Waiting for the next energy report (or passive).
+    /// Waiting for energy or for a held shot's send time (or passive).
     WaitingEnergy,
-    /// Holding a shot until the live map has seen the queued paths (bounded wait).
-    MapWait,
     /// Searching for a shot.
     Aiming,
     /// The end card: no commands are sent.
@@ -48,7 +46,6 @@ impl Activity {
         match self {
             Self::Connecting => "connecting",
             Self::WaitingEnergy => "waiting for energy",
-            Self::MapWait => "map wait",
             Self::Aiming => "aiming",
             Self::BoardMode => "board mode",
             Self::Stopped => "stopped",
