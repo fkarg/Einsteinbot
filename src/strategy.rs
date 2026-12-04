@@ -270,6 +270,26 @@ impl From<Vec<Point>> for SpawnLocations {
     }
 }
 
+/// Own energy for the next server step and its growth per step (`firing`). Targeting adds the
+/// steps until a velocity is affordable to its flight time when ranking hits, so a shot that is
+/// affordable soon competes with the cheap shots affordable now.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EnergyOutlook {
+    pub energy: f64,
+    pub per_step: f64,
+}
+
+impl EnergyOutlook {
+    /// Steps until a shot of `velocity` is affordable (0 when it is now).
+    pub fn wait_ticks(&self, velocity: i32) -> usize {
+        let missing = f64::from(velocity) - self.energy;
+        if missing <= 0.0 || self.per_step <= 0.0 {
+            return 0;
+        }
+        (missing / self.per_step - 1e-9).ceil().max(0.0) as usize
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HistoryPrefix {
     generation: u64,
@@ -310,6 +330,10 @@ pub struct BotState {
     /// Every player's inferred energy and round score (`players`).
     #[serde(default)]
     players: PlayerLedger,
+    /// Own energy growth for the wait term of hit ranking; `None` ranks as if every searched
+    /// velocity were affordable now.
+    #[serde(skip)]
+    energy_outlook: Option<EnergyOutlook>,
 }
 
 impl BotState {
@@ -503,6 +527,16 @@ impl BotState {
     /// Set the decision time (local unix ms) the policy times in-flight shots against.
     pub fn set_clock_ms(&mut self, now_ms: i64) {
         self.clock_ms = Some(now_ms);
+    }
+
+    /// Set the energy outlook hit ranking adds wait ticks from (`firing`).
+    pub fn set_energy_outlook(&mut self, outlook: Option<EnergyOutlook>) {
+        self.energy_outlook = outlook;
+    }
+
+    fn wait_ticks(&self, velocity: i32) -> usize {
+        self.energy_outlook
+            .map_or(0, |outlook| outlook.wait_ticks(velocity))
     }
 
     fn own_position(&self) -> Option<&Point> {
@@ -754,6 +788,8 @@ pub struct ShotChoice {
     pub predicted_victim: Option<u32>,
     /// Simulated ticks until the path ends (impact for a predicted hit).
     pub flight_ticks: usize,
+    /// Steps until the shot is affordable (`EnergyOutlook`); ranking adds them to the flight.
+    pub wait_ticks: usize,
     /// Chance the predicted victim is killed by an in-flight shot before this one lands;
     /// `None` when not computed (no predicted hit, or no clock).
     pub victim_doom: Option<f64>,
@@ -820,6 +856,7 @@ pub struct HitSummary {
     pub angle_degrees: f64,
     pub victim: u32,
     pub flight_ticks: usize,
+    pub wait_ticks: usize,
     pub miss_distance: f64,
     /// `hit_score`, lower is better.
     pub score: f64,
@@ -1134,6 +1171,7 @@ impl TargetingPolicy {
                     _ => None,
                 },
                 flight_ticks: trajectory.points.len(),
+                wait_ticks: state.wait_ticks(velocity),
                 victim_doom: None,
                 doomed_hits_skipped: 0,
                 victim_energy: None,
@@ -1158,7 +1196,9 @@ impl TargetingPolicy {
         };
         let ms_per_tick = 1000.0 / state.step_rate();
         let impact_ms = |choice: &ShotChoice, now_ms: i64| {
-            now_ms as f64 + FIRE_LATENCY_MS + choice.flight_ticks as f64 * ms_per_tick
+            now_ms as f64
+                + FIRE_LATENCY_MS
+                + (choice.wait_ticks + choice.flight_ticks) as f64 * ms_per_tick
         };
         let rank_hits = |pool: &[ShotChoice], decision: &mut Decision| {
             let mut hits = pool
@@ -1585,7 +1625,7 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
 fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
     let gain = choice.victim_energy.unwrap_or(SPAWN_ENERGY) / 2.0;
     let bounty = f64::from(choice.victim_bounty.unwrap_or(0));
-    settings.flight_cost_scale * choice.flight_ticks as f64
+    settings.flight_cost_scale * (choice.wait_ticks + choice.flight_ticks) as f64
         + MISS_DISTANCE_TICKS * choice.miss_distance
         + settings.velocity_cost_ticks * f64::from(choice.velocity)
         - HIT_TICKS_PER_EFOLD
@@ -1615,6 +1655,7 @@ fn hit_summary(
         angle_degrees: hit.angle_degrees,
         victim,
         flight_ticks: hit.flight_ticks,
+        wait_ticks: hit.wait_ticks,
         miss_distance: hit.miss_distance,
         score: hit_score(hit, settings),
         victim_doom: hit.victim_doom,
@@ -2039,6 +2080,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hit_ranking_weighs_waiting_for_energy_like_flight_time() {
+        let settings = TargetingSettings::default();
+        let outlook = EnergyOutlook {
+            energy: 6.0,
+            per_step: 4.0 / 60.0,
+        };
+        let cheap_now = ShotChoice {
+            velocity: 5,
+            flight_ticks: 70,
+            wait_ticks: outlook.wait_ticks(5),
+            ..test_choice()
+        };
+        // 9 energy is 45 steps away: 45 + 30 beats 70 + 0 only without the wait.
+        let better_later = ShotChoice {
+            velocity: 9,
+            flight_ticks: 30,
+            wait_ticks: outlook.wait_ticks(9),
+            ..test_choice()
+        };
+        assert_eq!(cheap_now.wait_ticks, 0);
+        assert_eq!(better_later.wait_ticks, 45);
+        assert_eq!(
+            compare_hit_quality(&cheap_now, &better_later, &settings),
+            Ordering::Less
+        );
+        // 8 energy (30 steps) for a 30-tick flight: worth waiting for.
+        let soon = ShotChoice {
+            velocity: 8,
+            wait_ticks: outlook.wait_ticks(8),
+            ..better_later
+        };
+        assert_eq!(soon.wait_ticks, 30);
+        assert_eq!(
+            compare_hit_quality(&soon, &cheap_now, &settings),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn the_policy_searches_ahead_and_records_the_wait_of_its_choice() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 300.0 });
+        state.set_player_position(2, Point { x: 400.0, y: 300.0 });
+        let policy = TargetingPolicy::default();
+        state.set_clock_ms(0);
+        // Searched with 14 energy while 10 is available now.
+        state.set_energy_outlook(Some(EnergyOutlook {
+            energy: 10.0,
+            per_step: 4.0 / 60.0,
+        }));
+        let shot = policy.choose(&state, 14.0).expect("a straight hit exists");
+        let expected = (f64::from(shot.velocity) - 10.0).max(0.0) * 15.0;
+        assert!((shot.wait_ticks as f64 - expected).abs() <= 1.0);
+        let decision = policy.decide(&state, 14.0);
+        assert_eq!(decision.top_hits[0].wait_ticks, shot.wait_ticks);
+    }
+
     fn test_choice() -> ShotChoice {
         ShotChoice {
             velocity: 1,
@@ -2052,6 +2152,7 @@ mod tests {
             predicted_hit: true,
             predicted_victim: Some(2),
             flight_ticks: 30,
+            wait_ticks: 0,
             victim_doom: None,
             doomed_hits_skipped: 0,
             victim_energy: None,

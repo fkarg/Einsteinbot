@@ -16,7 +16,7 @@
 
 use crate::in_flight::DEFAULT_STEP_RATE;
 use crate::protocol::{ClientCommand, CommandError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The server's per-connection allowance and its starting value.
 pub const CAPACITY: f64 = 512.0;
@@ -29,10 +29,8 @@ const STEPS_PER_BYTE: f64 = 3.0;
 const REFILL_MARGIN: f64 = 0.9;
 /// Bytes only predicted hits may spend: about ten shots with a velocity change.
 pub const HIT_RESERVE: f64 = 96.0;
-/// Below this level energy polls are spaced out.
-const TIGHT_LEVEL: f64 = 256.0;
-const ENERGY_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const TIGHT_ENERGY_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Below this level energy polls are spaced out (`firing`).
+pub const TIGHT_LEVEL: f64 = 256.0;
 
 /// Client-side mirror of the server's allowance for this connection.
 #[derive(Clone, Debug)]
@@ -122,7 +120,6 @@ pub struct CommandPlanner {
     /// and on a new map (never on a respawn); both move our player, so any own position
     /// update forgets it.
     server_velocity: Option<f64>,
-    last_energy_poll: Option<Instant>,
 }
 
 impl CommandPlanner {
@@ -130,7 +127,6 @@ impl CommandPlanner {
         Self {
             budget: ByteBudget::new(now),
             server_velocity: None,
-            last_energy_poll: None,
         }
     }
 
@@ -183,26 +179,14 @@ impl CommandPlanner {
         Ok(Some(commands))
     }
 
-    /// An energy request when one is due and the budget allows it: every second, every three
-    /// seconds below `TIGHT_LEVEL`, never into the hit reserve.
+    /// An energy request if the budget allows it, never into the hit reserve. The firing
+    /// controller decides when one is due.
     pub fn energy_poll(&mut self, now: Instant) -> Option<ClientCommand> {
-        let interval = if self.budget.level(now) < TIGHT_LEVEL {
-            TIGHT_ENERGY_POLL_INTERVAL
-        } else {
-            ENERGY_POLL_INTERVAL
-        };
-        if self
-            .last_energy_poll
-            .is_some_and(|last| now.saturating_duration_since(last) < interval)
-        {
-            return None;
-        }
         let command = ClientCommand::RequestEnergy;
         let bytes = command.wire_line().map(|line| line.len()).unwrap_or(2);
         if !self.budget.try_spend(bytes, Priority::Routine.floor(), now) {
             return None;
         }
-        self.last_energy_poll = Some(now);
         Some(command)
     }
 }
@@ -210,6 +194,7 @@ impl CommandPlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn wire_bytes(commands: &[ClientCommand]) -> usize {
         commands
@@ -312,39 +297,19 @@ mod tests {
     }
 
     #[test]
-    fn energy_polls_are_spaced_out_when_tight_and_never_enter_the_reserve() {
+    fn energy_polls_never_enter_the_reserve() {
         let start = Instant::now();
         let mut planner = CommandPlanner::new(start);
         assert_eq!(
             planner.energy_poll(start),
             Some(ClientCommand::RequestEnergy)
         );
-        assert_eq!(
-            planner.energy_poll(start + Duration::from_millis(999)),
-            None
-        );
-        let second = start + Duration::from_secs(1);
-        assert_eq!(
-            planner.energy_poll(second),
-            Some(ClientCommand::RequestEnergy)
-        );
-
-        assert!(planner.budget().try_spend(300, 0.0, second));
-        // About 208 bytes left (below 256): one second is no longer enough.
-        assert_eq!(planner.energy_poll(second + Duration::from_secs(1)), None);
-        let third = second + Duration::from_secs(3);
-        assert_eq!(
-            planner.energy_poll(third),
-            Some(ClientCommand::RequestEnergy)
-        );
-
-        let fourth = third + Duration::from_secs(3);
-        let level = planner.budget().level(fourth);
+        let level = planner.budget().level(start);
         assert!(
             planner
                 .budget()
-                .try_spend((level - HIT_RESERVE - 1.0) as usize, 0.0, fourth)
+                .try_spend((level - HIT_RESERVE - 1.0) as usize, 0.0, start)
         );
-        assert_eq!(planner.energy_poll(fourth), None);
+        assert_eq!(planner.energy_poll(start), None);
     }
 }

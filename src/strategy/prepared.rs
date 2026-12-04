@@ -124,6 +124,7 @@ impl VerifiedRoutes {
     fn annotate(&self, hit: &mut ShotChoice, state: &BotState, now_ms: i64) {
         let ms_per_tick = 1000.0 / state.step_rate();
         let victim = hit.predicted_victim.expect("verified hits have a victim");
+        hit.wait_ticks = state.wait_ticks(hit.velocity);
         let deadline = race_deadline(*hit, now_ms, ms_per_tick);
         let impact = deadline - ms_per_tick;
         hit.victim_energy = state.player_energy(victim, impact as i64);
@@ -244,7 +245,7 @@ impl VerifiedRoutes {
 /// Path length includes the initial sample. Adding one tick to the physical
 /// flight time avoids depending on the server's same-tick shot slot order.
 fn race_deadline(shot: ShotChoice, now_ms: i64, ms_per_tick: f64) -> f64 {
-    now_ms as f64 + FIRE_LATENCY_MS + shot.flight_ticks as f64 * ms_per_tick
+    now_ms as f64 + FIRE_LATENCY_MS + (shot.wait_ticks + shot.flight_ticks) as f64 * ms_per_tick
 }
 
 fn roster(state: &BotState) -> Vec<(u32, Vec2)> {
@@ -705,6 +706,7 @@ impl TargetingPolicy {
                 predicted_hit: true,
                 predicted_victim: Some(victim),
                 flight_ticks: ticks,
+                wait_ticks: 0,
                 uncertainty_available: belief.is_some_and(|b| b.parameter_covariance.is_some()),
                 victim_doom: None,
                 doomed_hits_skipped: 0,

@@ -1,0 +1,1454 @@
+//! Firing control (P6): when to search, when to send a shot and when to ask for energy.
+//!
+//! Server step order (NewtonWars `main.c`: `stepNetwork`, then `stepSimulation`): a step first
+//! reads every complete input line (an energy request is answered with the energy at that moment,
+//! an angle line arms the shot), then fires an armed shot if `energy >= velocity` (deducting the
+//! velocity), then adds `rate / 60`, capped at the limit. A shot armed before it is affordable
+//! stays pending and fires on the first step with enough energy; death and a new map drop it
+//! (energy 20); a new angle or velocity replaces it. Energy reached by the end-of-step increment
+//! of step N therefore fires at step N + 1.
+//!
+//! [`StepClock`] maps local arrival times to server step indices. Energy replies and own
+//! `ShotBegin`s of armed shots anchor it; steps run at exactly 1000/60 ms where the server is
+//! pinned to 60 Hz (detected), otherwise the period is measured and every anchor re-anchors.
+//! [`EnergyLedger`] repeats the server's double arithmetic from a reply's exact value, so the
+//! first affordable step of a velocity is exact while nothing unseen changed our energy.
+//! [`FiringController`] is the pure core of firing control: it takes events and time and says
+//! when a search is wanted (with which energy), when a held shot is due to be sent (so that it
+//! arrives at most `lead` ticks before its first affordable step), when to poll energy, and when
+//! the session should wake next. Socket I/O, the targeting worker and the fire-time check stay in
+//! the session (`client.rs`).
+
+use crate::players::{ENERGY_LIMIT, SPAWN_ENERGY};
+use crate::strategy::EnergyOutlook;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// Server step length where the step loop is pinned to 60 Hz (upstream `main.c`).
+pub const PINNED_STEP_MS: f64 = 1000.0 / 60.0;
+/// D9: a shot is sent so it arrives this many ticks before its first affordable step, never more.
+pub const MAX_ARM_LEAD_TICKS: i64 = 2;
+/// A measured period this close to 1000/60 ms is taken as the pinned 60 Hz clock.
+const PINNED_TOLERANCE: f64 = 0.003;
+/// Anchors this many steps apart measure the period.
+const PERIOD_MIN_STEPS: i64 = 120;
+const ANCHOR_HISTORY: Duration = Duration::from_secs(10);
+/// Without a pinned clock only recent anchors place the step boundaries (E2: the remote period
+/// drifts by a step within 2-5 s).
+const UNPINNED_REFERENCE_WINDOW: Duration = Duration::from_secs(2);
+/// Search energy looks this far ahead, so a shot that becomes affordable soon competes with the
+/// cheap shots affordable now (ranked by wait plus flight ticks).
+pub const HORIZON_TICKS: i64 = 60;
+/// A search for a held shot's refresh starts this long before the shot is due to be sent.
+pub const SEARCH_LEAD: Duration = Duration::from_millis(100);
+/// After a search without a shot, search again once the horizon energy rose by this much...
+const ENERGY_STEP: f64 = 2.0;
+/// ...or after this long.
+const RESCORE_TIMEOUT: Duration = Duration::from_secs(1);
+/// An armed shot whose `ShotBegin` is this many ticks overdue asks for a poll; twice as late
+/// it is given up (the session searches again).
+const ARMED_OVERDUE_TICKS: i64 = 30;
+const FAST_POLL: Duration = Duration::from_millis(250);
+const MIN_POLL_SPACING: Duration = Duration::from_millis(100);
+const POLL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+const PERIODIC_POLL: Duration = Duration::from_secs(5);
+const TIGHT_PERIODIC_POLL: Duration = Duration::from_secs(15);
+/// Without a pinned clock, a held shot due within `PRESEND_POLL` asks for a poll when the
+/// latest anchor would be older than `PRESEND_ANCHOR_AGE` at the send.
+const PRESEND_POLL: Duration = Duration::from_millis(400);
+const PRESEND_ANCHOR_AGE: Duration = Duration::from_millis(1500);
+const FIXED_POLL: Duration = Duration::from_secs(1);
+const TIGHT_FIXED_POLL: Duration = Duration::from_secs(3);
+/// Affordability is searched at most this many steps ahead.
+const MAX_LOOKAHEAD_STEPS: i64 = 60 * 60;
+
+fn shifted(base: Instant, ms: f64) -> Instant {
+    let offset = Duration::from_secs_f64(ms.abs() / 1000.0);
+    if ms >= 0.0 {
+        base + offset
+    } else {
+        base.checked_sub(offset).unwrap_or(base)
+    }
+}
+
+fn signed_ms(at: Instant, base: Instant) -> f64 {
+    if at >= base {
+        (at - base).as_secs_f64() * 1000.0
+    } else {
+        -(base - at).as_secs_f64() * 1000.0
+    }
+}
+
+/// Server step index of local arrival times.
+#[derive(Clone, Debug)]
+pub struct StepClock {
+    /// Arrival time of a message sent in a known step, oldest first.
+    anchors: VecDeque<(Instant, i64)>,
+    period_ms: f64,
+    pinned: bool,
+}
+
+impl Default for StepClock {
+    fn default() -> Self {
+        Self {
+            anchors: VecDeque::new(),
+            period_ms: PINNED_STEP_MS,
+            pinned: false,
+        }
+    }
+}
+
+impl StepClock {
+    /// A message sent in `step` arrived at `at`.
+    pub fn anchor(&mut self, at: Instant, step: i64) {
+        self.anchors.push_back((at, step));
+        while self.anchors.len() > 2 && at.duration_since(self.anchors[0].0) > ANCHOR_HISTORY {
+            self.anchors.pop_front();
+        }
+        let (first_at, first_step) = self.anchors[0];
+        if step - first_step >= PERIOD_MIN_STEPS {
+            let measured = signed_ms(at, first_at) / (step - first_step) as f64;
+            self.pinned = (measured / PINNED_STEP_MS - 1.0).abs() < PINNED_TOLERANCE;
+            self.period_ms = if self.pinned {
+                PINNED_STEP_MS
+            } else {
+                measured
+            };
+        }
+    }
+
+    pub fn anchored(&self) -> bool {
+        !self.anchors.is_empty()
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn period_ms(&self) -> f64 {
+        self.period_ms
+    }
+
+    pub fn latest_anchor(&self) -> Option<Instant> {
+        self.anchors.back().map(|&(at, _)| at)
+    }
+
+    /// The recent anchor that arrived earliest relative to its step: arrival delay is never
+    /// negative, so it places the step boundaries best.
+    fn reference(&self) -> Option<(Instant, i64)> {
+        let &(last_at, last_step) = self.anchors.back()?;
+        let window = if self.pinned {
+            ANCHOR_HISTORY
+        } else {
+            UNPINNED_REFERENCE_WINDOW
+        };
+        let lateness = |&(at, step): &(Instant, i64)| {
+            signed_ms(at, last_at) - (step - last_step) as f64 * self.period_ms
+        };
+        self.anchors
+            .iter()
+            .copied()
+            .filter(|(at, _)| last_at.duration_since(*at) <= window)
+            .min_by(|a, b| lateness(a).total_cmp(&lateness(b)))
+    }
+
+    /// Fractional step whose messages arrive at `at`.
+    pub fn step_at(&self, at: Instant) -> Option<f64> {
+        let (reference_at, reference_step) = self.reference()?;
+        Some(reference_step as f64 + signed_ms(at, reference_at) / self.period_ms)
+    }
+
+    /// When the messages of `step` arrive.
+    pub fn time_of(&self, step: i64) -> Option<Instant> {
+        let (reference_at, reference_step) = self.reference()?;
+        Some(shifted(
+            reference_at,
+            (step - reference_step) as f64 * self.period_ms,
+        ))
+    }
+
+    /// The first step whose input the server has not read yet at `at`.
+    pub fn next_step(&self, at: Instant) -> Option<i64> {
+        Some(self.step_at(at)?.floor() as i64 + 1)
+    }
+
+    /// The step a message arriving at `at` was sent in. Arrival delay is not negative relative
+    /// to the earliest anchor, so this rounds down (a quarter step of slack for the reference's
+    /// own delay); rounding to nearest would count a reply delayed by half a step a step late.
+    pub fn sent_step(&self, at: Instant) -> Option<i64> {
+        Some((self.step_at(at)? + 0.25).floor() as i64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Anchor {
+    step: i64,
+    energy: f64,
+}
+
+/// Own energy per server step, counted locally from an exact reply.
+#[derive(Clone, Debug, Default)]
+pub struct EnergyLedger {
+    /// `rate / 60` once learned exactly.
+    per_step: Option<f64>,
+    /// Energy when the server reads the input of `step` (before that step's shot).
+    anchor: Option<Anchor>,
+    /// The anchor is a reply and every change since is known (no death estimate, no kill).
+    exact: bool,
+    /// Own shots fired since the anchor: step and velocity.
+    shots: Vec<(i64, f64)>,
+}
+
+impl EnergyLedger {
+    pub fn per_step(&self) -> Option<f64> {
+        self.per_step
+    }
+
+    pub fn exact(&self) -> bool {
+        self.exact
+    }
+
+    fn advance(&self, energy: &mut f64, step: i64, per_step: f64) {
+        for &(at, velocity) in &self.shots {
+            if at == step {
+                *energy -= velocity;
+            }
+        }
+        *energy += per_step;
+        if *energy > ENERGY_LIMIT {
+            *energy = ENERGY_LIMIT;
+        }
+    }
+
+    /// Energy when the server reads the input of `step`. Without a learned rate this is the
+    /// anchor minus the shots since (a lower bound).
+    pub fn energy_at(&self, step: i64) -> Option<f64> {
+        let anchor = self.anchor?;
+        let mut energy = anchor.energy;
+        let Some(per_step) = self.per_step else {
+            return Some(energy - self.shots.iter().map(|shot| shot.1).sum::<f64>());
+        };
+        for n in anchor.step..step {
+            self.advance(&mut energy, n, per_step);
+        }
+        Some(energy)
+    }
+
+    /// The first step from `from` on at which an armed shot of `velocity` fires; `None` when
+    /// not known (no anchor, or no rate and not affordable yet).
+    pub fn first_affordable(&self, velocity: f64, from: i64) -> Option<i64> {
+        let anchor = self.anchor?;
+        let start = from.max(anchor.step);
+        let Some(per_step) = self.per_step else {
+            return (self.energy_at(start)? >= velocity).then_some(start);
+        };
+        let mut energy = anchor.energy;
+        let mut step = anchor.step;
+        loop {
+            if step >= start && energy >= velocity {
+                return Some(step);
+            }
+            if step - start > MAX_LOOKAHEAD_STEPS {
+                return None;
+            }
+            self.advance(&mut energy, step, per_step);
+            step += 1;
+        }
+    }
+
+    /// A reply read in `step`. Returns the energy the ledger predicted there, when exact.
+    fn reply(&mut self, step: i64, energy: f64) -> Option<f64> {
+        let predicted = self
+            .exact
+            .then(|| self.energy_at(step))
+            .flatten()
+            .filter(|_| self.per_step.is_some());
+        self.anchor = Some(Anchor { step, energy });
+        self.shots.retain(|&(at, _)| at >= step);
+        self.exact = true;
+        predicted
+    }
+
+    fn shot(&mut self, step: i64, velocity: f64) {
+        self.shots.push((step, velocity));
+    }
+
+    /// Spawn energy from `step` on (death, new map): exact only once a reply confirms it.
+    fn reset(&mut self, step: i64) {
+        self.anchor = Some(Anchor {
+            step,
+            energy: SPAWN_ENERGY,
+        });
+        self.shots.clear();
+        self.exact = false;
+    }
+}
+
+/// Candidate rates (`rate`, steps) that turn `from` into `to` in steps consistent with
+/// `elapsed_ms`, repeating the server's per-step addition. Rates are multiples of 0.1 (server
+/// configuration values); integer rates first, then by distance from the nominal step count.
+fn rate_candidates(from: f64, to: f64, spent: f64, elapsed_ms: f64) -> Vec<(f64, i64)> {
+    let gained = to - from + spent;
+    let nominal = elapsed_ms / PINNED_STEP_MS;
+    if gained <= 0.0 || nominal < 3.0 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let lowest = ((0.6 * nominal).floor() as i64).max(1);
+    let highest = (1.15 * nominal).ceil() as i64 + 1;
+    for steps in lowest..=highest {
+        let rate = 60.0 * gained / steps as f64;
+        let snapped = (rate * 10.0).round() / 10.0;
+        if snapped <= 0.0 || (rate - snapped).abs() > 1e-6 * snapped.max(1.0) {
+            continue;
+        }
+        let per_step = snapped / 60.0;
+        let mut energy = from - spent;
+        for _ in 0..steps {
+            energy += per_step;
+        }
+        if (energy - to).abs() < 1e-7 {
+            candidates.push((snapped, steps));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        (a.0.fract() != 0.0).cmp(&(b.0.fract() != 0.0)).then(
+            (a.1 as f64 - nominal)
+                .abs()
+                .total_cmp(&(b.1 as f64 - nominal).abs()),
+        )
+    });
+    candidates
+}
+
+/// The previous reply, for learning the rate from consecutive replies.
+#[derive(Clone, Copy, Debug)]
+struct LastReply {
+    at: Instant,
+    energy: f64,
+    /// Own shot velocities since (their steps are not needed to learn the rate).
+    spent: f64,
+    /// A death, new map or kill since: the pair says nothing about the rate.
+    disturbed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    Start,
+    OwnShot,
+    Placed,
+    MapReset,
+    Roster,
+    OwnProjectile,
+    Energy,
+    Timeout,
+    Refresh,
+    Reaim,
+    Retry,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Rescore {
+    since: Instant,
+    immediate: bool,
+    trigger: Trigger,
+}
+
+/// A search the controller wants now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchRequest {
+    /// The map wait counts from here.
+    pub map_wait_from: Instant,
+    /// Skip the map wait (re-aim, refresh, retry).
+    pub immediate: bool,
+    /// Search velocities up to this energy (the ledger `HORIZON_TICKS` ahead).
+    pub energy: f64,
+    /// Energy now and its growth per step, for the wait term of the ranking.
+    pub outlook: Option<EnergyOutlook>,
+    pub trigger: Trigger,
+}
+
+/// How a held shot will be sent: the step it fires on and the step it is sent in.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct FirePlan {
+    pub velocity: f64,
+    /// First step with enough energy, from the ledger.
+    pub affordable_step: i64,
+    /// The latest step whose messages had arrived when the shot was planned (sent, for the plan
+    /// the session sends with).
+    pub send_step: i64,
+    pub lead_ticks: i64,
+    /// The shot waits on the server for energy (sent before it was affordable).
+    pub energy_limited: bool,
+    pub ledger_exact: bool,
+    pub per_step: Option<f64>,
+    pub clock_pinned: bool,
+    pub period_ms: f64,
+}
+
+/// One own shot fired, for the `shot_fired` diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ShotRecord {
+    pub velocity: f64,
+    /// Fire step estimated from the `ShotBegin` arrival on the clock before it re-anchors.
+    pub fire_step: i64,
+    /// The plan the shot was sent with; `None` when the controller did not send it.
+    pub plan: Option<FirePlan>,
+    /// Fire step minus planned first affordable step.
+    pub lateness_ticks: Option<i64>,
+    pub sent_to_fire_ms: Option<f64>,
+    /// The armed shot went stale before it fired (and was not replaced).
+    pub stale: bool,
+}
+
+/// One energy reply checked against the ledger, for the `energy_reply` diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ReplyRecord {
+    pub energy: f64,
+    pub step: i64,
+    /// The step came from the energy (exact ledger), not from the clock.
+    pub step_from_energy: bool,
+    pub predicted: Option<f64>,
+    pub residual: Option<f64>,
+    pub rate: Option<f64>,
+    pub clock_pinned: bool,
+    pub period_ms: f64,
+}
+
+pub struct Held<T> {
+    pub payload: T,
+    velocity: f64,
+    received: Instant,
+    max_age: Duration,
+    refreshing: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Armed {
+    plan: FirePlan,
+    sent_at: Instant,
+    stale: bool,
+}
+
+enum Phase<T> {
+    Idle,
+    Held(Held<T>),
+    Armed(Armed),
+}
+
+/// What a finished search found.
+pub enum SearchOutcome<T> {
+    Shot {
+        payload: T,
+        velocity: f64,
+        /// The shot must be sent within this age of its search, or it is searched again first.
+        max_age: Duration,
+    },
+    /// No shot (a wait reason).
+    Wait,
+    /// The session rejected the result; search again (`immediate` skips the map wait).
+    Discarded { immediate: bool },
+}
+
+/// What to do with a search result.
+pub enum SearchAction<T> {
+    None,
+    /// Replace the stale armed shot now with this one (it fires on its first affordable step).
+    Replace(T, FirePlan),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollPolicy {
+    /// The firing controller's sparse schedule.
+    Ledger,
+    /// Every second (every three while the byte budget is tight): passive and dummy sessions.
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Polls {
+    last_sent: Option<Instant>,
+    outstanding: Option<Instant>,
+    asap: bool,
+}
+
+pub struct FiringController<T> {
+    clock: StepClock,
+    ledger: EnergyLedger,
+    rate_learning: Option<f64>,
+    rate_mismatches: u32,
+    last_reply: Option<LastReply>,
+    first_anchor: Option<Instant>,
+    placed: bool,
+    phase: Phase<T>,
+    rescore: Option<Rescore>,
+    /// The last search found no shot: when, and at which search energy.
+    waited: Option<(Instant, f64)>,
+    searching: bool,
+    polls: Polls,
+    policy: PollPolicy,
+    tight: bool,
+    lead_ticks: i64,
+}
+
+impl<T> FiringController<T> {
+    pub fn new(now: Instant, policy: PollPolicy, lead_ticks: i64) -> Self {
+        Self {
+            clock: StepClock::default(),
+            ledger: EnergyLedger::default(),
+            rate_learning: None,
+            rate_mismatches: 0,
+            last_reply: None,
+            first_anchor: None,
+            placed: true,
+            phase: Phase::Idle,
+            rescore: Some(Rescore {
+                since: now,
+                immediate: false,
+                trigger: Trigger::Start,
+            }),
+            waited: None,
+            searching: false,
+            polls: Polls::default(),
+            policy,
+            tight: false,
+            lead_ticks: lead_ticks.clamp(0, MAX_ARM_LEAD_TICKS),
+        }
+    }
+
+    pub fn clock(&self) -> &StepClock {
+        &self.clock
+    }
+
+    pub fn ledger(&self) -> &EnergyLedger {
+        &self.ledger
+    }
+
+    pub fn holding(&self) -> bool {
+        matches!(self.phase, Phase::Held(_))
+    }
+
+    pub fn armed(&self) -> bool {
+        matches!(self.phase, Phase::Armed(_))
+    }
+
+    /// Energy for the next server step, `None` before the first reply.
+    pub fn energy_now(&self, now: Instant) -> Option<f64> {
+        self.ledger.energy_at(self.clock.next_step(now)?)
+    }
+
+    fn request(&mut self, now: Instant, immediate: bool, trigger: Trigger) {
+        self.waited = None;
+        self.rescore = Some(match self.rescore {
+            Some(pending) => Rescore {
+                since: pending.since.min(now),
+                immediate: pending.immediate || immediate,
+                trigger: if immediate { trigger } else { pending.trigger },
+            },
+            None => Rescore {
+                since: now,
+                immediate,
+                trigger,
+            },
+        });
+    }
+
+    /// When to send a shot of `velocity` so it arrives `lead_ticks` before its first affordable
+    /// step (a message sent while the server waits for step `n`'s input is read in step `n`), and
+    /// at once when that time has passed.
+    fn plan(&self, velocity: f64, now: Instant) -> Option<(Instant, FirePlan)> {
+        let next = self.clock.next_step(now)?;
+        let affordable = self.ledger.first_affordable(velocity, next)?;
+        let send_at = self.clock.time_of(affordable - self.lead_ticks)?;
+        let plan = FirePlan {
+            velocity,
+            affordable_step: affordable,
+            send_step: (self.clock.step_at(now)? + 1e-6).floor() as i64,
+            lead_ticks: self.lead_ticks,
+            energy_limited: affordable > next,
+            ledger_exact: self.ledger.exact,
+            per_step: self.ledger.per_step,
+            clock_pinned: self.clock.pinned,
+            period_ms: self.clock.period_ms,
+        };
+        Some((send_at, plan))
+    }
+
+    fn held_send_at(&self, now: Instant) -> Option<Instant> {
+        match &self.phase {
+            Phase::Held(held) => self.plan(held.velocity, now).map(|(at, _)| at),
+            _ => None,
+        }
+    }
+
+    fn outlook(&self, next: i64) -> Option<EnergyOutlook> {
+        Some(EnergyOutlook {
+            energy: self.ledger.energy_at(next)?,
+            per_step: self.ledger.per_step?,
+        })
+    }
+
+    fn search_energy(&self, now: Instant) -> Option<f64> {
+        let next = self.clock.next_step(now)?;
+        let horizon = if self.ledger.per_step.is_some() {
+            next + HORIZON_TICKS
+        } else {
+            next
+        };
+        self.ledger.energy_at(horizon)
+    }
+
+    /// When the last search without a shot is repeated: the horizon energy rose by
+    /// `ENERGY_STEP`, or `RESCORE_TIMEOUT` passed.
+    fn waited_due(&self, now: Instant) -> Option<(Instant, Trigger)> {
+        let (at, energy) = self.waited?;
+        let timeout = at + RESCORE_TIMEOUT;
+        let energy_due = self
+            .clock
+            .next_step(now)
+            .and_then(|next| self.ledger.first_affordable(energy + ENERGY_STEP, next))
+            .and_then(|step| self.clock.time_of(step - HORIZON_TICKS));
+        match energy_due {
+            Some(due) if due < timeout => Some((due.max(at), Trigger::Energy)),
+            _ => Some((timeout, Trigger::Timeout)),
+        }
+    }
+
+    fn refresh_due(&self, now: Instant) -> Option<Instant> {
+        let Phase::Held(held) = &self.phase else {
+            return None;
+        };
+        let send_at = self.held_send_at(now)?;
+        (!held.refreshing && send_at.saturating_duration_since(held.received) > held.max_age)
+            .then(|| send_at.checked_sub(SEARCH_LEAD).unwrap_or(send_at))
+    }
+
+    /// The search wanted now, if any. The session still applies the map wait and starts it
+    /// only when the targeting worker is idle.
+    pub fn search_request(&self, now: Instant) -> Option<SearchRequest> {
+        if self.searching || !self.placed || !self.clock.anchored() {
+            return None;
+        }
+        let (since, immediate, trigger) = match &self.phase {
+            Phase::Armed(armed) if armed.stale => {
+                let rescore = self.rescore?;
+                (rescore.since, true, Trigger::Reaim)
+            }
+            Phase::Armed(_) => return None,
+            Phase::Held(_) => {
+                let due = self.refresh_due(now)?;
+                if now < due {
+                    return None;
+                }
+                (due, true, Trigger::Refresh)
+            }
+            Phase::Idle => match self.rescore {
+                Some(rescore) => (rescore.since, rescore.immediate, rescore.trigger),
+                None => {
+                    let (due, trigger) = self.waited_due(now)?;
+                    if now < due {
+                        return None;
+                    }
+                    (due, false, trigger)
+                }
+            },
+        };
+        let next = self.clock.next_step(now)?;
+        Some(SearchRequest {
+            map_wait_from: self.first_anchor.map_or(since, |first| since.max(first)),
+            immediate,
+            energy: self.search_energy(now)?,
+            outlook: self.outlook(next),
+            trigger,
+        })
+    }
+
+    pub fn search_started(&mut self) {
+        self.searching = true;
+        self.rescore = None;
+        if let Phase::Held(held) = &mut self.phase {
+            held.refreshing = true;
+        }
+    }
+
+    pub fn search_finished(&mut self, now: Instant, outcome: SearchOutcome<T>) -> SearchAction<T> {
+        self.searching = false;
+        match outcome {
+            SearchOutcome::Shot {
+                payload,
+                velocity,
+                max_age,
+            } => {
+                if let Phase::Armed(armed) = &self.phase {
+                    if armed.stale
+                        && let Some((send_at, plan)) = self.plan(velocity, now)
+                        && send_at <= now
+                    {
+                        return SearchAction::Replace(payload, plan);
+                    }
+                    return SearchAction::None;
+                }
+                self.waited = None;
+                self.phase = Phase::Held(Held {
+                    payload,
+                    velocity,
+                    received: now,
+                    max_age,
+                    refreshing: false,
+                });
+            }
+            SearchOutcome::Wait => {
+                if !matches!(self.phase, Phase::Armed(_)) {
+                    self.phase = Phase::Idle;
+                    self.waited = self.search_energy(now).map(|energy| (now, energy));
+                }
+            }
+            SearchOutcome::Discarded { immediate } => match &mut self.phase {
+                Phase::Armed(armed) if !armed.stale => {}
+                Phase::Held(held) => held.refreshing = false,
+                _ => self.request(now, immediate, Trigger::Retry),
+            },
+        }
+        SearchAction::None
+    }
+
+    /// The held shot, once it is due to be sent, with its plan. The session runs the fire-time
+    /// check and reports `sent`, `rejected` or `deferred`.
+    pub fn take_due(&mut self, now: Instant) -> Option<(Held<T>, FirePlan)> {
+        let Phase::Held(held) = &self.phase else {
+            return None;
+        };
+        let (send_at, plan) = self.plan(held.velocity, now)?;
+        if now < send_at {
+            return None;
+        }
+        let Phase::Held(held) = std::mem::replace(&mut self.phase, Phase::Idle) else {
+            unreachable!()
+        };
+        Some((held, plan))
+    }
+
+    pub fn sent(&mut self, now: Instant, plan: FirePlan) {
+        self.phase = Phase::Armed(Armed {
+            plan,
+            sent_at: now,
+            stale: false,
+        });
+        self.rescore = None;
+    }
+
+    /// The fire-time check rejected the held shot (or a result): search again.
+    pub fn rejected(&mut self, now: Instant, immediate: bool) {
+        if !matches!(self.phase, Phase::Armed(_)) {
+            self.phase = Phase::Idle;
+        }
+        self.request(now, immediate, Trigger::Retry);
+    }
+
+    /// The byte budget deferred the shot: search again after the usual wait.
+    pub fn deferred(&mut self, now: Instant) {
+        self.phase = Phase::Idle;
+        self.waited = self.search_energy(now).map(|energy| (now, energy));
+    }
+
+    pub fn energy_reply(&mut self, now: Instant, energy: f64) -> ReplyRecord {
+        self.polls.outstanding = None;
+        self.polls.asap = false;
+        let clock_step = self.clock.sent_step(now);
+        let from_energy = self
+            .ledger
+            .anchor
+            .filter(|_| self.ledger.exact)
+            .and_then(|anchor| {
+                let per_step = self.ledger.per_step?;
+                if energy >= ENERGY_LIMIT - per_step {
+                    return None;
+                }
+                let spent: f64 = self.ledger.shots.iter().map(|shot| shot.1).sum();
+                let step =
+                    anchor.step + ((energy - anchor.energy + spent) / per_step).round() as i64;
+                let plausible = clock_step.is_none_or(|clock| {
+                    (step - clock).abs() <= 3.max((step - anchor.step).abs() / 20)
+                });
+                (step >= anchor.step && plausible).then_some(step)
+            });
+        let step = from_energy.or(clock_step).unwrap_or(0);
+        self.learn_rate(now, energy);
+        let predicted = self.ledger.reply(step, energy);
+        let residual = predicted.map(|predicted| energy - predicted);
+        if let (Some(residual), Some(per_step)) = (residual, self.ledger.per_step) {
+            if residual.abs() > per_step / 2.0 {
+                self.rate_mismatches += 1;
+                if self.rate_mismatches >= 2 {
+                    // Two unexplained misses in a row: learn the rate again.
+                    self.ledger.per_step = None;
+                    self.rate_learning = None;
+                    self.rate_mismatches = 0;
+                }
+            } else {
+                self.rate_mismatches = 0;
+            }
+        }
+        self.clock.anchor(now, step);
+        self.first_anchor.get_or_insert(now);
+        self.last_reply = Some(LastReply {
+            at: now,
+            energy,
+            spent: 0.0,
+            disturbed: false,
+        });
+        ReplyRecord {
+            energy,
+            step,
+            step_from_energy: from_energy.is_some(),
+            predicted,
+            residual,
+            rate: self.ledger.per_step.map(|per_step| per_step * 60.0),
+            clock_pinned: self.clock.pinned,
+            period_ms: self.clock.period_ms,
+        }
+    }
+
+    /// Learn `rate / 60` from consecutive undisturbed replies: a candidate after two, confirmed
+    /// by a third.
+    fn learn_rate(&mut self, now: Instant, energy: f64) {
+        if self.ledger.per_step.is_some() {
+            return;
+        }
+        let Some(last) = self.last_reply.filter(|last| {
+            !last.disturbed
+                && last.energy < ENERGY_LIMIT - 1.0
+                && energy < ENERGY_LIMIT - 1.0
+                && now.duration_since(last.at) >= Duration::from_millis(150)
+        }) else {
+            return;
+        };
+        let elapsed = signed_ms(now, last.at);
+        let candidates = rate_candidates(last.energy, energy, last.spent, elapsed);
+        match self.rate_learning {
+            Some(rate) if candidates.iter().any(|&(candidate, _)| candidate == rate) => {
+                self.ledger.per_step = Some(rate / 60.0);
+                self.rate_learning = None;
+            }
+            _ => self.rate_learning = candidates.first().map(|&(rate, _)| rate),
+        }
+    }
+
+    fn disturb(&mut self) {
+        if let Some(last) = &mut self.last_reply {
+            last.disturbed = true;
+        }
+    }
+
+    /// Our own non-debris `ShotBegin` arrived.
+    pub fn own_shot_begin(&mut self, now: Instant, velocity: f64) -> ShotRecord {
+        let observed = self.clock.sent_step(now).unwrap_or(0);
+        let armed = match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Armed(armed) if armed.plan.velocity == velocity => Some(armed),
+            _ => None,
+        };
+        let lateness = armed.map(|armed| observed - armed.plan.affordable_step);
+        let fire_step = match (armed, lateness) {
+            // The shot waited for energy, so it fired exactly on its first affordable step: a
+            // free anchor (E2: arrival jitter is about a step at p90).
+            (Some(armed), Some(late)) if armed.plan.energy_limited && late.abs() <= 1 => {
+                self.clock.anchor(now, armed.plan.affordable_step);
+                armed.plan.affordable_step
+            }
+            (Some(armed), Some(_)) if armed.plan.energy_limited => {
+                // The ledger or the clock was off: ask the server.
+                self.polls.asap = true;
+                observed
+            }
+            _ => observed,
+        };
+        self.ledger.shot(fire_step, velocity);
+        if let Some(last) = &mut self.last_reply {
+            last.spent += velocity;
+        }
+        self.request(now, false, Trigger::OwnShot);
+        ShotRecord {
+            velocity,
+            fire_step: observed,
+            plan: armed.map(|armed| armed.plan),
+            lateness_ticks: lateness,
+            sent_to_fire_ms: armed.map(|armed| signed_ms(now, armed.sent_at)),
+            stale: armed.is_some_and(|armed| armed.stale),
+        }
+    }
+
+    fn respawned(&mut self, now: Instant) {
+        let step = self.clock.next_step(now).unwrap_or(0);
+        self.ledger.reset(step);
+        self.disturb();
+        self.phase = Phase::Idle;
+        self.polls.asap = true;
+    }
+
+    /// Our debris launched: we died and respawn; a pending shot was dropped at no cost.
+    pub fn own_death(&mut self, now: Instant) {
+        self.respawned(now);
+        self.placed = false;
+        self.request(now, false, Trigger::Placed);
+    }
+
+    /// A new map: every player respawns with spawn energy.
+    pub fn map_reset(&mut self, now: Instant) {
+        self.respawned(now);
+        self.request(now, false, Trigger::MapReset);
+    }
+
+    /// The server placed our player (join, respawn, new map).
+    pub fn own_placed(&mut self, now: Instant) {
+        let was_placed = self.placed;
+        self.placed = true;
+        self.polls.asap |= !self.ledger.exact;
+        if !was_placed {
+            self.request(now, false, Trigger::Placed);
+        }
+    }
+
+    /// Our shot killed someone: we gained half their energy, which the ledger cannot know.
+    pub fn own_kill(&mut self) {
+        self.ledger.exact = false;
+        self.disturb();
+        self.polls.asap = true;
+    }
+
+    /// Another player moved, joined or left: new options to weigh, and a held or armed shot was
+    /// checked against the old roster.
+    pub fn roster_changed(&mut self, now: Instant) {
+        match &mut self.phase {
+            Phase::Held(_) => {
+                self.phase = Phase::Idle;
+                self.request(now, true, Trigger::Reaim);
+            }
+            Phase::Armed(armed) => {
+                armed.stale = true;
+                self.request(now, true, Trigger::Reaim);
+            }
+            Phase::Idle => self.request(now, false, Trigger::Roster),
+        }
+    }
+
+    /// One of our projectiles finished: a target it covered may be free again.
+    pub fn own_projectile_finished(&mut self, now: Instant) {
+        if self.waited.is_some() {
+            self.request(now, false, Trigger::OwnProjectile);
+        }
+    }
+
+    /// Handle timeouts: an overdue armed shot asks for a poll, and is given up when very late.
+    pub fn tick(&mut self, now: Instant) {
+        let Phase::Armed(armed) = &self.phase else {
+            return;
+        };
+        let Some(step) = self.clock.step_at(now) else {
+            return;
+        };
+        let overdue = step - armed.plan.affordable_step as f64;
+        if overdue > (2 * ARMED_OVERDUE_TICKS) as f64 {
+            self.phase = Phase::Idle;
+            self.request(now, false, Trigger::Timeout);
+        } else if overdue > ARMED_OVERDUE_TICKS as f64 && self.polls.outstanding.is_none() {
+            self.polls.asap = true;
+        }
+    }
+
+    pub fn set_budget_tight(&mut self, tight: bool) {
+        self.tight = tight;
+    }
+
+    fn next_poll(&self, now: Instant) -> Instant {
+        let Some(last) = self.polls.last_sent else {
+            return now;
+        };
+        if let Some(outstanding) = self.polls.outstanding {
+            return (outstanding + POLL_REPLY_TIMEOUT).max(last + MIN_POLL_SPACING);
+        }
+        let periodic = match (self.policy, self.tight) {
+            (PollPolicy::Fixed, false) => return last + FIXED_POLL,
+            (PollPolicy::Fixed, true) => return last + TIGHT_FIXED_POLL,
+            (PollPolicy::Ledger, false) => PERIODIC_POLL,
+            (PollPolicy::Ledger, true) => TIGHT_PERIODIC_POLL,
+        };
+        let mut due = last + periodic;
+        if self.polls.asap {
+            due = due.min(last + MIN_POLL_SPACING);
+        }
+        if self.ledger.per_step.is_none() {
+            due = due.min(last + FAST_POLL);
+        }
+        if !self.clock.pinned
+            && let Some(send_at) = self.held_send_at(now)
+            && let Some(anchor) = self.clock.latest_anchor()
+            && send_at.saturating_duration_since(anchor) > PRESEND_ANCHOR_AGE
+        {
+            due = due.min(send_at.checked_sub(PRESEND_POLL).unwrap_or(send_at));
+        }
+        due.max(last + MIN_POLL_SPACING)
+    }
+
+    pub fn poll_due(&self, now: Instant) -> bool {
+        self.next_poll(now) <= now
+    }
+
+    pub fn poll_sent(&mut self, now: Instant) {
+        self.polls.last_sent = Some(now);
+        self.polls.outstanding = Some(now);
+    }
+
+    /// The byte budget refused a due poll: try again a little later.
+    pub fn poll_refused(&mut self, now: Instant) {
+        self.polls.last_sent = Some(now);
+    }
+
+    /// When the session must wake next for firing control (it also wakes on input).
+    pub fn next_wake(&self, now: Instant) -> Instant {
+        let mut wake = self.next_poll(now);
+        let mut consider = |at: Option<Instant>| {
+            if let Some(at) = at {
+                wake = wake.min(at);
+            }
+        };
+        consider(self.held_send_at(now));
+        if !self.searching {
+            consider(self.refresh_due(now));
+            if matches!(self.phase, Phase::Idle) && self.rescore.is_none() {
+                consider(self.waited_due(now).map(|(at, _)| at));
+            }
+        }
+        if let Phase::Armed(armed) = &self.phase {
+            consider(
+                self.clock
+                    .time_of(armed.plan.affordable_step + ARMED_OVERDUE_TICKS + 1),
+            );
+        }
+        wake
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: Duration = Duration::from_nanos(16_666_667);
+
+    fn at(start: Instant, step: i64) -> Instant {
+        shifted(start, step as f64 * PINNED_STEP_MS)
+    }
+
+    /// The server's energy after `steps` steps from `energy` (no shots).
+    fn server_energy(mut energy: f64, per_step: f64, steps: i64) -> f64 {
+        for _ in 0..steps {
+            energy += per_step;
+            if energy > ENERGY_LIMIT {
+                energy = ENERGY_LIMIT;
+            }
+        }
+        energy
+    }
+
+    /// A controller that learned rate 4 from three replies at steps 0, 30, 60 starting at 20.
+    fn learned(start: Instant) -> FiringController<u32> {
+        let mut firing = FiringController::new(start, PollPolicy::Ledger, 2);
+        let per_step = 4.0 / 60.0;
+        for step in [0, 30, 60] {
+            firing.poll_sent(at(start, step));
+            firing.energy_reply(at(start, step), server_energy(20.0, per_step, step));
+        }
+        assert_eq!(firing.ledger.per_step, Some(per_step));
+        firing
+    }
+
+    #[test]
+    fn exact_threshold_fires_one_step_after_the_increment_reaches_it() {
+        let mut ledger = EnergyLedger {
+            per_step: Some(4.0 / 60.0),
+            ..Default::default()
+        };
+        ledger.reply(10, 24.0);
+        // 24 + 15 * (4/60) in the server's arithmetic is not exactly 25.
+        let at_15 = server_energy(24.0, 4.0 / 60.0, 15);
+        assert_ne!(at_15, 25.0);
+        assert_eq!(ledger.energy_at(25), Some(at_15));
+        let first = ledger.first_affordable(25.0, 10).unwrap();
+        assert!(ledger.energy_at(first).unwrap() >= 25.0);
+        assert!(ledger.energy_at(first - 1).unwrap() < 25.0);
+        // Affordable at the read of `first`: the increment of step `first - 1` reached it.
+        assert_eq!(first, if at_15 >= 25.0 { 25 } else { 26 });
+        // Already affordable: fires on the next read.
+        assert_eq!(ledger.first_affordable(20.0, 12), Some(12));
+    }
+
+    #[test]
+    fn ledger_deducts_a_shot_before_that_steps_increment() {
+        let per_step = 4.0 / 60.0;
+        let mut ledger = EnergyLedger {
+            per_step: Some(per_step),
+            ..Default::default()
+        };
+        ledger.reply(0, 20.0);
+        ledger.shot(5, 10.0);
+        let mut expected = server_energy(20.0, per_step, 5);
+        expected -= 10.0;
+        expected = server_energy(expected, per_step, 5);
+        assert_eq!(ledger.energy_at(10), Some(expected));
+    }
+
+    #[test]
+    fn learns_the_rate_from_three_replies_and_pins_steps_by_energy() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        // A reply 2.3 steps late still lands on its exact step: the energy pins it.
+        let per_step = 4.0 / 60.0;
+        let record = firing.energy_reply(
+            at(start, 90) + Duration::from_millis(38),
+            server_energy(20.0, per_step, 90),
+        );
+        assert!(record.step_from_energy);
+        assert_eq!(record.step, 90);
+        assert_eq!(record.residual, Some(0.0));
+        // Remote-style rate 2 learned at a slow server (48 steps per second of nominal time).
+        let mut slow = FiringController::<()>::new(start, PollPolicy::Ledger, 2);
+        let per_step = 2.0 / 60.0;
+        for (index, step) in [0i64, 24, 48].into_iter().enumerate() {
+            slow.energy_reply(
+                start + Duration::from_millis(500 * index as u64),
+                server_energy(20.0, per_step, step),
+            );
+        }
+        assert_eq!(slow.ledger.per_step, Some(per_step));
+    }
+
+    #[test]
+    fn a_pinned_clock_uses_exact_sixtieths_and_the_earliest_anchor() {
+        let start = Instant::now();
+        let mut clock = StepClock::default();
+        clock.anchor(start + Duration::from_millis(3), 0);
+        clock.anchor(at(start, 60) + Duration::from_millis(1), 60);
+        clock.anchor(at(start, 150), 150);
+        assert!(clock.pinned());
+        assert_eq!(clock.period_ms(), PINNED_STEP_MS);
+        // The on-time anchor at step 150 places the boundaries.
+        let time = clock.time_of(300).unwrap();
+        assert!(signed_ms(time, at(start, 300)).abs() < 0.01);
+        assert_eq!(clock.next_step(at(start, 300) + STEP / 2), Some(301));
+        // An irregular server: its measured period is used and re-anchoring follows it.
+        let mut slow = StepClock::default();
+        slow.anchor(start, 0);
+        slow.anchor(start + Duration::from_millis(2_500), 120);
+        assert!(!slow.pinned());
+        assert!((slow.period_ms() - 2_500.0 / 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_shot_is_sent_two_ticks_before_its_first_affordable_step() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 60) + Duration::from_millis(2);
+        // Energy 24 at step 60; 30 is affordable at step 150 (90 steps of 4/60).
+        let request = firing.search_request(now).unwrap();
+        assert_eq!(request.trigger, Trigger::Start);
+        let energy_61 = server_energy(20.0, 4.0 / 60.0, 61);
+        assert_eq!(request.outlook.unwrap().energy, energy_61);
+        assert_eq!(
+            request.energy,
+            server_energy(20.0, 4.0 / 60.0, 61 + HORIZON_TICKS)
+        );
+        firing.search_started();
+        let action = firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 7,
+                velocity: 30.0,
+                max_age: Duration::from_secs(10),
+            },
+        );
+        assert!(matches!(action, SearchAction::None));
+        let affordable = firing.ledger.first_affordable(30.0, 61).unwrap();
+        let send_at = firing.held_send_at(now).unwrap();
+        assert_eq!(firing.next_wake(now), send_at);
+        assert!(signed_ms(send_at, at(start, affordable - 2)).abs() < 0.01);
+        assert!(
+            firing
+                .take_due(send_at - Duration::from_millis(1))
+                .is_none()
+        );
+        let (held, plan) = firing.take_due(send_at).unwrap();
+        assert_eq!(held.payload, 7);
+        assert_eq!(plan.affordable_step, affordable);
+        assert_eq!(plan.send_step, affordable - 2);
+        assert!(plan.energy_limited);
+        firing.sent(send_at, plan);
+        // The shot begins on the planned step: lateness 0, and the clock re-anchors there.
+        let record = firing.own_shot_begin(at(start, affordable) + Duration::from_millis(3), 30.0);
+        assert_eq!(record.lateness_ticks, Some(0));
+        assert_eq!(record.plan.unwrap().affordable_step, affordable);
+        assert!(!firing.armed());
+        // The next decision starts right away (with the map wait).
+        let next = firing.search_request(at(start, affordable + 1)).unwrap();
+        assert_eq!(next.trigger, Trigger::OwnShot);
+        assert!(!next.immediate);
+        // Lead 1 sends one tick later.
+        let mut late = learned(start);
+        late.lead_ticks = 1;
+        let (send_at, _) = late.plan(30.0, now).unwrap();
+        assert!(signed_ms(send_at, at(start, affordable - 1)).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_affordable_shot_is_due_at_once_and_a_late_shot_is_reported() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 60) + Duration::from_millis(2);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 10.0,
+                max_age: Duration::from_secs(1),
+            },
+        );
+        let (_, plan) = firing.take_due(now).unwrap();
+        assert!(!plan.energy_limited);
+        assert_eq!(plan.affordable_step, 61);
+        firing.sent(now, plan);
+        let record = firing.own_shot_begin(at(start, 64), 10.0);
+        assert_eq!(record.lateness_ticks, Some(3));
+    }
+
+    #[test]
+    fn deaths_and_new_maps_reset_to_spawn_energy_and_drop_the_pending_shot() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 40.0,
+                max_age: Duration::from_secs(10),
+            },
+        );
+        let (_, plan) = firing.take_due(firing.held_send_at(now).unwrap()).unwrap();
+        firing.sent(now, plan);
+        firing.own_death(at(start, 100));
+        assert!(!firing.armed());
+        assert!(!firing.ledger.exact());
+        assert_eq!(firing.ledger.energy_at(101), Some(SPAWN_ENERGY));
+        // No search until the server places us again, then a poll right away.
+        assert!(firing.search_request(at(start, 101)).is_none());
+        firing.poll_sent(at(start, 100));
+        firing.energy_reply(at(start, 101), 20.0);
+        firing.own_placed(at(start, 102));
+        assert_eq!(
+            firing.search_request(at(start, 102)).unwrap().trigger,
+            Trigger::Placed
+        );
+        // A new map keeps us placed and resets energy the same way.
+        firing.map_reset(at(start, 200));
+        assert_eq!(firing.ledger.energy_at(201), Some(SPAWN_ENERGY));
+        assert!(firing.poll_due(at(start, 207)));
+        assert_eq!(
+            firing.search_request(at(start, 201)).unwrap().trigger,
+            Trigger::Placed
+        );
+    }
+
+    #[test]
+    fn an_own_kill_makes_the_ledger_a_lower_bound_and_polls_at_once() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        firing.poll_sent(at(start, 60));
+        firing.energy_reply(at(start, 61), server_energy(20.0, 4.0 / 60.0, 61));
+        assert!(!firing.poll_due(at(start, 90)));
+        firing.own_kill();
+        assert!(!firing.ledger.exact());
+        assert!(firing.poll_due(at(start, 90)));
+        // The reply with the kill bonus re-anchors exactly, from the clock's step.
+        let record = firing.energy_reply(at(start, 92), 40.0);
+        assert!(!record.step_from_energy);
+        assert_eq!(record.step, 92);
+        assert_eq!(record.predicted, None);
+        assert!(firing.ledger.exact());
+        assert_eq!(firing.ledger.energy_at(92), Some(40.0));
+    }
+
+    #[test]
+    fn polls_are_fast_until_the_rate_is_learned_then_sparse_and_sparser_when_tight() {
+        let start = Instant::now();
+        let mut firing = FiringController::<()>::new(start, PollPolicy::Ledger, 2);
+        assert!(firing.poll_due(start));
+        firing.poll_sent(start);
+        assert!(!firing.poll_due(start + Duration::from_millis(500)));
+        firing.energy_reply(start + Duration::from_millis(5), 20.0);
+        assert!(!firing.poll_due(start + Duration::from_millis(200)));
+        assert!(firing.poll_due(start + FAST_POLL));
+        let mut firing = learned(start);
+        let last = at(start, 60);
+        firing.poll_sent(last);
+        firing.energy_reply(last, server_energy(20.0, 4.0 / 60.0, 60));
+        assert!(!firing.poll_due(last + Duration::from_secs(4)));
+        assert!(firing.poll_due(last + PERIODIC_POLL));
+        firing.set_budget_tight(true);
+        assert!(!firing.poll_due(last + PERIODIC_POLL));
+        assert!(firing.poll_due(last + TIGHT_PERIODIC_POLL));
+        // A refused poll is retried after the minimum spacing, not in a busy loop.
+        let due = last + TIGHT_PERIODIC_POLL;
+        firing.poll_refused(due);
+        assert!(!firing.poll_due(due + Duration::from_millis(50)));
+        // Passive sessions keep the one-second schedule.
+        let mut fixed = FiringController::<()>::new(start, PollPolicy::Fixed, 2);
+        fixed.poll_sent(start);
+        fixed.energy_reply(start, 20.0);
+        assert!(!fixed.poll_due(start + Duration::from_millis(999)));
+        assert!(fixed.poll_due(start + FIXED_POLL));
+    }
+
+    #[test]
+    fn an_unpinned_clock_polls_before_a_send_with_an_old_anchor() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        assert!(!firing.clock.pinned());
+        let now = at(start, 61);
+        firing.poll_sent(at(start, 60));
+        firing.energy_reply(at(start, 60), server_energy(20.0, 4.0 / 60.0, 60));
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 36.0,
+                max_age: Duration::from_secs(10),
+            },
+        );
+        // 36 energy is 180 steps (3 s) away: poll 400 ms before the send.
+        let send_at = firing.held_send_at(now).unwrap();
+        let poll_at = send_at - PRESEND_POLL;
+        assert!(!firing.poll_due(poll_at - Duration::from_millis(1)));
+        assert!(firing.poll_due(poll_at));
+    }
+
+    #[test]
+    fn a_roster_change_drops_a_held_shot_and_marks_an_armed_one_stale_for_reaim() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        let finish = |firing: &mut FiringController<u32>, payload, velocity| {
+            firing.search_started();
+            firing.search_finished(
+                now,
+                SearchOutcome::Shot {
+                    payload,
+                    velocity,
+                    max_age: Duration::from_secs(10),
+                },
+            )
+        };
+        finish(&mut firing, 1, 30.0);
+        assert!(firing.holding());
+        firing.roster_changed(now);
+        assert!(!firing.holding());
+        let request = firing.search_request(now).unwrap();
+        assert!(request.immediate);
+        assert_eq!(request.trigger, Trigger::Reaim);
+        // Armed and stale: an affordable replacement is sent at once; one that is not is
+        // skipped (never armed early), and the stale shot fires.
+        finish(&mut firing, 2, 30.0);
+        let sent_at = firing.held_send_at(now).unwrap();
+        let (_, plan) = firing.take_due(sent_at).unwrap();
+        firing.sent(sent_at, plan);
+        firing.roster_changed(sent_at);
+        let request = firing.search_request(sent_at).unwrap();
+        assert_eq!(request.trigger, Trigger::Reaim);
+        assert!(matches!(
+            finish(&mut firing, 3, 20.0),
+            SearchAction::Replace(3, _)
+        ));
+        assert!(matches!(finish(&mut firing, 4, 45.0), SearchAction::None));
+        let record = firing.own_shot_begin(at(start, plan.affordable_step), 30.0);
+        assert!(record.stale);
+    }
+
+    #[test]
+    fn the_cheap_shot_now_and_the_better_shot_later_rank_by_wait_plus_flight() {
+        // The outlook gives the wait term the ranking adds to flight ticks.
+        let outlook = EnergyOutlook {
+            energy: 10.0,
+            per_step: 4.0 / 60.0,
+        };
+        assert_eq!(outlook.wait_ticks(10), 0);
+        assert_eq!(outlook.wait_ticks(11), 15);
+        assert_eq!(outlook.wait_ticks(12), 30);
+        // A search without a shot repeats when the horizon energy rises by ENERGY_STEP.
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61) + Duration::from_millis(2);
+        firing.search_started();
+        firing.search_finished(now, SearchOutcome::Wait);
+        assert!(firing.search_request(now).is_none());
+        let due = firing.next_wake(now);
+        let step = firing.clock.step_at(due).unwrap().round() as i64;
+        // Energy for step 62 + 60 was searched; 2 more is 30 steps later.
+        assert!((92..=93).contains(&step), "{step}");
+        assert_eq!(firing.search_request(due).unwrap().trigger, Trigger::Energy);
+    }
+
+    #[test]
+    fn a_held_shot_older_than_its_age_limit_is_searched_again_before_sending() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 40.0,
+                max_age: Duration::from_millis(150),
+            },
+        );
+        let send_at = firing.held_send_at(now).unwrap();
+        let refresh = send_at - SEARCH_LEAD;
+        assert!(firing.next_wake(now) <= refresh);
+        assert!(
+            firing
+                .search_request(refresh - Duration::from_millis(1))
+                .is_none()
+        );
+        let request = firing.search_request(refresh).unwrap();
+        assert_eq!(request.trigger, Trigger::Refresh);
+        assert!(request.immediate);
+        firing.search_started();
+        assert!(firing.search_request(refresh).is_none());
+        firing.search_finished(
+            refresh,
+            SearchOutcome::Shot {
+                payload: 2,
+                velocity: 40.0,
+                max_age: Duration::from_millis(150),
+            },
+        );
+        assert!(firing.search_request(refresh).is_none());
+        let (held, _) = firing.take_due(send_at).unwrap();
+        assert_eq!(held.payload, 2);
+    }
+
+    #[test]
+    fn an_own_projectile_finishing_rescores_a_waiting_controller() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(now, SearchOutcome::Wait);
+        firing.own_projectile_finished(now);
+        assert_eq!(
+            firing.search_request(now).unwrap().trigger,
+            Trigger::OwnProjectile
+        );
+    }
+}

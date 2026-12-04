@@ -7,6 +7,7 @@ mod aim_rank;
 mod config;
 mod degrade;
 mod eval;
+mod firing;
 mod games;
 mod hit_probability;
 mod prepared;
@@ -23,6 +24,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
+  firing-replay   replay the firing step clock and energy ledger on recorded captures (JSON lines)
   games           independent games of a capture database (duplicate maps across captures merged)
   capture-report  recorded paths of a capture: repeats, coverage overlap, oracle path RMSE
   schedule        the estimator under live timing: one path every MS of wall clock, publish lag";
@@ -36,6 +38,7 @@ fn main() {
         Some("aim-rank-data") => aim_rank::run(args),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
+        Some("firing-replay") => firing::run(args),
         Some("games") => games::run(args),
         Some("prepared-verify") => prepared::run(args),
         Some("capture-report") => report::run(args).map_err(|e| e.to_string()),

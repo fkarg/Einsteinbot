@@ -14,6 +14,7 @@ mod live_map;
 pub mod map_change;
 
 pub mod field_score;
+pub mod firing;
 pub mod game_stats;
 pub mod in_flight;
 pub mod players;

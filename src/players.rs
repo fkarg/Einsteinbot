@@ -25,7 +25,7 @@ pub const ENERGY_LIMIT: f64 = 200.0;
 /// Energy per second until measured (local servers: about 2.5 at 30.5 steps per second).
 pub const DEFAULT_ENERGY_RATE: f64 = 2.5;
 /// A shot ending this close to a player's old position killed them (as `map_change`).
-const KILL_RADIUS: f32 = 12.0;
+pub(crate) const KILL_RADIUS: f32 = 12.0;
 /// Upstream default `debrisSpeed`.
 const DEBRIS_SPEED: f64 = 3.0;
 
