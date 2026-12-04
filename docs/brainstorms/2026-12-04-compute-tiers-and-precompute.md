@@ -49,6 +49,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - D9 (user, 2026-12-04, revised the same day after the jitter explanation): pre-arm 2 ticks early, never more, also live. Reply timing within a step jitters about 5–7 ms sd even locally, so one tick would fire late in roughly 10–15% of shots; network latency (LAN, under about 4 ms) is not the limit. A small lead keeps our open decision window small. P6 builds the E2/E3 learnings into code: exact 1000/60 ms clock where the server is pinned, re-anchoring on every energy reply and own ShotBegin elsewhere, a ledger that repeats the server's double arithmetic from a reply's exact value, polls after own kills and otherwise sparse. P6 logs fire lateness per shot so a missed tick shows up.
 
+- Assumption (session, 2026-12-04, from D7's wording): D7's goal is better shot choices with calibrated probabilities; explicit marginalization is the user's suggested means, kept while it earns its place by measurement.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
@@ -74,7 +76,9 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P3 | Cheaper verification (I2 fixes) | landed `8ba8679`..`1cfe8f4` 2026-12-04. Codex diff review: two fixes applied (any position change rejects; covered routes must pass the current roster); stale ranking after a belief change and no fire-time version check accepted under D5. Same-belief replay 1,289/1,289 identical choices, simulations per decision 7.7 → 0.05, p50 360 → 73–90 µs; race forecast now dominates p95 |
 | P4 | Measurements and paired-statistics protocol (U5); event rates, spawn-to-decision, M1, M2, spawn route retention | accepted 2026-12-04, delegated (worktree; verification stage timing moved into P3) |
 | I5 | Read-only: calibrated hit probability over map uncertainty (D7) | reported 2026-12-04: Laplace covariance, unseen-mass fog and the noise shape exist but targeting ignores them; `hit_score` already reads as −55·ln P; recommends posterior Monte Carlo plus a correlated unseen-mass process, linearization only as a pre-filter; baseline Brier 0.0324 (path-feature MLP) |
-| P5 | Offline calibration of sampled P(hit) with ablations (scales, Σ vs unseen, N) | started 2026-12-04 under U4 (offline, no behaviour change) |
+| P5 | Offline calibration of sampled P(hit) | tooling landed `634d4a0`, `52a6c56`. Failed alone (Brier 0.0614 vs MLP 0.0324, 4 test layouts); signal is mostly residual-correction magnitude; live covariance `not_computed` on ~85% of decisions. Not integrated |
+| COV | Read-only: why live covariance is missing | running |
+| P5b | Posterior model-error variance from the residual smoother, larger held-out panel | running (worktree) |
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | I6 | Read-only: tick-precise firing (D3) | reported 2026-12-04: death drops a pending shot and a new angle or `v` replaces it, so early arming risks only the shot; energy replies pin the step index exactly; step 16.67 ms local and remote; today's lateness inferred at 0.5–1 s for low-energy waits |
 | E1–E3, L4 | Firing experiments (scripts `/tmp/einstein-e1/`) | reported 2026-12-04, see below |
