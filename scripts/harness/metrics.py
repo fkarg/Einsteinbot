@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Per-game metrics of the focal bot from a pairs.py run, one JSON line per game.
+
+Kills, deaths and points come from the server's REFEREE kill lines (authoritative); shots,
+velocities and flight ticks from the focal bot's capture (own `shot_begin` / `shot_fin`), and
+fire lateness from its `shot_fired` diagnostics (builds with the P6 firing controller only).
+Only the played rounds 1..R count; every rate is per minute of playing time.
+
+Each metric is reported for the whole game and per phase: `--phases 0,20,60` splits every round
+by seconds since its start into 0-20 and 20-60 (keys `kills_per_min@0-20`, ...), and the rounds
+are split into the first and the later ones (`@round1`, `@later`). A row also carries each
+round's layout fingerprint (planets and spawns) for the pairing check in analyze.py.
+
+    python3 metrics.py runs/pilot --phases 0,20,60 > pilot.jsonl
+"""
+import argparse
+import hashlib
+import json
+import sqlite3
+import statistics as st
+import sys
+from pathlib import Path
+
+
+def referee(path):
+    rows = []
+    for line in open(path, errors="replace"):
+        if line.startswith("REFEREE\t"):
+            parts = line.rstrip("\n").split("\t")
+            rows.append((parts[1], dict(p.split("=", 1) for p in parts[2:] if "=" in p)))
+    return rows
+
+
+def capture(path):
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    own = {json.loads(e)["event"]["player_id"]
+           for (e,) in db.execute("select event_json from events where event_type='own_id'")}
+    if len(own) != 1:
+        raise ValueError(f"{path}: own ids {own}")
+    own = own.pop()
+    begins, fins = [], []
+    for ts, kind, e in db.execute("select timestamp_unix_ms, event_type, event_json from events "
+                                  "where event_type in ('shot_begin', 'shot_fin')"):
+        ev = json.loads(e)["event"]
+        if ev["player_id"] != own:
+            continue
+        if kind == "shot_begin":
+            begins.append((ts, ev["velocity"]))
+        else:
+            ticks = len(ev["points"]) - 1
+            fins.append((ts - ticks * 1000 / 60, ticks))  # the server records one point a step
+    lateness = []
+    has_firing = False
+    for ts, data in db.execute("select timestamp_unix_ms, data_json from diagnostics "
+                               "where kind='shot_fired'"):
+        has_firing = True
+        rec = json.loads(data).get("record") or {}
+        if rec.get("lateness_ticks") is not None and (rec.get("plan") or {}).get("energy_limited"):
+            lateness.append((ts, rec["lateness_ticks"]))
+    return own, begins, fins, lateness, has_firing
+
+
+def game_row(game_dir, bounds):
+    meta = json.loads((game_dir / "game.json").read_text())
+    rows = referee(game_dir / "server.log")
+    rounds = meta["rounds"]
+    start = {int(f["round"]): int(f["wall_ms"]) for k, f in rows if k == "round_start"}
+    end = {int(f["round"]): int(f["wall_ms"]) for k, f in rows if k == "round_end"}
+    played = [r for r in range(1, rounds + 1) if r in start and r in end]
+    if len(played) != rounds:
+        raise ValueError(f"{game_dir}: rounds {sorted(end)}")
+    focal = [int(f["slot"]) for k, f in rows if k == "name" and f["name"] == "Einstein"][-1]
+    own, begins, fins, lateness, has_firing = capture(game_dir / "einstein.sqlite3")
+    if own != focal:
+        raise ValueError(f"{game_dir}: capture own id {own}, server slot {focal}")
+    roundtime = (end[1] - start[1]) / 1000
+
+    def place(ts):
+        """(round, seconds into it) of a capture time, or None outside play."""
+        for r in played:
+            if start[r] <= ts <= end[r]:
+                return r, (ts - start[r]) / 1000
+        return None
+
+    kills, deaths = [], []
+    for k, f in rows:
+        if k != "kill" or int(f["round"]) not in played:
+            continue
+        at = (int(f["round"]), int(f["step"]) / 60)
+        if int(f["killer"]) == focal and int(f["victim"]) != focal:
+            kills.append((at, int(f["points"])))
+        if int(f["victim"]) == focal:
+            deaths.append(at)
+    shots = [(place(ts), v) for ts, v in begins]
+    flights = [(place(ts), t) for ts, t in fins]
+    late = [(place(ts), x) for ts, x in lateness]
+
+    windows = {"": (lambda at: True, len(played) * roundtime)}
+    for lo, hi in zip(bounds, bounds[1:]):
+        windows[f"@{lo:g}-{hi:g}"] = (lambda at, lo=lo, hi=hi: lo <= at[1] < hi,
+                                      len(played) * (min(hi, roundtime) - lo))
+    windows["@round1"] = (lambda at: at[0] == 1, roundtime)
+    windows["@later"] = (lambda at: at[0] > 1, (len(played) - 1) * roundtime)
+
+    out = {"arm": meta["arm"], "rev": meta["rev"], "world": str(meta["seed"]), "rep": 0,
+           "game": game_dir.name, "rounds": len(played), "roundtime_s": roundtime,
+           "focal_cpu_s": meta.get("focal_cpu_s"), "load_start": meta["load_start"],
+           "load_end": meta["load_end"],
+           "layout": {str(r): layout(rows, r) for r in played}}
+    for suffix, (inside, seconds) in windows.items():
+        if seconds <= 0:  # e.g. no later rounds in a one-round game
+            continue
+        minutes = seconds / 60
+        k = [p for at, p in kills if inside(at)]
+        s = [v for at, v in shots if at and inside(at)]
+        fl = [t for at, t in flights if at and inside(at)]
+        lt = [x for at, x in late if at and inside(at)]
+        out[f"kills_per_min{suffix}"] = len(k) / minutes
+        out[f"points_per_min{suffix}"] = sum(k) / minutes
+        out[f"deaths_per_min{suffix}"] = sum(1 for at in deaths if inside(at)) / minutes
+        out[f"shots_per_min{suffix}"] = len(s) / minutes
+        out[f"hits_per_shot{suffix}"] = len(k) / len(s) if s else None
+        out[f"energy_per_shot{suffix}"] = st.fmean(s) if s else None
+        out[f"flight_ticks{suffix}"] = st.fmean(fl) if fl else None
+        out[f"late_ticks{suffix}"] = st.fmean(lt) if lt else None
+        out[f"late_share{suffix}"] = sum(x >= 1 for x in lt) / len(lt) if lt else None
+        out[f"energy_limited_shots{suffix}"] = len(lt) if has_firing else None
+    return out
+
+
+def layout(rows, r):
+    planets = sorted((f["x"], f["y"], f["radius"]) for k, f in rows
+                     if k == "planet" and int(f["round"]) == r)
+    spawns = {f["slot"]: (f["x"], f["y"]) for k, f in rows if k == "spawn" and int(f["round"]) == r}
+    return {"planets": hashlib.sha1(repr(planets).encode()).hexdigest()[:12],
+            "spawns": hashlib.sha1(repr(sorted(spawns.items())).encode()).hexdigest()[:12],
+            "spawn_slots": spawns}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("runs", nargs="+", help="pairs.py output directories")
+    ap.add_argument("--phases", default="0,20,60", help="phase bounds in seconds into a round")
+    args = ap.parse_args()
+    bounds = [float(x) for x in args.phases.split(",")]
+    for run in args.runs:
+        for game_dir in sorted(Path(run).glob("p*-*")):
+            if not (game_dir / "game.json").exists():  # still running
+                continue
+            meta = json.loads((game_dir / "game.json").read_text())
+            if not meta.get("ok"):
+                print(f"skipping {game_dir}: {meta.get('error')}", file=sys.stderr)
+                continue
+            print(json.dumps(game_row(game_dir, bounds)))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,55 @@
+diff --git a/config.h b/config.h
+index 66d6082..6131430 100644
+--- a/config.h
++++ b/config.h
+@@ -37,6 +37,7 @@ typedef struct
+    int boardTime;
+    int startPause;
+    unsigned int seed;
++   int seedGiven;
+    char* port;
+ } Config;
+ 
+diff --git a/main.c b/main.c
+index 4bbffe3..a6d033d 100644
+--- a/main.c
++++ b/main.c
+@@ -48,6 +48,7 @@ int main(int argc, char** argv)
+    int steps;
+ 
+    config(&argc, argv);
++   conf.seedGiven = conf.seed != 0;
+    if(!conf.seed)
+    {
+       conf.seed = time(0);
+diff --git a/simulation.c b/simulation.c
+index ace7c15..f07d224 100644
+--- a/simulation.c
++++ b/simulation.c
+@@ -716,12 +716,26 @@ void clearTraces(int p)
+ void reinitialize(void)
+ {
+    int pl;
++   /* Harness: with an explicit seed, every round draws its planets and spawns from its own
++      stream, so paired games share each round's layout however play went before. */
++   if(conf.seedGiven)
++   {
++      srand(conf.seed + 1000003u * (unsigned int)(roundNumber + 1));
++      /* Last round's positions would reject spawn draws differently in each game. */
++      for(pl = 0; pl < conf.maxPlayers; ++pl)
++      {
++         player[pl].position.x = -1e9;
++         player[pl].position.y = -1e9;
++      }
++   }
+    initPlanets();
+    for(pl = 0; pl < conf.maxPlayers; ++pl)
+    {
+       if(player[pl].active)
+       {
+          initPlayer(pl, 1);
++         printf("REFEREE\tspawn\tround=%d\tslot=%d\tx=%.3f\ty=%.3f\n", roundNumber + 1, pl,
++                player[pl].position.x, player[pl].position.y);
+          allSendPlayerPos(pl);
+          sendPlanets(pl);
+       }

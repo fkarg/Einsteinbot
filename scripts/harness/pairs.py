@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Paired NewtonWars games on the compute host (see docs/usage.md, "Paired games on jolly").
+
+A pair is one game per arm on the same fresh server seed, played at the same time on two
+servers. Each game: a headless server (Xvfb) on its own port, the focal Einsteinbot `Einstein`
+and the `--opponents`, all on loopback. Opponent kinds: `sample` (NewtonWars sample bot
+nwbot.py, Sample1..), `newton` (Savo2610/newton-bot reconstructing planets itself, NewtonBot1..)
+and `einstein` (Einsteinbot of the `--opponent` build: Bohr, Curie, Planck). The focal bot takes
+slot 0, or with `--random-seat` a slot drawn per pair (the same in both games). The Einsteinbots
+and newton-bots of a game share that game's block of `--cores` (both size their thread pools
+from the affinity mask). The server (patched with nw-reseed.patch) draws every round's planets
+and spawns from the seed, so both games of a pair start each round on the same layout; play then
+diverges. A game is `--rounds` full rounds; then the bots are stopped (SIGINT first).
+
+Writes OUT/pNNN-ARM/ (server.log, captures and logs, einstein.* for the focal bot, game.json)
+and OUT/load.jsonl (1-minute load average every 10 s).
+
+    python3 pairs.py --arm new --arm old --pairs 10 --concurrent 3 --out runs/pilot
+    python3 pairs.py --arm new --arm old --opponents newton,newton,einstein --random-seat \
+        --cores-per-game 5 --concurrent 2 --cores 0-19 --pairs 10 --out runs/pilot-newton
+"""
+import argparse
+import json
+import os
+import queue
+import random
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("HARNESS_ROOT", "/tmp/einstein-harness"))
+SERVER_DIR = ROOT / "server"
+FOCAL = "Einstein"
+NAMES = {"sample": ["Sample1", "Sample2", "Sample3"], "newton": ["NewtonBot1", "NewtonBot2", "NewtonBot3"],
+         "einstein": ["Bohr", "Curie", "Planck"]}  # names never reach other bots on the wire
+NEWTON_BOT = ROOT / "bots" / "newton-bot"
+
+
+def loadavg():
+    return float(Path("/proc/loadavg").read_text().split()[0])
+
+
+def cpu_seconds(pid):
+    """User plus system CPU time of a live process, or None."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (FileNotFoundError, IndexError, ProcessLookupError):
+        return None
+
+
+def count(path, prefix):
+    try:
+        with open(path, "rb") as f:
+            return sum(1 for line in f if line.startswith(prefix))
+    except FileNotFoundError:
+        return 0
+
+
+def wait_for(path, prefix, timeout, proc=None):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if count(path, prefix):
+            return True
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def stop(procs, sig, grace):
+    for p in procs:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                pass
+    deadline = time.time() + grace
+    for p in procs:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
+    """One game: `arm` as the focal bot in slot `seat`, the opponents in the other slots."""
+    game_dir.mkdir(parents=True, exist_ok=True)
+    server_argv = ["./nw", "fullscreen", "0", "port", str(port), "seed", str(seed),
+                   "rate", args.rate, "roundtime", str(args.roundtime),
+                   "boardtime", str(args.boardtime), "startpause", str(args.startpause),
+                   "planets", "24"]
+    opponent_rev = (ROOT / "bin" / f"{args.opponent}.rev").read_text().strip() \
+        if "einstein" in args.opponents else None
+    meta = {"arm": arm, "rev": (ROOT / "bin" / f"{arm}.rev").read_text().strip(), "seed": seed,
+            "opponents": args.opponents, "opponent_rev": opponent_rev, "seat": seat, "port": port,
+            "cores": cores, "rounds": args.rounds, "server_argv": server_argv,
+            "load_start": loadavg(), "started_unix_ms": int(time.time() * 1000)}
+    server_log = game_dir / "server.log"
+    env = dict(os.environ, LP_NUM_THREADS="1")
+    pin = ["taskset", "-c", ",".join(map(str, cores))]
+
+    def einsteinbot(binary, name):
+        # Every Einsteinbot of the game shares the game's cores; it sizes its thread pools from
+        # the affinity mask, so this also caps its threads.
+        return pin + [str(ROOT / "bin" / binary), "--host", "127.0.0.1", "--port", str(port),
+                      "--name", name, "--no-tui", "--db-path", str(game_dir / f"{name.lower()}.sqlite3")]
+
+    def newton_bot(name, http_port):
+        config = game_dir / f"{name.lower()}.nb.json"
+        config.write_text(json.dumps({
+            "autoNetwork": False, "useServerPlanets": False, "energyRate": float(args.rate),
+            "energyLimit": 200.01, "roundTime": args.roundtime, "boardTime": args.boardtime}))
+        return pin + ["node", str(NEWTON_BOT / "src" / "server.js"), "--connect", "--host=127.0.0.1",
+                      f"--port={port}", f"--name={name}", f"--http={http_port}", f"--config={config}"]
+
+    # (name, argv, cwd, heavy): heavy bots are pinned, logged and stopped with SIGINT first.
+    entrants = []
+    seen = {kind: 0 for kind in NAMES}
+    for kind in args.opponents:
+        name = NAMES[kind][seen[kind]]
+        seen[kind] += 1
+        if kind == "sample":
+            entrants.append((name, ["python3", "-I", str(ROOT / "bots" / "nwbot.py"), "127.0.0.1",
+                                    str(port), name, str(seed * 10 + len(entrants) + 1)], game_dir, False))
+        elif kind == "newton":
+            entrants.append((name, newton_bot(name, http_base + len(entrants)), NEWTON_BOT, True))
+        else:
+            entrants.append((name, einsteinbot(args.opponent, name), game_dir, True))
+    entrants.insert(seat, (FOCAL, einsteinbot(arm, FOCAL), game_dir, True))
+    meta["entrants"] = [{"slot": k, "name": n, "argv": a} for k, (n, a, _, _) in enumerate(entrants)]
+    infra, bots, heavy = [], [], []
+    try:
+        infra.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "640x480x24"],
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=open(game_dir / "xvfb.log", "w"),
+                                      start_new_session=True))
+        time.sleep(1.0)
+        server = subprocess.Popen(server_argv, cwd=SERVER_DIR, stdout=open(server_log, "w"),
+                                  stderr=subprocess.STDOUT, env=dict(env, DISPLAY=display),
+                                  start_new_session=True)
+        infra.insert(0, server)
+        if not wait_for(server_log, b"REFEREE\tstart", 10, server):
+            raise RuntimeError(f"server on port {port} did not start, see {server_log}")
+        time.sleep(0.5)
+        # Join order fixes the slots: each entrant waits for the previous one to join.
+        for k, (name, argv, cwd, is_heavy) in enumerate(entrants):
+            out = open(game_dir / f"{name.lower()}.log", "w") if is_heavy else subprocess.DEVNULL
+            err = subprocess.STDOUT if is_heavy else open(game_dir / f"{name.lower()}.err", "w")
+            proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err, env=env,
+                                    start_new_session=True)
+            bots.append(proc)
+            if is_heavy:
+                heavy.append((name, proc))
+            if not wait_for(server_log, f"REFEREE\tjoin\tslot={k}\t".encode(), 10, proc):
+                raise RuntimeError(f"{name} did not join as slot {k}")
+        meta["joined_unix_ms"] = int(time.time() * 1000)
+        if count(server_log, b"REFEREE\tround_start"):
+            raise RuntimeError("a round started before every bot joined; raise --startpause")
+        deadline = time.time() + args.startpause + args.rounds * (args.roundtime + args.boardtime) + 60
+        while count(server_log, b"REFEREE\tround_end") < args.rounds:
+            if server.poll() is not None:
+                raise RuntimeError(f"server exited with {server.returncode}")
+            for name, proc in heavy:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{name} exited with {proc.returncode}")
+            if time.time() > deadline:
+                raise RuntimeError("rounds did not finish in time")
+            time.sleep(0.5)
+        meta["cpu_s"] = {name: cpu_seconds(proc.pid) for name, proc in heavy}
+        meta["focal_cpu_s"] = meta["cpu_s"][FOCAL]
+        meta["ok"] = True
+    except Exception as error:
+        meta["ok"] = False
+        meta["error"] = repr(error)
+        print(f"[{game_dir.name}] FAILED: {error!r}", flush=True)
+    finally:
+        meta["ended_unix_ms"] = int(time.time() * 1000)
+        meta["load_end"] = loadavg()
+        meta["exit_before_stop"] = {name: proc.poll() for name, proc in heavy}
+        stop([proc for _, proc in heavy], signal.SIGINT, 20)
+        stop(bots, signal.SIGKILL, 5)
+        stop(infra, signal.SIGTERM, 5)
+        stop(infra, signal.SIGKILL, 2)
+        (game_dir / "game.json").write_text(json.dumps(meta, indent=1))
+    return meta
+
+
+def run_pair(args, pair, slot):
+    seed = args.seed_base + pair
+    rng = random.Random(seed)
+    arms = list(args.arm)
+    rng.shuffle(arms)  # start order within the pair
+    seat = rng.randrange(4) if args.random_seat else 0  # the focal slot, the same in both games
+    k = args.cores_per_game
+    results = {}
+    threads = []
+    for g, arm in enumerate(arms):
+        index = 2 * slot + g
+        cores = args.cores[index * k:(index + 1) * k]
+        game_dir = Path(args.out) / f"p{pair:03d}-{arm}"
+
+        def play(arm=arm, game_dir=game_dir, index=index, cores=cores):
+            results[arm] = run_game(args, game_dir, arm, seed, args.base_port + index,
+                                    f":{args.display_base + index}", cores, seat,
+                                    args.http_base + 10 * index)
+        threads.append(threading.Thread(target=play))
+        threads[-1].start()
+        time.sleep(0.2)
+    for t in threads:
+        t.join()
+    status = " ".join(f"{a}:{'ok' if results[a]['ok'] else 'FAILED'}" for a in arms)
+    print(f"[pair {pair} seed {seed} seat {seat}] {status} load {results[arms[0]]['load_end']:.1f}", flush=True)
+
+
+def parse_cores(text):
+    out = []
+    for part in text.split(","):
+        lo, _, hi = part.partition("-")
+        out.extend(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arm", action="append", required=True, help="binary name under ROOT/bin (twice)")
+    ap.add_argument("--pairs", type=int, required=True)
+    ap.add_argument("--first-pair", type=int, default=0)
+    ap.add_argument("--concurrent", type=int, default=3, help="pairs played at the same time")
+    ap.add_argument("--opponents", type=lambda t: t.split(","), default=["sample"] * 3,
+                    help="comma-separated opponent kinds in join order: sample, newton, einstein "
+                         "(default sample,sample,sample)")
+    ap.add_argument("--opponent", default="old", help="binary under ROOT/bin for einstein opponents")
+    ap.add_argument("--random-seat", action="store_true",
+                    help="draw the focal slot per pair (default: slot 0)")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--roundtime", type=int, default=60)
+    ap.add_argument("--boardtime", type=int, default=7)
+    ap.add_argument("--startpause", type=int, default=8)
+    ap.add_argument("--rate", default="4")
+    ap.add_argument("--cores", type=parse_cores, default=parse_cores("0-17"),
+                    help="cores for the Einsteinbots, one block per game, e.g. 0-17")
+    ap.add_argument("--cores-per-game", type=int, default=3)
+    ap.add_argument("--seed-base", type=int, default=6000)
+    ap.add_argument("--base-port", type=int, default=3700)
+    ap.add_argument("--display-base", type=int, default=170)
+    ap.add_argument("--http-base", type=int, default=8700, help="newton-bot panels")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    if len(args.arm) != 2:
+        sys.exit("give exactly two --arm")
+    if len(args.opponents) != 3 or not set(args.opponents) <= set(NAMES):
+        sys.exit(f"--opponents needs three of {sorted(NAMES)}")
+    if 2 * args.concurrent * args.cores_per_game > len(args.cores):
+        sys.exit("not enough --cores for --concurrent pairs")
+    args.out = str(Path(args.out).resolve())
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    (Path(args.out) / f"run-{int(time.time())}.json").write_text(json.dumps(vars(args), indent=1))
+
+    done = threading.Event()
+
+    def sample_load():
+        with open(Path(args.out) / "load.jsonl", "a") as f:
+            while not done.is_set():
+                f.write(json.dumps({"unix_ms": int(time.time() * 1000), "load1": loadavg()}) + "\n")
+                f.flush()
+                done.wait(10)
+    threading.Thread(target=sample_load, daemon=True).start()
+
+    pairs = queue.Queue()
+    for p in range(args.first_pair, args.first_pair + args.pairs):
+        pairs.put(p)
+
+    def worker(slot):
+        while True:
+            try:
+                p = pairs.get_nowait()
+            except queue.Empty:
+                return
+            run_pair(args, p, slot)
+
+    workers = [threading.Thread(target=worker, args=(s,)) for s in range(args.concurrent)]
+    for w in workers:
+        w.start()
+        time.sleep(1.0)
+    for w in workers:
+        w.join()
+    done.set()
+
+
+if __name__ == "__main__":
+    main()
