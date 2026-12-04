@@ -113,7 +113,7 @@ fn replay(capture: i64, bot: &str, events: &[Ev], anchor_every: usize) -> serde_
                 if *velocity == 3.0 && angle.fract() != 0.0 {
                     firing.own_death(now);
                 } else {
-                    firing.own_shot_begin(now, *velocity);
+                    firing.own_shot_begin(now, *velocity, *angle);
                 }
             }
             ServerEvent::OwnEnergy { energy, .. } => {

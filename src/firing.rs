@@ -411,6 +411,9 @@ pub struct FirePlan {
     pub per_step: Option<f64>,
     pub clock_pinned: bool,
     pub period_ms: f64,
+    /// Before the step period is measured the clock may run at the wrong speed: the shot is
+    /// sent only once a reply shows it affordable (polled for from the predicted send time).
+    pub awaits_reply: bool,
 }
 
 /// One own shot fired, for the `shot_fired` diagnostic.
@@ -445,7 +448,8 @@ pub struct ReplyRecord {
 pub struct Held<T> {
     pub payload: T,
     velocity: f64,
-    received: Instant,
+    /// When the search result arrived.
+    pub received: Instant,
     max_age: Duration,
     refreshing: bool,
 }
@@ -453,8 +457,16 @@ pub struct Held<T> {
 #[derive(Clone, Copy, Debug)]
 struct Armed {
     plan: FirePlan,
+    angle_degrees: f64,
     sent_at: Instant,
     stale: bool,
+}
+
+impl Armed {
+    /// The `ShotBegin` of this shot (the server echoes the sent controls).
+    fn launched(&self, velocity: f64, angle_degrees: f64) -> bool {
+        self.plan.velocity == velocity && (self.angle_degrees - angle_degrees).abs() < 1e-6
+    }
 }
 
 enum Phase<T> {
@@ -518,6 +530,8 @@ pub struct FiringController<T> {
     lead_ticks: i64,
     /// Server steps per second measured from shot lengths, when known (`BotState::step_rate`).
     step_rate_hint: Option<f64>,
+    /// Steps per second implied by the reply pair that confirmed the learned rate.
+    learned_step_rate: Option<f64>,
     /// An armed shot that went stale while its re-aim replacement is held.
     stale_armed: Option<Armed>,
 }
@@ -545,6 +559,7 @@ impl<T> FiringController<T> {
             tight: false,
             lead_ticks: lead_ticks.clamp(0, MAX_ARM_LEAD_TICKS),
             step_rate_hint: None,
+            learned_step_rate: None,
             stale_armed: None,
         }
     }
@@ -561,13 +576,9 @@ impl<T> FiringController<T> {
         matches!(self.phase, Phase::Held(_))
     }
 
-    pub fn armed(&self) -> bool {
+    #[cfg(test)]
+    fn armed(&self) -> bool {
         matches!(self.phase, Phase::Armed(_))
-    }
-
-    /// Energy for the next server step, `None` before the first reply.
-    pub fn energy_now(&self, now: Instant) -> Option<f64> {
-        self.ledger.energy_at(self.clock.next_step(now)?)
     }
 
     fn request(&mut self, now: Instant, immediate: bool, trigger: Trigger) {
@@ -593,6 +604,10 @@ impl<T> FiringController<T> {
         let next = self.clock.next_step(now)?;
         let affordable = self.ledger.first_affordable(velocity, next)?;
         let send_at = self.clock.time_of(affordable - self.lead_ticks)?;
+        // The last reply's energy (minus shots since) is a lower bound whatever the clock says.
+        let confirmed = self.ledger.anchor.is_some_and(|anchor| {
+            anchor.energy - self.ledger.shots.iter().map(|shot| shot.1).sum::<f64>() >= velocity
+        });
         let plan = FirePlan {
             velocity,
             affordable_step: affordable,
@@ -603,6 +618,7 @@ impl<T> FiringController<T> {
             per_step: self.ledger.per_step,
             clock_pinned: self.clock.pinned,
             period_ms: self.clock.period_ms,
+            awaits_reply: !self.clock.measured && !confirmed,
         };
         Some((send_at, plan))
     }
@@ -652,7 +668,8 @@ impl<T> FiringController<T> {
             return None;
         };
         let send_at = self.held_send_at(now)?;
-        (!held.refreshing && send_at.saturating_duration_since(held.received) > held.max_age)
+        (!held.refreshing
+            && send_at.max(now).saturating_duration_since(held.received) > held.max_age)
             .then(|| send_at.checked_sub(SEARCH_LEAD).unwrap_or(send_at))
     }
 
@@ -718,7 +735,10 @@ impl<T> FiringController<T> {
                     }
                     if let Some((send_at, plan)) = self.plan(velocity, now)
                         && send_at <= now
+                        && !plan.awaits_reply
                     {
+                        // Its own ShotBegin may still arrive before the replacement is read.
+                        self.stale_armed = Some(armed);
                         return SearchAction::Replace(payload, plan);
                     }
                     // Hold the replacement: sent on its own schedule (never early), it replaces
@@ -757,7 +777,8 @@ impl<T> FiringController<T> {
         };
         let (send_at, plan) = self.plan(held.velocity, now)?;
         if now < send_at
-            || (held.refreshing && now.saturating_duration_since(held.received) > held.max_age)
+            || plan.awaits_reply
+            || now.saturating_duration_since(held.received) > held.max_age
         {
             return None;
         }
@@ -767,10 +788,10 @@ impl<T> FiringController<T> {
         Some((held, plan))
     }
 
-    pub fn sent(&mut self, now: Instant, plan: FirePlan) {
-        self.stale_armed = None;
+    pub fn sent(&mut self, now: Instant, plan: FirePlan, angle_degrees: f64) {
         self.phase = Phase::Armed(Armed {
             plan,
+            angle_degrees,
             sent_at: now,
             stale: false,
         });
@@ -804,14 +825,19 @@ impl<T> FiringController<T> {
                 if energy >= ENERGY_LIMIT - per_step {
                     return None;
                 }
+                // Regeneration clipped at the cap breaks counting steps back from energy.
+                let elapsed = clock_step.map_or(i64::MAX / 4, |clock| clock - anchor.step + 5);
+                if anchor.energy + elapsed as f64 * per_step >= ENERGY_LIMIT {
+                    return None;
+                }
                 let spent: f64 = self.ledger.shots.iter().map(|shot| shot.1).sum();
                 let step =
                     anchor.step + ((energy - anchor.energy + spent) / per_step).round() as i64;
-                // Before the period is measured the clock may run at the wrong speed.
-                let plausible = !self.clock.measured
-                    || clock_step.is_none_or(|clock| {
-                        (step - clock).abs() <= 3.max((step - anchor.step).abs() / 20)
-                    });
+                // Before the period is measured the clock may run up to a third off.
+                let divisor = if self.clock.measured { 20 } else { 3 };
+                let plausible = clock_step.is_none_or(|clock| {
+                    (step - clock).abs() <= 3.max((step - anchor.step).abs() / divisor)
+                });
                 (step >= anchor.step && plausible).then_some(step)
             });
         let had_rate = self.ledger.per_step.is_some();
@@ -884,6 +910,7 @@ impl<T> FiringController<T> {
         if let Some(&(rate, steps)) = chosen {
             self.ledger.per_step = Some(rate / 60.0);
             self.rate_learning = None;
+            self.learned_step_rate = Some(steps as f64 * 1000.0 / elapsed);
             return Some(last.step + steps);
         }
         self.rate_learning = candidates.first().map(|&(rate, _)| rate);
@@ -891,8 +918,17 @@ impl<T> FiringController<T> {
     }
 
     /// Server steps per second measured from shot lengths.
+    /// A learned rate whose implied step rate disagrees with it by more than 15% is learned
+    /// again (energy alone also fits the rate scaled with the step count).
     pub fn set_step_rate_hint(&mut self, steps_per_second: Option<f64>) {
         self.step_rate_hint = steps_per_second;
+        if let (Some(hint), Some(learned)) = (steps_per_second, self.learned_step_rate)
+            && (learned / hint - 1.0).abs() > 0.15
+        {
+            self.ledger.per_step = None;
+            self.rate_learning = None;
+            self.learned_step_rate = None;
+        }
     }
 
     fn disturb(&mut self) {
@@ -902,13 +938,25 @@ impl<T> FiringController<T> {
     }
 
     /// Our own non-debris `ShotBegin` arrived.
-    pub fn own_shot_begin(&mut self, now: Instant, velocity: f64) -> ShotRecord {
+    pub fn own_shot_begin(
+        &mut self,
+        now: Instant,
+        velocity: f64,
+        angle_degrees: f64,
+    ) -> ShotRecord {
         let observed = self.clock.sent_step(now).unwrap_or(0);
+        let stale_original = self
+            .stale_armed
+            .filter(|armed| armed.launched(velocity, angle_degrees));
         let armed = match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Armed(armed) if armed.plan.velocity == velocity => Some(armed),
-            _ => self
-                .stale_armed
-                .filter(|armed| armed.plan.velocity == velocity),
+            Phase::Armed(armed) if armed.launched(velocity, angle_degrees) => Some(armed),
+            // The stale original fired before its replacement was read: the replacement stays
+            // pending on the server and fires once affordable again.
+            Phase::Armed(replacement) if stale_original.is_some() => {
+                self.phase = Phase::Armed(replacement);
+                stale_original
+            }
+            _ => stale_original,
         };
         self.stale_armed = None;
         let lateness = armed.map(|armed| observed - armed.plan.affordable_step);
@@ -932,7 +980,16 @@ impl<T> FiringController<T> {
         if let Some(last) = &mut self.last_reply {
             last.spent += velocity;
         }
-        self.request(now, false, Trigger::OwnShot);
+        if let Phase::Armed(replacement) = self.phase {
+            if let Some((_, plan)) = self.plan(replacement.plan.velocity, now) {
+                self.phase = Phase::Armed(Armed {
+                    plan,
+                    ..replacement
+                });
+            }
+        } else {
+            self.request(now, false, Trigger::OwnShot);
+        }
         ShotRecord {
             velocity,
             fire_step: observed,
@@ -1000,7 +1057,11 @@ impl<T> FiringController<T> {
 
     /// One of our projectiles finished: a target it covered may be free again.
     pub fn own_projectile_finished(&mut self, now: Instant) {
-        if self.waited.is_some() {
+        if matches!(self.phase, Phase::Held(_)) {
+            // The held shot was searched with that projectile's race: search again.
+            self.phase = Phase::Idle;
+            self.request(now, true, Trigger::OwnProjectile);
+        } else if self.waited.is_some() {
             self.request(now, false, Trigger::OwnProjectile);
         }
     }
@@ -1030,21 +1091,28 @@ impl<T> FiringController<T> {
         let Some(last) = self.polls.last_sent else {
             return now;
         };
-        if let Some(outstanding) = self.polls.outstanding {
-            return (outstanding + POLL_REPLY_TIMEOUT).max(last + MIN_POLL_SPACING);
-        }
         let periodic = match (self.policy, self.tight) {
             (PollPolicy::Fixed, false) => return last + FIXED_POLL,
             (PollPolicy::Fixed, true) => return last + TIGHT_FIXED_POLL,
             (PollPolicy::Ledger, false) => PERIODIC_POLL,
             (PollPolicy::Ledger, true) => TIGHT_PERIODIC_POLL,
         };
+        if let Some(outstanding) = self.polls.outstanding {
+            return (outstanding + POLL_REPLY_TIMEOUT).max(last + MIN_POLL_SPACING);
+        }
         let mut due = last + periodic;
         if self.polls.asap {
             due = due.min(last + MIN_POLL_SPACING);
         }
         if self.ledger.per_step.is_none() {
             due = due.min(last + FAST_POLL);
+        }
+        if let Phase::Held(held) = &self.phase
+            && let Some((send_at, plan)) = self.plan(held.velocity, now)
+            && plan.awaits_reply
+        {
+            // An unmeasured clock: replies confirm the shot affordable, from the predicted time.
+            due = due.min(send_at.max(last + FAST_POLL));
         }
         if !self.clock.pinned
             && let Some(send_at) = self.held_send_at(now)
@@ -1125,6 +1193,8 @@ mod tests {
             firing.energy_reply(at(start, step), server_energy(20.0, per_step, step));
         }
         assert_eq!(firing.ledger.per_step, Some(per_step));
+        // As if a 300-step chain had measured the (unpinned) period already.
+        firing.clock.measured = true;
         firing
     }
 
@@ -1232,6 +1302,193 @@ mod tests {
     }
 
     #[test]
+    fn before_the_period_is_measured_a_slow_server_gets_no_early_shot() {
+        // 48 steps per second, rate 2: the rate is learned after four replies 12 steps apart,
+        // long before a 300-step chain measures the period.
+        let start = Instant::now();
+        let step_ms = 1000.0 / 48.0;
+        let per_step = 2.0 / 60.0;
+        let arrival = |step: i64| shifted(start, step as f64 * step_ms);
+        let mut firing = FiringController::<u32>::new(start, PollPolicy::Ledger, 2);
+        for step in [0, 12, 24, 36] {
+            firing.poll_sent(arrival(step));
+            firing.energy_reply(arrival(step), server_energy(20.0, per_step, step));
+        }
+        assert_eq!(firing.ledger.per_step, Some(per_step));
+        assert!(!firing.clock.measured);
+        let velocity = 23.0;
+        let affordable = (0..)
+            .find(|&n| server_energy(20.0, per_step, n) >= velocity)
+            .unwrap();
+        let now = arrival(37);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity,
+                max_age: Duration::from_secs(60),
+            },
+        );
+        // Drive the controller against the simulated server: a poll is answered at the next
+        // server step, a send is read in the step after it.
+        let mut t = now;
+        let input_step = loop {
+            assert!(t < arrival(affordable + 60), "never sent");
+            if firing.poll_due(t) {
+                firing.poll_sent(t);
+                let step = (signed_ms(t, start) / step_ms).floor() as i64 + 1;
+                firing.energy_reply(arrival(step), server_energy(20.0, per_step, step));
+                t = t.max(arrival(step));
+            }
+            if firing.take_due(t).is_some() {
+                break (signed_ms(t, start) / step_ms).floor() as i64 + 1;
+            }
+            t += Duration::from_millis(5);
+        };
+        assert!(
+            input_step >= affordable - 2,
+            "read in {input_step}, affordable {affordable}"
+        );
+    }
+
+    #[test]
+    fn a_capped_reply_followed_by_a_shot_is_charged_once() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let per_step = 4.0 / 60.0;
+        firing.energy_reply(at(start, 70), ENERGY_LIMIT);
+        firing.own_shot_begin(at(start, 72), 10.0, 0.0);
+        // Server: 200 (capped) through step 72's read, the shot, then one increment.
+        let after = ENERGY_LIMIT - 10.0 + per_step;
+        let record = firing.energy_reply(at(start, 73), after);
+        assert_eq!(record.step, 73);
+        assert_eq!(
+            firing.ledger.energy_at(80),
+            Some(server_energy(after, per_step, 7))
+        );
+    }
+
+    #[test]
+    fn a_rate_that_fits_the_wrong_step_rate_is_learned_again_from_shot_lengths() {
+        // 40 steps per second, rate 3: 0.5 energy per 250 ms also fits rate 2 at 60 per second.
+        let start = Instant::now();
+        let per_step = 3.0 / 60.0;
+        let mut firing = FiringController::<()>::new(start, PollPolicy::Ledger, 2);
+        let mut reply = |firing: &mut FiringController<()>, index: u64| {
+            let at = start + Duration::from_millis(250 * index);
+            firing.energy_reply(at, server_energy(20.0, per_step, 10 * index as i64));
+        };
+        for index in 0..3 {
+            reply(&mut firing, index);
+        }
+        assert_eq!(firing.ledger.per_step, Some(2.0 / 60.0));
+        firing.set_step_rate_hint(Some(40.0));
+        assert_eq!(firing.ledger.per_step, None);
+        for index in 3..6 {
+            reply(&mut firing, index);
+        }
+        assert_eq!(firing.ledger.per_step, Some(per_step));
+    }
+
+    #[test]
+    fn an_expired_held_shot_is_never_sent_without_its_refresh() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 40.0,
+                max_age: Duration::from_millis(150),
+            },
+        );
+        // The loop resumes after both the refresh time and the send time.
+        let late = firing.held_send_at(now).unwrap() + Duration::from_millis(1);
+        assert!(firing.take_due(late).is_none());
+        assert_eq!(
+            firing.search_request(late).unwrap().trigger,
+            Trigger::Refresh
+        );
+        // A discarded refresh does not release it either.
+        firing.search_started();
+        firing.search_finished(late, SearchOutcome::Discarded { immediate: true });
+        assert!(firing.take_due(late).is_none());
+    }
+
+    #[test]
+    fn the_stale_original_firing_keeps_its_pending_replacement_tracked() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 30.0,
+                max_age: Duration::from_secs(10),
+            },
+        );
+        let sent_at = firing.held_send_at(now).unwrap();
+        let (_, plan) = firing.take_due(sent_at).unwrap();
+        firing.sent(sent_at, plan, 10.0);
+        firing.roster_changed(sent_at);
+        firing.search_started();
+        let SearchAction::Replace(_, replacement) = firing.search_finished(
+            sent_at,
+            SearchOutcome::Shot {
+                payload: 2,
+                velocity: 30.0,
+                max_age: Duration::from_secs(10),
+            },
+        ) else {
+            panic!("an affordable re-aim replaces the stale shot");
+        };
+        firing.sent(sent_at, replacement, 20.0);
+        // The original fired before the replacement was read.
+        let original = firing.own_shot_begin(at(start, plan.affordable_step), 30.0, 10.0);
+        assert!(original.stale);
+        assert!(firing.armed());
+        let later = firing.own_shot_begin(at(start, plan.affordable_step + 460), 30.0, 20.0);
+        assert!(!later.stale);
+        assert!(!firing.armed());
+    }
+
+    #[test]
+    fn an_own_projectile_finishing_drops_a_held_shot_for_a_new_search() {
+        let start = Instant::now();
+        let mut firing = learned(start);
+        let now = at(start, 61);
+        firing.search_started();
+        firing.search_finished(
+            now,
+            SearchOutcome::Shot {
+                payload: 1,
+                velocity: 30.0,
+                max_age: Duration::from_secs(10),
+            },
+        );
+        firing.own_projectile_finished(now);
+        assert!(!firing.holding());
+        let request = firing.search_request(now).unwrap();
+        assert!(request.immediate);
+        assert_eq!(request.trigger, Trigger::OwnProjectile);
+    }
+
+    #[test]
+    fn passive_sessions_keep_the_fixed_cadence_without_replies() {
+        let start = Instant::now();
+        let mut fixed = FiringController::<()>::new(start, PollPolicy::Fixed, 2);
+        fixed.set_budget_tight(true);
+        fixed.poll_sent(start);
+        assert!(!fixed.poll_due(start + Duration::from_millis(1500)));
+        assert!(fixed.poll_due(start + TIGHT_FIXED_POLL));
+    }
+
+    #[test]
     fn a_shot_reported_after_a_reply_is_charged_from_that_reply_on() {
         let per_step = 4.0 / 60.0;
         let mut ledger = EnergyLedger {
@@ -1305,9 +1562,10 @@ mod tests {
         assert_eq!(plan.affordable_step, affordable);
         assert_eq!(plan.send_step, affordable - 2);
         assert!(plan.energy_limited);
-        firing.sent(send_at, plan);
+        firing.sent(send_at, plan, 0.0);
         // The shot begins on the planned step: lateness 0, and the clock re-anchors there.
-        let record = firing.own_shot_begin(at(start, affordable) + Duration::from_millis(3), 30.0);
+        let record =
+            firing.own_shot_begin(at(start, affordable) + Duration::from_millis(3), 30.0, 0.0);
         assert_eq!(record.lateness_ticks, Some(0));
         assert_eq!(record.plan.unwrap().affordable_step, affordable);
         assert!(!firing.armed());
@@ -1339,8 +1597,8 @@ mod tests {
         let (_, plan) = firing.take_due(now).unwrap();
         assert!(!plan.energy_limited);
         assert_eq!(plan.affordable_step, 61);
-        firing.sent(now, plan);
-        let record = firing.own_shot_begin(at(start, 64), 10.0);
+        firing.sent(now, plan, 0.0);
+        let record = firing.own_shot_begin(at(start, 64), 10.0, 0.0);
         assert_eq!(record.lateness_ticks, Some(3));
     }
 
@@ -1359,7 +1617,7 @@ mod tests {
             },
         );
         let (_, plan) = firing.take_due(firing.held_send_at(now).unwrap()).unwrap();
-        firing.sent(now, plan);
+        firing.sent(now, plan, 0.0);
         firing.own_death(at(start, 100));
         assert!(!firing.armed());
         assert!(!firing.ledger.exact());
@@ -1485,7 +1743,7 @@ mod tests {
         finish(&mut firing, 2, 30.0);
         let sent_at = firing.held_send_at(now).unwrap();
         let (_, plan) = firing.take_due(sent_at).unwrap();
-        firing.sent(sent_at, plan);
+        firing.sent(sent_at, plan, 0.0);
         firing.roster_changed(sent_at);
         let request = firing.search_request(sent_at).unwrap();
         assert_eq!(request.trigger, Trigger::Reaim);
@@ -1494,7 +1752,7 @@ mod tests {
             SearchAction::Replace(3, _)
         ));
         assert!(matches!(finish(&mut firing, 4, 45.0), SearchAction::None));
-        let record = firing.own_shot_begin(at(start, plan.affordable_step), 30.0);
+        let record = firing.own_shot_begin(at(start, plan.affordable_step), 30.0, 0.0);
         assert!(record.stale);
     }
 

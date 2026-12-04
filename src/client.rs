@@ -455,13 +455,7 @@ fn run_session(
         },
         lead_ticks,
     );
-    let now = Instant::now();
-    if firing.poll_due(now)
-        && let Some(poll) = planner.energy_poll(now)
-    {
-        send_command(stream, &event_log, name, poll)?;
-        firing.poll_sent(now);
-    }
+    poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
     let mut buffer = [0u8; 4096];
     let mut last_map_event = Instant::now();
     let mut full_search_next = false;
@@ -635,7 +629,7 @@ fn run_session(
                             && own_launch
                             && !own_death
                         {
-                            let record = firing.own_shot_begin(received_at, *velocity);
+                            let record = firing.own_shot_begin(received_at, *velocity, *angle);
                             if let Some(log) = lock_event_log(&event_log)? {
                                 log.diagnostic(
                                     now_ms,
@@ -807,7 +801,6 @@ fn run_session(
         if let Some(aim) = &mut aim {
             if let Some(mut result) = aim.try_result()? {
                 let now = Instant::now();
-                result.received_at = Some(now);
                 let prepared_rejection = result.verified.as_ref().and_then(|verified| {
                     if prepared_state_changed(&result.job, map_feed, local_boundary.as_deref()) {
                         return Some("prepared_state_changed");
@@ -818,11 +811,6 @@ fn run_session(
                     bot_state.set_energy_outlook(result.job.outlook);
                     result.outcome = verified.choose(&bot_state, energy, now_ms);
                     bot_state.set_energy_outlook(None);
-                    if let Some(shot) = result.outcome.choice
-                        && let Some(reason) = verified.fire_time_change(shot, &bot_state)
-                    {
-                        return Some(reason);
-                    }
                     (result.outcome.choice.is_none()
                         && result.outcome.wait_reason != Some(WaitReason::OwnHitPending))
                     .then_some("prepared_no_safe_hit")
@@ -851,8 +839,8 @@ fn run_session(
                     result.verified.as_ref().map(|_| now.elapsed().as_micros());
                 if let Some(reason) = rejection {
                     // A rejected prepared result is retried once via ordinary search at once.
-                    let retry = prepared_rejection == Some(reason);
-                    full_search_next |= retry;
+                    full_search_next |=
+                        result.verified.is_some() && !matches!(reason, "board" | "cancelled");
                     record_discard(&event_log, name, now_ms, &result, reason, None)?;
                     firing.search_finished(
                         now,
@@ -877,7 +865,8 @@ fn run_session(
                         firing.search_finished(now, outcome)
                     {
                         // Re-aim: the armed shot went stale before firing; this replaces it.
-                        let firing_json = firing_diagnostic(&result, &plan, now, true);
+                        let firing_json = firing_diagnostic(&result, &plan, 0.0, true);
+                        let angle = shot.angle_degrees;
                         match commit_target_result(
                             result,
                             Some(firing_json),
@@ -891,7 +880,7 @@ fn run_session(
                             &mut planner,
                             console,
                         )? {
-                            Commit::Sent => firing.sent(now, plan),
+                            Commit::Sent => firing.sent(now, plan, angle),
                             Commit::Deferred | Commit::NotSent => {}
                         }
                     }
@@ -935,7 +924,9 @@ fn run_session(
                     full_search_next |= result.verified.is_some();
                     firing.rejected(now, !matches!(reason, "board" | "cancelled"));
                 } else {
-                    let firing_json = firing_diagnostic(&result, &plan, now, false);
+                    let held_ms =
+                        now.saturating_duration_since(held.received).as_secs_f64() * 1000.0;
+                    let firing_json = firing_diagnostic(&result, &plan, held_ms, false);
                     match commit_target_result(
                         result,
                         Some(firing_json),
@@ -949,7 +940,7 @@ fn run_session(
                         &mut planner,
                         console,
                     )? {
-                        Commit::Sent => firing.sent(now, plan),
+                        Commit::Sent => firing.sent(now, plan, shot.angle_degrees),
                         Commit::Deferred => firing.deferred(now),
                         Commit::NotSent => firing.rejected(now, true),
                     }
@@ -1094,15 +1085,7 @@ fn run_session(
         planner.budget().set_step_rate(bot_state.step_rate(), now);
         firing.set_step_rate_hint(bot_state.measured_step_rate());
         firing.set_budget_tight(planner.budget().level(now) < TIGHT_LEVEL);
-        if firing.poll_due(now) {
-            match planner.energy_poll(now) {
-                Some(poll) => {
-                    send_command(stream, &event_log, name, poll)?;
-                    firing.poll_sent(now);
-                }
-                None => firing.poll_refused(now),
-            }
-        }
+        poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
         tally.lock().unwrap().activity = if board.active() {
             Activity::BoardMode
         } else if aim.as_ref().is_some_and(TargetWorker::busy) {
@@ -1307,8 +1290,6 @@ struct TargetResult {
     search_duration_ms: u128,
     queue_delay: Duration,
     cancelled: bool,
-    /// When the session received the result.
-    received_at: Option<Instant>,
 }
 
 impl TargetResult {
@@ -1424,7 +1405,6 @@ impl TargetWorker {
                             search_duration_ms,
                             queue_delay,
                             cancelled: !running.load(Ordering::Relaxed),
-                            received_at: None,
                         })
                         .is_err()
                     {
@@ -1581,19 +1561,38 @@ fn record_discard(
 fn firing_diagnostic(
     result: &TargetResult,
     plan: &FirePlan,
-    now: Instant,
+    held_ms: f64,
     replacement: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "trigger": result.job.trigger,
         "search_energy": result.job.energy,
         "outlook": result.job.outlook,
-        "held_ms": result
-            .received_at
-            .map(|received| now.saturating_duration_since(received).as_secs_f64() * 1000.0),
+        "held_ms": held_ms,
         "plan": plan,
         "replacement": replacement,
     })
+}
+
+/// Send an energy request when the firing controller wants one and the budget allows it.
+fn poll_energy(
+    firing: &mut FiringController<TargetResult>,
+    planner: &mut CommandPlanner,
+    stream: &mut TcpStream,
+    event_log: &Option<Arc<Mutex<Recording>>>,
+    name: &str,
+) -> ClientResult<()> {
+    let now = Instant::now();
+    if firing.poll_due(now) {
+        match planner.energy_poll(now) {
+            Some(poll) => {
+                send_command(stream, event_log, name, poll)?;
+                firing.poll_sent(now);
+            }
+            None => firing.poll_refused(now),
+        }
+    }
+    Ok(())
 }
 
 enum Commit {
