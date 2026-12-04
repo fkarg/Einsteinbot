@@ -45,6 +45,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - Idea (user, interpretation pending): late game, compute the energy plane (potential band where spawns can land) and precompute toward it.
 - Spawn route retention (user): routes kept for other observed spawns likely never help; per U4 measure, then remove the contract note if confirmed. The existing data (own respawn within 20 units 3%, chance level) already points that way.
 
+- D8 (user, 2026-12-04, on P6): the local server is pinned to 60 steps/s; the live server may lack that fix and runs on a Raspberry Pi, so the step clock must adapt to an unknown, possibly irregular step rate. Firing control may sleep until discrete wakeups: approaching energy levels (early enough to pre-target), a number of events, target respawns that bring new options to weigh against the others, or a timeout. Losing energy to a pending shot whose target dies is acceptable if earlier firing nets more hits; the user expects up to ~0.5 s earlier firing on average. Kinks are to be measured, not asked.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
@@ -66,7 +68,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | I6 | Read-only: tick-precise firing (D3) | reported 2026-12-04: death drops a pending shot and a new angle or `v` replaces it, so early arming risks only the shot; energy replies pin the step index exactly; step 16.67 ms local and remote; today's lateness inferred at 0.5–1 s for low-energy waits |
 | E1–E3, L4 | Firing experiments: baseline lateness, step-clock replay, ledger horizon, pending-shot probes on the shared server | started 2026-12-04 under U4 |
-| P6 | Firing controller inside the session loop (D3): step clock first, deadline-aware wake, per-opponent option book, wait-vs-cheap-shot ranking, fire-time check near send, sparse polls | proposed 2026-12-04; waits for P3 (client.rs) and E1–E3 |
+| P6 | Firing controller inside the session loop (D3): step clock first, deadline-aware wake, per-opponent option book, wait-vs-cheap-shot ranking, fire-time check near send, sparse polls | accepted 2026-12-04; waits for P3 (client.rs) and E1–E3 |
 | P-wave | Finer per-client wave at own spawn feeding per-opponent Pareto lists (D4) | waits for P3 (same files) and I5 (ranking) |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
 
