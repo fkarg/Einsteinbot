@@ -69,6 +69,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 
 - User (2026-12-04) answered "yeah" to P9 (session reads it as acceptance; no reason for `f753158` given) and added: opponents shoot at different energies, and may spend banked energy when they know a shot is coming at them, which shrinks the harvest gain exactly against reactive opponents. Relayed to T1 (measure launch-velocity spread, banking, and reaction to incoming fire). P9 running in its own worktree behind `EINSTEINBOT_OPPONENT_FORECAST`, forecasts use each shot's announced velocity.
 
+- Reason for `f753158` (user, 2026-12-04): forecasting from other players' shots only makes sense if that information comes from the server for every bot, not just between our own bots; otherwise we optimize against ourselves. Checked (observed): upstream Draradech/NewtonWars master is `5f25791` (2025-01-07), the base of the local server; it broadcasts `MSG_SHOTBEGIN` (shooter, angle, velocity) from `initShot` to every connection that negotiated bot protocol >= 5 (`network.c:500-510`, `simulation.c:294`); our bot negotiates `b 8`, appleBot `b 9`. The local server differs from upstream only in config defaults (rate 4, round 60 s, board 7 s, windowed) and the wall-clock pacing commit; no protocol change. So P9's information is public to every bot under the unmodified protocol. Same concern applied to H1: the semi-equivalent pool now prefers third-party newton-bot (scripts/tournament) over Einsteinbot copies.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
