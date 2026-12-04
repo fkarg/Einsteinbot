@@ -98,7 +98,9 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
                    "planets", "24"]
     opponent_rev = (ROOT / "bin" / f"{args.opponent}.rev").read_text().strip() \
         if "einstein" in args.opponents else None
-    meta = {"arm": arm, "rev": (ROOT / "bin" / f"{arm}.rev").read_text().strip(), "seed": seed,
+    binary, arm_env = args.binary[arm], args.env[arm]
+    meta = {"arm": arm, "binary": binary, "arm_env": arm_env,
+            "rev": (ROOT / "bin" / f"{binary}.rev").read_text().strip(), "seed": seed,
             "opponents": args.opponents, "opponent_rev": opponent_rev, "seat": seat, "port": port,
             "cores": cores, "rounds": args.rounds, "server_argv": server_argv,
             "load_start": loadavg(), "started_unix_ms": int(time.time() * 1000)}
@@ -135,7 +137,7 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
             entrants.append((name, newton_bot(name, http_base + len(entrants)), NEWTON_BOT, True))
         else:
             entrants.append((name, einsteinbot(args.opponent, name, opponent_cores), game_dir, True))
-    entrants.insert(seat, (FOCAL, einsteinbot(arm, FOCAL, focal_cores), game_dir, True))
+    entrants.insert(seat, (FOCAL, einsteinbot(binary, FOCAL, focal_cores), game_dir, True))
     meta["entrants"] = [{"slot": k, "name": n, "argv": a} for k, (n, a, _, _) in enumerate(entrants)]
     infra, bots, heavy = [], [], []
     try:
@@ -155,7 +157,8 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
         for k, (name, argv, cwd, is_heavy) in enumerate(entrants):
             out = open(game_dir / f"{name.lower()}.log", "w") if is_heavy else subprocess.DEVNULL
             err = subprocess.STDOUT if is_heavy else open(game_dir / f"{name.lower()}.err", "w")
-            proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err, env=env,
+            proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err,
+                                    env=dict(env, **arm_env) if name == FOCAL else env,
                                     start_new_session=True)
             bots.append(proc)
             if is_heavy:
@@ -232,7 +235,10 @@ def parse_cores(text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--arm", action="append", required=True, help="binary name under ROOT/bin (twice)")
+    ap.add_argument("--arm", action="append", required=True,
+                    help="ARM or ARM=BINARY (binary under ROOT/bin, default ARM); give two")
+    ap.add_argument("--arm-env", action="append", default=[], metavar="ARM:KEY=VALUE",
+                    help="environment variable for that arm's focal bot only (repeatable)")
     ap.add_argument("--pairs", type=int, required=True)
     ap.add_argument("--first-pair", type=int, default=0)
     ap.add_argument("--concurrent", type=int, default=3, help="pairs played at the same time")
@@ -261,6 +267,15 @@ def main():
     args = ap.parse_args()
     if len(args.arm) != 2:
         sys.exit("give exactly two --arm")
+    args.binary = dict(a.split("=", 1) if "=" in a else (a, a) for a in args.arm)
+    args.arm = list(args.binary)
+    args.env = {a: {} for a in args.arm}
+    for spec in args.arm_env:
+        a, _, kv = spec.partition(":")
+        key, _, value = kv.partition("=")
+        if a not in args.env or not key:
+            sys.exit(f"bad --arm-env {spec}")
+        args.env[a][key] = value
     if len(args.opponents) != 3 or not set(args.opponents) <= set(NAMES):
         sys.exit(f"--opponents needs three of {sorted(NAMES)}")
     if 2 * args.concurrent * (args.focal_cores + args.opponent_cores) > len(args.cores):
