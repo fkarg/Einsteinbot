@@ -664,3 +664,99 @@ in 159 of 163 menus where the teacher found a valid improvement. These
 weights are experimental checkpoints. The widened data support spending
 effort on compute allocation and teacher labels that distinguish backup
 value before training another ranker on the same features.
+
+## Opening rule on the 40-layout panel
+
+2026-12-04, re-judged under the [replay protocol](../estimator-evaluation.md#comparing-variants-in-replay)
+(P4). The opening rule has a first-start guard and a yield that publishes
+each opening birth. The refund (`0251797`) stops a yielded slice from counting
+against the path's slice budget. Grades: *observed* unless marked.
+
+Arms, release `devtool` (SHA-256 prefixes in brackets):
+- `none`: `12ec97b`, default config, rule off (`1cee0e1913d4`).
+- `rule`: `52ec039`, guard and yield (`186f7dadffd7`).
+- `main`: `b77e340`, guard, yield and refund (`883cfd23e46a`).
+- `noguard`: `main` with `self.opening_first_only = false`, i.e. yield and refund (`c75c1a1d7464`).
+
+The two old trees got current main's `src/bin/devtool/schedule.rs` without
+`slice_stops`, so every arm computes the opening metrics the same way.
+Settled `devtool eval` at `0251797` (refund only) matched `main` bit for bit
+on all 40 layouts. A paced check on the 8 layouts where `main` and `rule`
+differed most reproduced `main`'s results with the refund-only build. So the
+`main` − `rule` difference is the refund.
+
+Paced: `scripts/paced_panel.sh`, default 40 layouts, 2 repeats, 4 arms, 320
+runs, 32 paths at 85 ms, six workers. Each world block also waited until no
+`einsteinbot` process ran. The 1-minute load was 2.6–6.1 at block starts.
+Settled: `devtool eval --mode estimator --paths 32 --checkpoints 12,32
+--threads 4 --no-cache` on the same 40 layouts. Statistics come from
+`scripts/paired_compare.py`, with ties within 10 ms and 0.005 (settled
+ratio: 0.005 too). Differences are arm − base, so negative is better.
+
+Paced primary metrics, median difference with its layout-bootstrap interval:
+
+| Pair | Sustained threshold, ms | better / tie / worse | Mean explored ratio | better / tie / worse |
+| --- | ---: | ---: | ---: | ---: |
+| `rule` − `none` (guard + yield) | −40 [−82, −22] | 30 / 7 / 3 | −0.014 [−0.028, −0.002] | 24 / 12 / 4 |
+| `main` − `rule` (refund) | +1 [−1, +2] | 5 / 30 / 5 | +0.002 [+0.0001, +0.010] | 5 / 19 / 16 |
+| `main` − `none` (all) | −39 [−86, −24] | 32 / 6 / 2 | −0.002 [−0.009, +0.0002] | 17 / 16 / 7 |
+| `noguard` − `main` (guard removed) | +15 [+3, +23] | 3 / 14 / 23 | +0.0005 [−0.0005, +0.006] | 11 / 13 / 16 |
+
+Means, with the flips that drive them. Sustained-threshold flips over 100 ms:
+
+| Pair | Mean, ms | Earlier by > 100 ms | Later by > 100 ms |
+| --- | ---: | --- | --- |
+| `rule` − `none` | −57 [−102, −15] | capture 96 (−547), 36004 (−308), 36005, 36006, 35414, 35413, 36003, 34021, 35411 | capture 186 (+499) |
+| `main` − `rule` | −20 [−57, +5] | capture 60:0 (−600), 35414 (−181), 35412 (−101) | none |
+| `main` − `none` | −77 [−129, −27] | capture 96 (−549), capture 60:0 (−507), 36004 (−353), 35414 (−312), 35417, 36006, 36005, 35413, 36009, 36014, 35411 | capture 186 (+507) |
+| `noguard` − `main` | +41 [−5, +101] | capture 186 (−508) | 35417 (+516), 34023 (+399), 36008 (+313), 35414 (+295) |
+
+In `noguard` − `main`, the 35417 and 34023 flips come from one jumping repeat
+each. The 36008 and 35414 flips repeat.
+
+Mean explored ratio, means and the layouts that moved by more than 0.1:
+- `rule` − `none`: −0.024 [−0.040, −0.009]. Better: capture 96 (−0.22), 36001 (−0.11). Worse: 36005 (+0.10).
+- `main` − `rule`: +0.052 [+0.012, +0.107]. Worse: 36010 (+0.80), 35416 (+0.44), 36014 (+0.25), 35414 (+0.23), 35418 (+0.19). Better: 36005 (−0.11). Both repeats agree on all five regressions, and the refund-only build reproduced them. Without the five, the median is +0.0007 (11 worse, 5 better). Thirteen of the 16 regressions are on synthetic layouts.
+- `main` − `none`: +0.028 [−0.011, +0.079]. The refund's regressions cancel the rule's gain.
+- `noguard` − `main`: −0.018 [−0.050, +0.008]. Removing the guard undoes `main`'s regressions on 35416, 36014 and 35414, but not on 36010 (0.94–0.99 against 0.37 for `rule`).
+
+On 36010 the refund's mean ratio of 1.15–1.35 means the early field was
+worse than flat. A diagnostic run showed `main` publishing 5 planets after
+path 2 with one of them true; `rule` published 3 with one true. The time
+between path 2 and the sustained threshold is under a third of the replay,
+so those early maps must have errors several times the flat field. Inferred:
+the refunded evaluations accept extra, wrong births on two or three paths,
+and the uncapped RMSE near a wrong planet inflates the score. No trace
+showed which births were accepted.
+
+Settled, explored RMSE ratio (better / tie / worse):
+- `rule` − `none`: at 12 paths 9 / 31 / 0, mean −0.014 [−0.026, −0.005]. Gains on capture 18:1 (−0.17), 36004, capture 90:0, 36003, capture 96:0 and capture 45:0. Recall at 12 paths improved on 7 layouts. At 32 paths 1 / 37 / 2.
+- `main` − `rule`: 1 / 38 / 1 at 12, 2 / 37 / 1 at 32 (36004 −0.049, capture 186 −0.011, 35412 +0.020). Evaluations through 32 paths +387 at the median.
+- `noguard` − `main`: 0 / 39 / 1 at 12, 1 / 39 / 0 at 32.
+- All medians are 0: settled replay changes few layouts.
+
+Secondary, paced: `rule` lowered CPU per path by 8 ms at the median against
+`none`; the refund added 1.3 ms [−0.1, +3.2], removing the guard added
+8.6 ms. Median p90 publish lag was 35–36 ms in every arm, with no paired
+difference. Recall and final explored RMSE favour `rule` over `none` (recall
+19 / 17 / 4) and are within their jumps for the other pairs.
+
+Verdicts under the protocol:
+- **Guard plus yield: supported.** Both paced primaries improve, the median intervals exclude 0, and the flips favour the rule 9 to 1. Settled gains are confined to the 12-path checkpoint. The known cost is capture 186, about +500 ms.
+- **Guard: supported, measured with the refund on.** Removing it makes the sustained threshold later (median +15 ms, 23 layouts worse, 3 better; repeating flips 2 to 1 against). The mean ratio is unchanged. The guard alone without the refund was not measured.
+- **Yield: not tested alone.** It is supported only as part of the rule. No arm ran yield without guard and without refund.
+- **Refund: harmful on the mean explored ratio, and not supported on sustained time.** The ratio median interval excludes 0 against it and its flips favour the base. Sustained time has no median effect, but its three flips favour the refund, including capture 60:0 (−600 ms). Settled replay is neutral.
+
+Recommendation: run `rule`, i.e. revert `0251797` and keep guard and yield.
+This gives up the refund's three sustained-threshold wins, of which capture
+60:0 is large. In exchange it avoids repeatable early maps worse than flat on
+five synthetic layouts. Whether those early wrong maps cost shots is unmeasured.
+
+Limitations: one shared machine, two repeats; 16 captures and 24 synthetic
+layouts, no game-score measurement. The large ratio regressions sit on
+synthetic layouts and may partly reflect the uncapped near-planet error. The
+36010 mechanism is inferred from one trace. Yield alone, and the guard without
+the refund, were not measured. An independent review (Codex) agreed with the
+direction and raised the trade against the three sustained wins. That led to
+the refund-only paced check and the sensitivity numbers above. Data are in
+`/tmp/einstein-rejudge/` (not kept).
