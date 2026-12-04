@@ -54,6 +54,14 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - Q3 Compute priority and QoS tiers (peer: event-based priority — aim when due, then new paths, then preemptible background). Blocked on measurements M1/M2.
 - M1 Count estimator work stopped by budget vs by pre-emption. M2 Aim cost of the first decision after own respawn vs later ones.
 
+## Firing experiment results (2026-12-04; captures 186/187 remote rate 2, 195–199 local rate 4)
+
+- E1 lateness, fire step minus first affordable step: local energy-limited median 38 ticks (p90 62, n=342), other 46; remote energy-limited 50 (p90 81, n=63), other 45. Reply-to-send accounts for about 25–30 ticks, dominated by the map wait (median `map_wait_ms` about 400–500 ms, inferred). 45% of local shots and 16% of remote shots were energy-limited.
+- E2 step clock: local steps are exactly 60 Hz (shot length over duration 16.667 ms in every local capture); a reply timestamp jitters about 5–7 ms sd, a floor of about 1 step at p90. Remote period drifts between segments (16.65–16.76 ms); no learned constant holds ±1 step beyond 2–5 s, so re-anchor on every reply or own ShotBegin. Zero-byte (shot-length) clocks are biased low remotely.
+- E3 ledger over 3 s replies: regen, own shots and own deaths stay within 0.13 at p90, except missed kills; own kills are off by >1 in 68% (local) and 14% (remote) of intervals. Poll after every own kill.
+- L4 live probes: a shot sent early fires on the first affordable step (4/4); the ledger must repeat the server's double arithmetic (energy 24.999999999999982 fired a step later than exact arithmetic). A map reset drops a pending shot (observed); death does the same by source (`simulation.c:151, 248`). A re-sent angle or `v` replaces the pending shot. `v 0` cancels for free but fires a visible 0-velocity dud that occupies a shot slot for about 2000 steps; the estimator would need to ignore it.
+- Implications for P6: have the decision ready before energy suffices; arm 2 ticks early locally and 3–4 remotely (within about 5 s of the last anchor); re-aim by replacement; poll after own kills, otherwise every 5 s or less; use 1000/60 ms locally, re-anchor remotely. The user's D3 one-tick limit is tighter than needed given D8's acceptance of lost shots.
+
 ## Proposals and work
 
 | ID | Scope | Status |
@@ -67,7 +75,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P5 | Offline calibration of sampled P(hit) with ablations (scales, Σ vs unseen, N) | started 2026-12-04 under U4 (offline, no behaviour change) |
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | I6 | Read-only: tick-precise firing (D3) | reported 2026-12-04: death drops a pending shot and a new angle or `v` replaces it, so early arming risks only the shot; energy replies pin the step index exactly; step 16.67 ms local and remote; today's lateness inferred at 0.5–1 s for low-energy waits |
-| E1–E3, L4 | Firing experiments: baseline lateness, step-clock replay, ledger horizon, pending-shot probes on the shared server | started 2026-12-04 under U4 |
+| E1–E3, L4 | Firing experiments (scripts `/tmp/einstein-e1/`) | reported 2026-12-04, see below |
 | P6 | Firing controller inside the session loop (D3): step clock first, deadline-aware wake, per-opponent option book, wait-vs-cheap-shot ranking, fire-time check near send, sparse polls | accepted 2026-12-04; waits for P3 (client.rs) and E1–E3 |
 | P-wave | Finer per-client wave at own spawn feeding per-opponent Pareto lists (D4) | waits for P3 (same files) and I5 (ranking) |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
