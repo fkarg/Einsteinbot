@@ -27,6 +27,7 @@ import os
 import queue
 import random
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -141,6 +142,10 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
     meta["entrants"] = [{"slot": k, "name": n, "argv": a} for k, (n, a, _, _) in enumerate(entrants)]
     infra, bots, heavy = [], [], []
     try:
+        # Another run on the same port would take our bots into its game.
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"port {port} is already in use; pick another --base-port")
         infra.append(subprocess.Popen(["Xvfb", display, "-screen", "0", "640x480x24"],
                                       stdout=subprocess.DEVNULL,
                                       stderr=open(game_dir / "xvfb.log", "w"),
@@ -150,7 +155,8 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
                                   stderr=subprocess.STDOUT, env=dict(env, DISPLAY=display),
                                   start_new_session=True)
         infra.insert(0, server)
-        if not wait_for(server_log, b"REFEREE\tstart", 10, server):
+        # The listening line comes after a successful bind; a failed bind exits the server.
+        if not wait_for(server_log, b"waiting for connections", 10, server) or server.poll() is not None:
             raise RuntimeError(f"server on port {port} did not start, see {server_log}")
         time.sleep(0.5)
         # Join order fixes the slots: each entrant waits for the previous one to join.
