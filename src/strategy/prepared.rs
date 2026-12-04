@@ -46,6 +46,7 @@ fn dominates(a: &ShotChoice, b: &ShotChoice) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct VerificationTiming {
     pub routes: usize,
+    /// Affordable routes at an unmoved victim that we have not fired yet.
     pub eligible: usize,
     /// Stored paths re-tested against the current roster.
     pub path_checks: usize,

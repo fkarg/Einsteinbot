@@ -92,6 +92,25 @@ Session assessment before the peer:
 - Q5 accuracy axis: keep the geometric offset now; add a hit-probability score once measured.
 - Decided by the session (small): precompute threads at utility QoS, verification and estimator at user-initiated.
 
+## P3 results
+
+Branch `worktree-agent-a17d1b7071d3fb113`: `7c6d6c9` adds per-stage timing (`route_search.verification_stages`) and `devtool prepared-verify`; `42522ea` is the change. Each prepared route stores its exact substep path through the victim. Verification forecasts races once, ranks eligible routes with current energy and races, and verifies in rank order until the first race-safe hit plus up to two close same-victim alternatives for the residual agreement check. An integer route prepared on the dispatch belief version only re-tests its stored path against the current roster; a newer version or a fractional angle is simulated again (the peer's Q3 point; a prepared fractional path is tied to its exact wire angle, so this could be relaxed later). Diagnostics run only for verified hits; they feed recording and console output only. The socket thread's blanket `world_revision` rejection is replaced by checks on our id, position and projectiles, the victim's position and the roster along the stored path; epoch, boundary and the 200 ms age stay (no reason found to change the age). `world_revision` remains for the observed-retry check.
+
+Replay (M4, release, single-threaded verification, flight cache off): `devtool prepared-verify` on disclosed captures 179, 183, 185, 186 and 187, every recorded decision with at least 96 fitted paths, recorded energy and roster. Arm `same` prepares and verifies on the decision's belief; arm `changed` prepares on the previous decision's belief. Statistics over decisions with an eligible route (719 and 716). One run per build (base `7c6d6c9`, after `42522ea`); times in µs.
+
+| Stage | same, before p50/p95 | same, after p50/p95 | changed, before p50/p95 | changed, after p50/p95 |
+| --- | --- | --- | --- | --- |
+| total | 360 / 1,324 | 73 / 909 | 354 / 1,292 | 117 / 980 |
+| confirm (sims, path checks) | 230 / 786 | 2 / 19 | 224 / 772 | 46 / 121 |
+| diagnostics | 22 / 67 | 8 / 19 | 17 / 57 | 5 / 18 |
+| race forecast | 0 / 842 | 0 / 876 | 0 / 843 | 0 / 893 |
+| residual agreement | 1 / 93 | 0 / 103 | 0 / 90 | 0 / 105 |
+| simulations per decision (mean) | 7.70 | 0.05 | 7.69 | 1.39 |
+
+Chosen shot, wait reason and verified/unverified agree on 1,289/1,289 `same` decisions. On `changed`, 1,283/1,284 shots agree; the one difference (capture 183) is the expected cost of ranking by prepared flight time and offset before re-simulation. The race forecast now dominates p95; live it reads the flight cache. Limitations: one timing run per build, no flight cache, firing control at the verification clock (live it re-ranks up to 200 ms later on the verified prefix only), and the `changed` arm keeps the roster fixed.
+
+Live check (2026-12-04, local server, 150 s each, release, `--precompute-targets` with recording into a scratch database, three sample bots, default map wait): after 140 decisions, 6 prepared shots (5 re-simulated after a belief update, 1 on a stored path, one simulation each), no discards, no panics, `energy_to_write_us` 374–525 ms; main `57ec073` 136 decisions, 12 prepared shots, no discards, no panics, 315–521 ms. Energy-to-write is dominated by the 300/500 ms map wait in both. Most ready batches had no eligible route (energy or moved victims). The runs are too short to show the rejection change.
+
 ## Peer record
 
 - 2026-12-04 Codex `gpt-6.2-sol`, design mode, tiers brief: proposed the deferred backup independently (D1 matched), added M1/M2 (added verification), argued against fixed early/mid/late settings and against audits and respawn speculation in the first budget. OpenCode failed.
