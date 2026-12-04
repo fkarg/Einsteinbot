@@ -38,7 +38,10 @@ mod window;
 mod work;
 
 pub use count::{CountChange, CountPosterior, CountPrior, LearnedCount};
-pub use eval::{exact_chi2, position_rmse, shot_observations, shot_position_rmse, synthetic_world};
+pub use eval::{
+    BeliefUncertainty, belief_uncertainty, exact_chi2, position_rmse, shot_observations,
+    shot_position_rmse, synthetic_world,
+};
 pub use fog::{
     Fog, FogModel, FogSummary, PathInformation, fog as unseen_fog, information as fog_information,
     timeline as fog_timeline,

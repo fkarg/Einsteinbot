@@ -157,3 +157,55 @@ fn shot_position_squared_error(
     }
     Ok(Some((squared_error, coordinate_count)))
 }
+
+/// The uncertainty of a recorded belief, rebuilt offline from its map, the paths it had fitted
+/// and its model-error scalars (`MapBelief::residual_model`).
+pub struct BeliefUncertainty {
+    /// Laplace posterior covariance ordered `[x, y, radius]` per planet, as the full-row refit
+    /// computes it (surface contacts included; the model-error process is shaped by every tick
+    /// of the paths); `None` without planets or when the evidence could not be factorized.
+    pub covariance_xyr: Option<nalgebra::DMatrix<f64>>,
+    pub identifiability: Vec<super::Identifiability>,
+    noise: super::noise::Noise,
+}
+
+impl BeliefUncertainty {
+    /// (sd, correlation length) of the model-error process for planets not found yet at `p`
+    /// (acceleration units per tick squared, world units along the path; `noise::Noise::shape`).
+    pub fn model_error_shape(&self, p: crate::map::Vec2) -> (f64, f64) {
+        self.noise.shape([p.x, p.y])
+    }
+}
+
+/// `BeliefUncertainty` of `map` on `observations` under the recorded `model`. `players[i]` are
+/// the player positions known when path `i` finished (they classify its surface contact).
+pub fn belief_uncertainty(
+    map: &PlanetMap,
+    observations: &[ShotObservation],
+    players: &[Vec<Point>],
+    model: super::ResidualModel,
+) -> BeliefUncertainty {
+    let world = WorldParameters::default();
+    let mut shots: Vec<Shot> = observations
+        .iter()
+        .zip(players)
+        .map(|(obs, players)| {
+            let contact = super::contacts::classify(&obs.points, players, world);
+            Shot::new(obs.clone(), contact, world)
+        })
+        .collect();
+    let noise = super::noise::Noise::new(model.into(), &map.planets, &shots, model.total_planets);
+    super::noise::apply(&mut shots, &noise);
+    let never = AtomicBool::new(false);
+    let theta: Vec<[f64; 3]> = map.planets.iter().map(theta_of).collect();
+    let evidence =
+        Fit::new(&shots, world, &never, true, vec![]).evidence(&theta, super::work::cores());
+    let (covariance_xyr, identifiability) = evidence
+        .map(|e| (e.covariance, e.identifiability))
+        .unwrap_or_default();
+    BeliefUncertainty {
+        covariance_xyr,
+        identifiability,
+        noise,
+    }
+}

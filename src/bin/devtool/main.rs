@@ -8,6 +8,7 @@ mod config;
 mod degrade;
 mod eval;
 mod games;
+mod hit_probability;
 mod prepared;
 mod report;
 mod schedule;
