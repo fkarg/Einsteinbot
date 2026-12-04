@@ -104,6 +104,19 @@ Landed on main off by default (`c39c2fa` from `1124ba0`, plus a review fix), `EI
 
 - P7 landing (2026-12-04): `26b078e`, `0fb45bd`, `da5e74c` on main; model ranker default. Review: Codex diff review **unique defect, fixed:** the separate `wait_cost_scale` changed heuristic ranking at non-default `flight_cost_scale` (dropped under U6). Checked and rejected: "offline feature handoff not shared" (both `aim-pool-data` and `aim-rank-data` call `hit_model::path_features`; weights compiled in via `include_str!`); `rerank: null` JSON (additive). Noted, not changed: the composition test does not make the first reranked hit doomed; an empty shortlist reports `applied`. Cost measured by the agent: rerank p50 0.9 ms, p95 2.1 ms. OpenCode failed. Game A/B by build: `9f4fcc1` (P6) vs `4be73d5` (+P8, P9) vs `da5e74c` (+P7).
 
+## H1 results: harness and P6 confirmatory (2026-12-04)
+
+Harness on main `db16a76`, `fff2a59`, `4206b02` (`scripts/harness/`, docs/usage.md "Paired games on jolly"): seeded scratch server (`nw-reseed.patch`: every round reseeds, so both games of a pair share planets and spawns in every round; verified 70/70 pairs), one focal bot per game, both arms concurrently on pinned cores, arms are commits (`deploy.sh LABEL=REV`). Fresh-context review found debris counted as own shots, shared cores, reused dirs, wall-time exposure; fixed before unblinding.
+
+P6 confirmatory, sample pool (pre-registered: new `fda25df` = 9f4fcc1 source vs old `d9274f4`, dev builds, rate 4, 60 s rounds, 3 rounds/game, seeds 7000-7059, N = 60 from pilot sd 2.23, worthwhile effect 1.0; load median 14):
+- kills/min +0.75 [+0.06, +1.44] (35/19/6), below the pre-registered worthwhile 1.0 but above zero; sd of differences 2.67.
+- shots/min +4.84 [+4.07, +5.62] (57/3); hits/shot -0.050; energy/shot -1.09; flight ticks +5.9; deaths +0.03 (ns). Lateness (new only): mean 0.09 ticks, 4.4% late >= 1 tick.
+- By phase of each 60 s round: 0-15 s shots +10.5/min, kills -0.40 [-1.02, +0.22]; 15-30 s shots +3.5, kills +0.13; 30-60 s shots +2.7, kills **+1.63 [+0.45, +2.82]** (41/17), hits/shot unchanged.
+- Answer to the user (inferred): the extra shots are front-loaded in exploration (cheap, low-hit, no extra kills); the kill gain comes on the mature map, where the bot shoots ~9% more at an unchanged hit rate.
+- Confound: d9274f4 also lacks 8a23781 and P5b tooling commits. Sample bots only.
+- Newton-bot pool (2 newton-bot + 1 d9274f4 reference, random seat): smoke pair ran (competitive, ~9 cores per pair); the pilot was blocked three times by the auto-mode classifier on the agent's `ssh jolly ... pairs.py`; needs the user. Open flag, owner user.
+- Possible follow-up: early-phase shots (0-15 s) now fire faster but cheaper and with lower hit rate and no kill gain; the early exploration policy may be worth a look.
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
@@ -188,7 +201,7 @@ Landed on main off by default (`c39c2fa` from `1124ba0`, plus a review fix), `EI
 | P5 | Offline calibration of sampled P(hit) | tooling landed `634d4a0`, `52a6c56`. Failed alone (Brier 0.0614 vs MLP 0.0324, 4 test layouts); signal is mostly residual-correction magnitude; live covariance `not_computed` on ~85% of decisions. Not integrated |
 | RJ | Re-judge the opening rule on the 40-layout panel | done 2026-12-04: guard + yield supported (sustained median −40 ms [−82, −22], 30/7/3; flips 9:1, capture 186 +499); guard supported with refund on; yield not tested alone; refund harmful on mean explored ratio (+0.002 [+0.0001, +0.010], 16 worse vs 5 better) and neutral on sustained time, so reverted. Results in the performance log, "Opening rule on the 40-layout panel" |
 | P7 | Live ranking from path features: price the residual-correction magnitude (or the path-feature model) into `hit_score`, judged in paired games | accepted 2026-12-04 (D12). Screen and live rerank done, see "P7 results": frozen MLP, top-8 rerank, time weights 1; test panel +97 [+15, +237] oracle hits, +72 [+13, +161] available hits at equal energy. Behind `EINSTEINBOT_RANKER=model` (default heuristic); game A/B via H1 pending |
-| H1 | Paired-game harness on jolly (seeded scratch server, one focal bot vs 3 sample bots, pilot then pre-registered N); first use: P6 confirmatory with per-phase shots/kills deltas | accepted 2026-12-04 (D12), running |
+| H1 | Paired-game harness on jolly (seeded scratch server, one focal bot vs 3 sample bots, pilot then pre-registered N); first use: P6 confirmatory with per-phase shots/kills deltas | landed 2026-12-04 (`db16a76`..`4206b02`); P6 kills/min +0.75 [+0.06, +1.44]; newton pool blocked (see H1 results) |
 | C1 | Read-only: fired vs recorded angles, is P5b's centring gain already live | reported 2026-12-04: no. Centring runs only on fallbacks; every sent angle equals the menu angle (5,499/5,499); local panel captures predate the refinement (4eae5ba). Scripts in /tmp/einstein-centring/ |
 | P8 | Centre the chosen predicted hit geometrically (`fractional::centered_angle` + the roster check in `confirm`) before firing; game A/B via H1 | landed off by default 2026-12-04 (`b4bf752`, `d3782b0`); game A/B pending via H1 (see P8 results) Offline +33 [+5, +72] of 4,945, +7 without captures 97/98; costs a few extra exact flights per shot, timing to be checked on the M4 |
 | T1 | Read-only: deny-shot timing, predictability of opponents' next shot from the energy ledger, stakes, minimal design | reported 2026-12-04: not worth an A/B (see T1 results) |
