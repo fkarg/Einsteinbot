@@ -29,6 +29,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 - **U3 Spawn reality** (2026-12-04): caching and precompute must assume random spawns. Keys by previous spawn locations are to be cleaned up.
 
 - **U4 Test, don't ask** (2026-12-04): anything that can be settled experimentally is tested, not asked.
+- **U5 Measurement first** (2026-12-04, on P1): paced-replay gains so far are statistical with high variance. Record setup and result, try more obvious optimizations first, and build more statistically sound measurement before chasing further noisy gains.
 - Context (2026-12-04): Low Power Mode is off from now on; earlier numbers ran under it.
 
 ## Decisions
@@ -56,7 +57,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | ID | Scope | Status |
 | --- | --- | --- |
 | P1 | Deferred opening backup (D1) | not adopted 2026-12-04: panel median flat (−1 ms at full power), 35414 gives back ~270 ms, 34021 −81 ms, 186 unchanged; settled path 32 better on 35412, worse on 186. Code on branch `worktree-agent-a4c9c0085ebc8a364`; results in the performance log, "Deferred opening backups" |
-| P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check owed: no server on 3490. `observed_spawn_locations` (viewer and coordination contract) left for the user |
+| P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check 2026-12-04 (2 min, `--precompute-targets`, 3 sample bots, 2 maps): 57 decisions, no panics, one prepared shot used. `observed_spawn_locations` (viewer and coordination contract) left for the user |
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
 | P3 | Cheaper verification (I2 fixes) | accepted 2026-12-04 |
 | P4 | Measurements (verification stages, event rates, spawn-to-decision, M1, M2) | accepted 2026-12-04 |
