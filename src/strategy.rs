@@ -1769,8 +1769,9 @@ fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
             * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
 }
 
-/// The inferred energy of `victim` at `impact_ms`, plus half the energy of each player the
-/// victim's own in-flight shots are predicted to kill first (the killer's gain). Only other
+/// The inferred energy of `victim` at `impact_ms`, plus half the energy of each player whose
+/// first predicted death before then is by the victim's own in-flight shot (the killer's gain;
+/// a player already killed by someone else, or killed twice, pays once at most). Only other
 /// players' shots can be the victim's, so with own-only forecasts this is the plain ledger.
 fn victim_energy_at(
     state: &BotState,
@@ -1779,10 +1780,20 @@ fn victim_energy_at(
     impact_ms: f64,
 ) -> Option<f64> {
     let energy = state.player_energy(victim, impact_ms as i64)?;
-    let gain = kills
-        .iter()
+    let mut first_deaths = BTreeMap::<u32, &PredictedKill>::new();
+    for kill in kills.iter().filter(|kill| kill.impact_ms < impact_ms) {
+        first_deaths
+            .entry(kill.victim)
+            .and_modify(|first| {
+                if kill.impact_ms < first.impact_ms {
+                    *first = kill;
+                }
+            })
+            .or_insert(kill);
+    }
+    let gain = first_deaths
+        .values()
         .filter(|kill| kill.shooter == victim && kill.victim != victim)
-        .filter(|kill| kill.impact_ms < impact_ms)
         .filter_map(|kill| state.player_energy(kill.victim, kill.impact_ms as i64))
         .map(|energy| energy / 2.0)
         .sum::<f64>();
@@ -2992,6 +3003,35 @@ mod tests {
         let half = state.player_energy(9, kill.impact_ms as i64).unwrap() / 2.0;
         let added = gained.victim_energy.unwrap() - plain.victim_energy.unwrap();
         assert!((added - half).abs() < 1e-9, "{added} vs {half}");
+    }
+
+    #[test]
+    fn a_victims_energy_gain_counts_each_death_once_and_only_for_its_first_killer() {
+        let mut state = flat_field_state();
+        state.set_player_position(9, Point { x: 500.0, y: 700.0 });
+        state.observe_at(&ServerEvent::Planets { planets: vec![] }, 1_000);
+        let kill = |shooter, impact_ms| PredictedKill {
+            shooter,
+            angle_degrees: 0.0,
+            velocity: 10.0,
+            begun_ms: 1_000,
+            victim: 9,
+            impact_ms,
+            flight_ticks: 30,
+            probability: 0.5,
+        };
+        let plain = state.player_energy(2, 2_000).unwrap();
+        let half = state.player_energy(9, 1_500).unwrap() / 2.0;
+        // Two predicted kills of the same life by player 2 pay once.
+        let twice = [kill(2, 1_500.0), kill(2, 1_600.0)];
+        let gained = victim_energy_at(&state, &twice, 2, 2_000.0).unwrap();
+        assert!(
+            (gained - plain - half).abs() < 1e-9,
+            "{gained} vs {plain} + {half}"
+        );
+        // Player 9 dies to someone else first: player 2 gains nothing.
+        let raced = [kill(2, 1_500.0), kill(1, 1_200.0)];
+        assert_eq!(victim_energy_at(&state, &raced, 2, 2_000.0), Some(plain));
     }
 
     #[test]
