@@ -61,7 +61,8 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
 | P3 | Cheaper verification (I2 fixes) | accepted 2026-12-04, delegated (worktree) |
 | P4 | Measurements and paired-statistics protocol (U5); event rates, spawn-to-decision, M1, M2, spawn route retention | accepted 2026-12-04, delegated (worktree; verification stage timing moved into P3) |
-| I5 | Read-only: calibrated hit probability over map uncertainty (D7) | running |
+| I5 | Read-only: calibrated hit probability over map uncertainty (D7) | reported 2026-12-04: Laplace covariance, unseen-mass fog and the noise shape exist but targeting ignores them; `hit_score` already reads as −55·ln P; recommends posterior Monte Carlo plus a correlated unseen-mass process, linearization only as a pre-filter; baseline Brier 0.0324 (path-feature MLP) |
+| P5 | Offline calibration of sampled P(hit) with ablations (scales, Σ vs unseen, N) | started 2026-12-04 under U4 (offline, no behaviour change) |
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | P-wave | Finer per-client wave at own spawn feeding per-opponent Pareto lists (D4) | waits for P3 (same files) and I5 (ranking) |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
