@@ -3,6 +3,7 @@
 mod aim_data;
 mod aim_fractional;
 mod aim_pilot;
+mod aim_pool;
 mod aim_rank;
 mod config;
 mod degrade;
@@ -21,6 +22,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-fractional-data  compare matched integer and half-step velocity probes (JSON)
   aim-pilot       compare default and wider targeting search on one synthetic oracle map (JSON)
   aim-rank-data   export recorded shot menus with frozen-roster oracle labels (JSON)
+  aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
@@ -36,6 +38,7 @@ fn main() {
         Some("aim-fractional-data") => aim_fractional::run(args),
         Some("aim-pilot") => aim_pilot::run(args),
         Some("aim-rank-data") => aim_rank::run(args),
+        Some("aim-pool-data") => aim_pool::run(args),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("firing-replay") => firing::run(args),

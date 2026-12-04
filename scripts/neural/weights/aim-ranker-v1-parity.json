@@ -1,0 +1,1730 @@
+[
+ {
+  "flight_ticks": 51,
+  "miss_distance": 3.8411973306331366,
+  "velocity": 4,
+  "noise_scale": 0.879844548159741,
+  "paths_fitted": 11,
+  "path": {
+   "covered_fraction": 0.25,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.0368905273803962
+  },
+  "features": [
+   51.0,
+   3.8411973306331366,
+   4.0,
+   44.87207195614679,
+   15.377078573465944,
+   1.0,
+   100.0,
+   0.25,
+   1.0,
+   0.0368905273803962,
+   0.0
+  ],
+  "probability": 0.25529301945875105
+ },
+ {
+  "flight_ticks": 50,
+  "miss_distance": 3.6650935649447343,
+  "velocity": 19,
+  "noise_scale": 0.0003910167981298669,
+  "paths_fitted": 1002,
+  "path": {
+   "covered_fraction": 0.9838709677419355,
+   "minimum_clearance": 14.982563804613775,
+   "planet_only_hit": true,
+   "residual_rms": 0.00011730059825024733
+  },
+  "features": [
+   50.0,
+   3.6650935649447343,
+   19.0,
+   0.019550839906493343,
+   1.5795600590164087,
+   1.0,
+   14.982563804613775,
+   0.9838709677419355,
+   1.0,
+   0.00011730059825024733,
+   1.0
+  ],
+  "probability": 0.9741077777230994
+ },
+ {
+  "flight_ticks": 128,
+  "miss_distance": 3.6861181064074,
+  "velocity": 5,
+  "noise_scale": 1.0,
+  "paths_fitted": 29,
+  "path": {
+   "covered_fraction": 0.6785714285714286,
+   "minimum_clearance": 22.8532840588122,
+   "planet_only_hit": true,
+   "residual_rms": 0.01921706945920307
+  },
+  "features": [
+   128.0,
+   3.6861181064074,
+   5.0,
+   128.0,
+   23.769003286662638,
+   1.0,
+   22.8532840588122,
+   0.6785714285714286,
+   1.0,
+   0.01921706945920307,
+   1.0
+  ],
+  "probability": 0.33708049341143886
+ },
+ {
+  "flight_ticks": 81,
+  "miss_distance": 3.467618336715101,
+  "velocity": 4,
+  "noise_scale": 1.0,
+  "paths_fitted": 33,
+  "path": {
+   "covered_fraction": 0.18867924528301888,
+   "minimum_clearance": 4.676642626652196,
+   "planet_only_hit": false,
+   "residual_rms": 0.04219548631751347
+  },
+  "features": [
+   81.0,
+   3.467618336715101,
+   4.0,
+   81.0,
+   14.100290132411525,
+   1.0,
+   4.676642626652196,
+   0.18867924528301888,
+   1.0,
+   0.04219548631751347,
+   0.0
+  ],
+  "probability": 0.056487363781301037
+ },
+ {
+  "flight_ticks": 132,
+  "miss_distance": 0.45545453019809085,
+  "velocity": 3,
+  "noise_scale": 0.115410488949009,
+  "paths_fitted": 39,
+  "path": {
+   "covered_fraction": 0.35555555555555557,
+   "minimum_clearance": 54.678518014469574,
+   "planet_only_hit": false,
+   "residual_rms": 0.045050345176289974
+  },
+  "features": [
+   132.0,
+   0.45545453019809085,
+   3.0,
+   15.234184541269189,
+   21.1369163022715,
+   1.0,
+   54.678518014469574,
+   0.35555555555555557,
+   1.0,
+   0.045050345176289974,
+   0.0
+  ],
+  "probability": 0.04636301959537571
+ },
+ {
+  "flight_ticks": 173,
+  "miss_distance": 0.08040772007197029,
+  "velocity": 8,
+  "noise_scale": 0.14819000116288725,
+  "paths_fitted": 59,
+  "path": {
+   "covered_fraction": 0.22549019607843138,
+   "minimum_clearance": 3.479458430509716,
+   "planet_only_hit": false,
+   "residual_rms": 0.005866552501080852
+  },
+  "features": [
+   173.0,
+   0.08040772007197029,
+   8.0,
+   25.636870201179494,
+   22.52268159968253,
+   1.0,
+   3.479458430509716,
+   0.22549019607843138,
+   1.0,
+   0.005866552501080852,
+   0.0
+  ],
+  "probability": 0.14052375104954704
+ },
+ {
+  "flight_ticks": 151,
+  "miss_distance": 2.896082551153056,
+  "velocity": 7,
+  "noise_scale": 0.09871582244479976,
+  "paths_fitted": 83,
+  "path": {
+   "covered_fraction": 0.13414634146341464,
+   "minimum_clearance": 25.486397784552494,
+   "planet_only_hit": false,
+   "residual_rms": 0.09955437053755656
+  },
+  "features": [
+   151.0,
+   2.896082551153056,
+   7.0,
+   14.906089189164764,
+   16.57440325844324,
+   1.0,
+   25.486397784552494,
+   0.13414634146341464,
+   1.0,
+   0.09955437053755656,
+   0.0
+  ],
+  "probability": 0.01330143482715881
+ },
+ {
+  "flight_ticks": 33,
+  "miss_distance": 2.945291561877622,
+  "velocity": 15,
+  "noise_scale": 0.015138561678092109,
+  "paths_fitted": 164,
+  "path": {
+   "covered_fraction": 0.5714285714285714,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.0006851491430492671
+  },
+  "features": [
+   33.0,
+   2.945291561877622,
+   15.0,
+   0.4995725353770396,
+   2.5768670711620003,
+   1.0,
+   100.0,
+   0.5714285714285714,
+   1.0,
+   0.0006851491430492671,
+   1.0
+  ],
+  "probability": 0.9981924812342733
+ },
+ {
+  "flight_ticks": 80,
+  "miss_distance": 3.6539194860598965,
+  "velocity": 8,
+  "noise_scale": 0.17325166389741178,
+  "paths_fitted": 535,
+  "path": {
+   "covered_fraction": 0.41025641025641024,
+   "minimum_clearance": 56.677877085149774,
+   "planet_only_hit": true,
+   "residual_rms": 0.0008747661309569552
+  },
+  "features": [
+   80.0,
+   3.6539194860598965,
+   8.0,
+   13.860133111792942,
+   3.4587016093369356,
+   1.0,
+   56.677877085149774,
+   0.41025641025641024,
+   1.0,
+   0.0008747661309569552,
+   1.0
+  ],
+  "probability": 0.9837559204767464
+ },
+ {
+  "flight_ticks": 22,
+  "miss_distance": 0.03162623646757681,
+  "velocity": 16,
+  "noise_scale": 0.059874172911519585,
+  "paths_fitted": 660,
+  "path": {
+   "covered_fraction": 0.8571428571428571,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.0026743433854415
+  },
+  "features": [
+   22.0,
+   0.03162623646757681,
+   16.0,
+   1.317231804053431,
+   0.8563488385776753,
+   1.0,
+   100.0,
+   0.8571428571428571,
+   1.0,
+   0.0026743433854415,
+   1.0
+  ],
+  "probability": 0.9998959384427615
+ },
+ {
+  "flight_ticks": 33,
+  "miss_distance": 2.0736376945194475,
+  "velocity": 23,
+  "noise_scale": 0.0003344543911790913,
+  "paths_fitted": 1333,
+  "path": {
+   "covered_fraction": 0.9782608695652174,
+   "minimum_clearance": 44.99783100344406,
+   "planet_only_hit": true,
+   "residual_rms": 0.00010127700329514717
+  },
+  "features": [
+   33.0,
+   2.0736376945194475,
+   23.0,
+   0.011036994908910013,
+   0.9038552088468816,
+   1.0,
+   44.99783100344406,
+   0.9782608695652174,
+   1.0,
+   0.00010127700329514717,
+   1.0
+  ],
+  "probability": 0.9994180434492296
+ },
+ {
+  "flight_ticks": 29,
+  "miss_distance": 1.577145709861765,
+  "velocity": 8,
+  "noise_scale": 0.014672797100576843,
+  "paths_fitted": 89,
+  "path": {
+   "covered_fraction": 0.1875,
+   "minimum_clearance": 87.8172217138051,
+   "planet_only_hit": true,
+   "residual_rms": 0.009715747085858806
+  },
+  "features": [
+   29.0,
+   1.577145709861765,
+   8.0,
+   0.42551111591672847,
+   3.073993852018444,
+   1.0,
+   87.8172217138051,
+   0.1875,
+   1.0,
+   0.009715747085858806,
+   1.0
+  ],
+  "probability": 0.9833198818035012
+ },
+ {
+  "flight_ticks": 11,
+  "miss_distance": 0.4017873988500012,
+  "velocity": 23,
+  "noise_scale": 9.00171782022946e-05,
+  "paths_fitted": 672,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   11.0,
+   0.4017873988500012,
+   23.0,
+   0.0009901889602252406,
+   0.42433421239575275,
+   1.0,
+   100.0,
+   1.0,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9999604768187035
+ },
+ {
+  "flight_ticks": 65,
+  "miss_distance": 2.983037726866518,
+  "velocity": 5,
+  "noise_scale": 0.017154237747186808,
+  "paths_fitted": 579,
+  "path": {
+   "covered_fraction": 0.9259259259259259,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.0007542697773281251
+  },
+  "features": [
+   65.0,
+   2.983037726866518,
+   5.0,
+   1.1150254535671424,
+   2.7013078135009936,
+   1.0,
+   100.0,
+   0.9259259259259259,
+   1.0,
+   0.0007542697773281251,
+   1.0
+  ],
+  "probability": 0.9984059688725613
+ },
+ {
+  "flight_ticks": 52,
+  "miss_distance": 2.914524422080739,
+  "velocity": 22,
+  "noise_scale": 0.08988177916814191,
+  "paths_fitted": 891,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 9.456322961740632,
+   "planet_only_hit": false,
+   "residual_rms": 0.001062452258911552
+  },
+  "features": [
+   52.0,
+   2.914524422080739,
+   22.0,
+   4.67385251674338,
+   1.742065546449301,
+   1.0,
+   9.456322961740632,
+   1.0,
+   1.0,
+   0.001062452258911552,
+   0.0
+  ],
+  "probability": 0.953130683662712
+ },
+ {
+  "flight_ticks": 16,
+  "miss_distance": 0.30890220843668414,
+  "velocity": 43,
+  "noise_scale": 0.0006651419796041921,
+  "paths_fitted": 2644,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 25.33781702205753,
+   "planet_only_hit": true,
+   "residual_rms": 0.00010795178013499236
+  },
+  "features": [
+   16.0,
+   0.30890220843668414,
+   43.0,
+   0.010642271673667074,
+   0.31116393663376557,
+   1.0,
+   25.33781702205753,
+   1.0,
+   1.0,
+   0.00010795178013499236,
+   1.0
+  ],
+  "probability": 0.9995337389966046
+ },
+ {
+  "flight_ticks": 38,
+  "miss_distance": 1.465065234169712,
+  "velocity": 8,
+  "noise_scale": 0.0005869857367796856,
+  "paths_fitted": 114,
+  "path": {
+   "covered_fraction": 0.84,
+   "minimum_clearance": 60.71744108333094,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   38.0,
+   1.465065234169712,
+   8.0,
+   0.022305457997628054,
+   3.559026084010437,
+   1.0,
+   60.71744108333094,
+   0.84,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9995933684076957
+ },
+ {
+  "flight_ticks": 23,
+  "miss_distance": 1.3813118244697542,
+  "velocity": 10,
+  "noise_scale": 0.6437080224771627,
+  "paths_fitted": 817,
+  "path": {
+   "covered_fraction": 0.7333333333333333,
+   "minimum_clearance": 40.44172157718837,
+   "planet_only_hit": true,
+   "residual_rms": 0.0017238300407191227
+  },
+  "features": [
+   23.0,
+   1.3813118244697542,
+   10.0,
+   14.805284516974742,
+   0.8046681428225175,
+   1.0,
+   40.44172157718837,
+   0.7333333333333333,
+   1.0,
+   0.0017238300407191227,
+   1.0
+  ],
+  "probability": 0.999047704185456
+ },
+ {
+  "flight_ticks": 67,
+  "miss_distance": 3.314871824995548,
+  "velocity": 10,
+  "noise_scale": 0.0678463264133441,
+  "paths_fitted": 101,
+  "path": {
+   "covered_fraction": 0.88,
+   "minimum_clearance": 44.49133026951656,
+   "planet_only_hit": false,
+   "residual_rms": 0.004825795074842976
+  },
+  "features": [
+   67.0,
+   3.314871824995548,
+   10.0,
+   4.545703869694054,
+   6.666749174406927,
+   1.0,
+   44.49133026951656,
+   0.88,
+   1.0,
+   0.004825795074842976,
+   0.0
+  ],
+  "probability": 0.9308613156091888
+ },
+ {
+  "flight_ticks": 14,
+  "miss_distance": 1.8726975185689283,
+  "velocity": 18,
+  "noise_scale": 0.16792127057769687,
+  "paths_fitted": 40,
+  "path": {
+   "covered_fraction": 0.07692307692307693,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.06851159609542107
+  },
+  "features": [
+   14.0,
+   1.8726975185689283,
+   18.0,
+   2.350897788087756,
+   2.2135943621178655,
+   1.0,
+   100.0,
+   0.07692307692307693,
+   1.0,
+   0.06851159609542107,
+   0.0
+  ],
+  "probability": 0.4969896540089194
+ },
+ {
+  "flight_ticks": 67,
+  "miss_distance": 3.768698610881071,
+  "velocity": 8,
+  "noise_scale": 1.0,
+  "paths_fitted": 31,
+  "path": {
+   "covered_fraction": 0.35135135135135137,
+   "minimum_clearance": 44.381715457646045,
+   "planet_only_hit": false,
+   "residual_rms": 0.0865076111853308
+  },
+  "features": [
+   67.0,
+   3.768698610881071,
+   8.0,
+   67.0,
+   12.03355523579392,
+   1.0,
+   44.381715457646045,
+   0.35135135135135137,
+   1.0,
+   0.0865076111853308,
+   0.0
+  ],
+  "probability": 0.10151068582388821
+ },
+ {
+  "flight_ticks": 127,
+  "miss_distance": 2.7723562190257476,
+  "velocity": 6,
+  "noise_scale": 0.969233234476344,
+  "paths_fitted": 11,
+  "path": {
+   "covered_fraction": 0.09523809523809523,
+   "minimum_clearance": 19.28930095898381,
+   "planet_only_hit": false,
+   "residual_rms": 0.10799436004960217
+  },
+  "features": [
+   127.0,
+   2.7723562190257476,
+   6.0,
+   123.09262077849569,
+   38.29194076137598,
+   1.0,
+   19.28930095898381,
+   0.09523809523809523,
+   1.0,
+   0.10799436004960217,
+   0.0
+  ],
+  "probability": 0.0029906659456461118
+ },
+ {
+  "flight_ticks": 39,
+  "miss_distance": 1.677851714825878,
+  "velocity": 9,
+  "noise_scale": 1.296820407381014e-05,
+  "paths_fitted": 227,
+  "path": {
+   "covered_fraction": 0.2857142857142857,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   39.0,
+   1.677851714825878,
+   9.0,
+   0.0005057599588785954,
+   2.5885209152398905,
+   1.0,
+   100.0,
+   0.2857142857142857,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9996676285859417
+ },
+ {
+  "flight_ticks": 10,
+  "miss_distance": 1.7071163583955522,
+  "velocity": 33,
+  "noise_scale": 0.00016817422927589286,
+  "paths_fitted": 1146,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   10.0,
+   1.7071163583955522,
+   33.0,
+   0.0016817422927589286,
+   0.29539809563369557,
+   1.0,
+   100.0,
+   1.0,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9998651779180207
+ },
+ {
+  "flight_ticks": 160,
+  "miss_distance": 1.156966739987963,
+  "velocity": 5,
+  "noise_scale": 1.0,
+  "paths_fitted": 16,
+  "path": {
+   "covered_fraction": 0.0,
+   "minimum_clearance": 99.24722472315328,
+   "planet_only_hit": false,
+   "residual_rms": 0.06561622265641665
+  },
+  "features": [
+   160.0,
+   1.156966739987963,
+   5.0,
+   160.0,
+   40.0,
+   1.0,
+   99.24722472315328,
+   0.0,
+   1.0,
+   0.06561622265641665,
+   0.0
+  ],
+  "probability": 0.004048345360613653
+ },
+ {
+  "flight_ticks": 59,
+  "miss_distance": 0.6070040378144386,
+  "velocity": 8,
+  "noise_scale": 0.00027727242899076474,
+  "paths_fitted": 309,
+  "path": {
+   "covered_fraction": 0.06896551724137931,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   59.0,
+   0.6070040378144386,
+   8.0,
+   0.016359073310455118,
+   3.356392731532588,
+   1.0,
+   100.0,
+   0.06896551724137931,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9991273542065519
+ },
+ {
+  "flight_ticks": 18,
+  "miss_distance": 1.198569377692802,
+  "velocity": 23,
+  "noise_scale": 0.0002604733417519463,
+  "paths_fitted": 971,
+  "path": {
+   "covered_fraction": 0.9583333333333334,
+   "minimum_clearance": 85.06017221525073,
+   "planet_only_hit": true,
+   "residual_rms": 4.607915973265408e-05
+  },
+  "features": [
+   18.0,
+   1.198569377692802,
+   23.0,
+   0.0046885201515350335,
+   0.577647489425112,
+   1.0,
+   85.06017221525073,
+   0.9583333333333334,
+   1.0,
+   4.607915973265408e-05,
+   1.0
+  ],
+  "probability": 0.999918096431176
+ },
+ {
+  "flight_ticks": 20,
+  "miss_distance": 1.2885265502171148,
+  "velocity": 12,
+  "noise_scale": 0.21561517942426223,
+  "paths_fitted": 1031,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 38.24222846421833,
+   "planet_only_hit": true,
+   "residual_rms": 0.002099657088921208
+  },
+  "features": [
+   20.0,
+   1.2885265502171148,
+   12.0,
+   4.3123035884852445,
+   0.6228746598642996,
+   1.0,
+   38.24222846421833,
+   1.0,
+   1.0,
+   0.002099657088921208,
+   1.0
+  ],
+  "probability": 0.9995506253411555
+ },
+ {
+  "flight_ticks": 91,
+  "miss_distance": 0.5642058656866009,
+  "velocity": 7,
+  "noise_scale": 3.2096613336411436e-05,
+  "paths_fitted": 345,
+  "path": {
+   "covered_fraction": 0.627906976744186,
+   "minimum_clearance": 58.51682712793881,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   91.0,
+   0.5642058656866009,
+   7.0,
+   0.0029207918136134408,
+   4.899275308729306,
+   1.0,
+   58.51682712793881,
+   0.627906976744186,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9947239113047517
+ },
+ {
+  "flight_ticks": 34,
+  "miss_distance": 3.876929765647354,
+  "velocity": 9,
+  "noise_scale": 7.010544887382523e-05,
+  "paths_fitted": 541,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   34.0,
+   3.876929765647354,
+   9.0,
+   0.002383585261710058,
+   1.4617741733339824,
+   1.0,
+   100.0,
+   1.0,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9991664906299919
+ },
+ {
+  "flight_ticks": 75,
+  "miss_distance": 0.9536990380451196,
+  "velocity": 12,
+  "noise_scale": 0.00022279465575567663,
+  "paths_fitted": 601,
+  "path": {
+   "covered_fraction": 0.3275862068965517,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   75.0,
+   0.9536990380451196,
+   12.0,
+   0.016709599181675746,
+   3.0593138116800156,
+   1.0,
+   100.0,
+   0.3275862068965517,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9991607087590676
+ },
+ {
+  "flight_ticks": 28,
+  "miss_distance": 2.844506516703445,
+  "velocity": 12,
+  "noise_scale": 0.00030452418857761373,
+  "paths_fitted": 720,
+  "path": {
+   "covered_fraction": 0.95,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   28.0,
+   2.844506516703445,
+   12.0,
+   0.008526677280173185,
+   1.0434983894999017,
+   1.0,
+   100.0,
+   0.95,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9997250007593769
+ },
+ {
+  "flight_ticks": 12,
+  "miss_distance": 3.4134937208618905,
+  "velocity": 28,
+  "noise_scale": 0.06177478318092169,
+  "paths_fitted": 70,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.013816716753857051
+  },
+  "features": [
+   12.0,
+   3.4134937208618905,
+   28.0,
+   0.7412973981710602,
+   1.4342743312012722,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   0.013816716753857051,
+   1.0
+  ],
+  "probability": 0.9985647021288673
+ },
+ {
+  "flight_ticks": 25,
+  "miss_distance": 3.441202092713459,
+  "velocity": 9,
+  "noise_scale": 0.00047165628993598254,
+  "paths_fitted": 118,
+  "path": {
+   "covered_fraction": 0.0,
+   "minimum_clearance": 51.23355213407132,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   25.0,
+   3.441202092713459,
+   9.0,
+   0.011791407248399563,
+   2.3014365447458083,
+   1.0,
+   51.23355213407132,
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9970333894350535
+ },
+ {
+  "flight_ticks": 51,
+  "miss_distance": 3.1670755404811377,
+  "velocity": 4,
+  "noise_scale": 0.00047165628993598254,
+  "paths_fitted": 118,
+  "path": {
+   "covered_fraction": 0.125,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   51.0,
+   3.1670755404811377,
+   4.0,
+   0.02405447078673511,
+   4.694930551281449,
+   1.0,
+   100.0,
+   0.125,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9972437706682026
+ },
+ {
+  "flight_ticks": 34,
+  "miss_distance": 2.4717665995590505,
+  "velocity": 8,
+  "noise_scale": 0.0008811699569703796,
+  "paths_fitted": 643,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 1.6863461458424326e-05
+  },
+  "features": [
+   34.0,
+   2.4717665995590505,
+   8.0,
+   0.029959778536992904,
+   1.3408291114326683,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   1.6863461458424326e-05,
+   1.0
+  ],
+  "probability": 0.9997810433809154
+ },
+ {
+  "flight_ticks": 66,
+  "miss_distance": 1.7413244646435306,
+  "velocity": 24,
+  "noise_scale": 0.0003560248461708889,
+  "paths_fitted": 1654,
+  "path": {
+   "covered_fraction": 0.989247311827957,
+   "minimum_clearance": 84.41427003550191,
+   "planet_only_hit": true,
+   "residual_rms": 6.688598989369679e-05
+  },
+  "features": [
+   66.0,
+   1.7413244646435306,
+   24.0,
+   0.023497639847278668,
+   1.6228417906961812,
+   1.0,
+   84.41427003550191,
+   0.989247311827957,
+   1.0,
+   6.688598989369679e-05,
+   1.0
+  ],
+  "probability": 0.9995448581501306
+ },
+ {
+  "flight_ticks": 108,
+  "miss_distance": 2.5455803650589184,
+  "velocity": 7,
+  "noise_scale": 0.44241362252029215,
+  "paths_fitted": 1186,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 61.90583223659689,
+   "planet_only_hit": false,
+   "residual_rms": 0.013011291631686945
+  },
+  "features": [
+   108.0,
+   2.5455803650589184,
+   7.0,
+   47.78067123219155,
+   3.1360386823508213,
+   1.0,
+   61.90583223659689,
+   1.0,
+   1.0,
+   0.013011291631686945,
+   0.0
+  ],
+  "probability": 0.8037280758197918
+ },
+ {
+  "flight_ticks": 51,
+  "miss_distance": 1.007116337527222,
+  "velocity": 8,
+  "noise_scale": 0.08183829123186533,
+  "paths_fitted": 1573,
+  "path": {
+   "covered_fraction": 0.9523809523809523,
+   "minimum_clearance": 57.107106515446226,
+   "planet_only_hit": true,
+   "residual_rms": 0.0029188482781104543
+  },
+  "features": [
+   51.0,
+   1.007116337527222,
+   8.0,
+   4.173752852825132,
+   1.285895909431213,
+   1.0,
+   57.107106515446226,
+   0.9523809523809523,
+   1.0,
+   0.0029188482781104543,
+   1.0
+  ],
+  "probability": 0.9992727200907715
+ },
+ {
+  "flight_ticks": 33,
+  "miss_distance": 0.12504831732016727,
+  "velocity": 17,
+  "noise_scale": 1.0,
+  "paths_fitted": 44,
+  "path": {
+   "covered_fraction": 0.3333333333333333,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.017238796468868188
+  },
+  "features": [
+   33.0,
+   0.12504831732016727,
+   17.0,
+   33.0,
+   4.9749371855331,
+   1.0,
+   100.0,
+   0.3333333333333333,
+   1.0,
+   0.017238796468868188,
+   0.0
+  ],
+  "probability": 0.9418527640824564
+ },
+ {
+  "flight_ticks": 22,
+  "miss_distance": 1.3204014352748785,
+  "velocity": 17,
+  "noise_scale": 0.039884797731164615,
+  "paths_fitted": 1044,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 10.333908111513573,
+   "planet_only_hit": false,
+   "residual_rms": 0.00651040643166935
+  },
+  "features": [
+   22.0,
+   1.3204014352748785,
+   17.0,
+   0.8774655500856215,
+   0.6808829066491903,
+   1.0,
+   10.333908111513573,
+   1.0,
+   1.0,
+   0.00651040643166935,
+   0.0
+  ],
+  "probability": 0.9842525592903607
+ },
+ {
+  "flight_ticks": 17,
+  "miss_distance": 3.208252780794503,
+  "velocity": 13,
+  "noise_scale": 0.022725672715084484,
+  "paths_fitted": 1621,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.00028642865597502265
+  },
+  "features": [
+   17.0,
+   3.208252780794503,
+   13.0,
+   0.3863364361564362,
+   0.4222380954550965,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   0.00028642865597502265,
+   1.0
+  ],
+  "probability": 0.9997852728556225
+ },
+ {
+  "flight_ticks": 38,
+  "miss_distance": 0.3258693702591524,
+  "velocity": 12,
+  "noise_scale": 0.29471100793007726,
+  "paths_fitted": 1110,
+  "path": {
+   "covered_fraction": 0.9642857142857143,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.09182084754665071
+  },
+  "features": [
+   38.0,
+   0.3258693702591524,
+   12.0,
+   11.199018301342935,
+   1.1405704278565618,
+   1.0,
+   100.0,
+   0.9642857142857143,
+   1.0,
+   0.09182084754665071,
+   0.0
+  ],
+  "probability": 0.8974675705646705
+ },
+ {
+  "flight_ticks": 122,
+  "miss_distance": 0.6267553140325779,
+  "velocity": 10,
+  "noise_scale": 0.15774743510492462,
+  "paths_fitted": 2612,
+  "path": {
+   "covered_fraction": 0.4117647058823529,
+   "minimum_clearance": 98.79343819068768,
+   "planet_only_hit": false,
+   "residual_rms": 0.016753348863506247
+  },
+  "features": [
+   122.0,
+   0.6267553140325779,
+   10.0,
+   19.245187082800804,
+   2.3871144645942386,
+   1.0,
+   98.79343819068768,
+   0.4117647058823529,
+   1.0,
+   0.016753348863506247,
+   0.0
+  ],
+  "probability": 0.7912218532447349
+ },
+ {
+  "flight_ticks": 37,
+  "miss_distance": 1.56716153357387,
+  "velocity": 12,
+  "noise_scale": 0.1844254362170942,
+  "paths_fitted": 3141,
+  "path": {
+   "covered_fraction": 0.9285714285714286,
+   "minimum_clearance": 78.86645892474543,
+   "planet_only_hit": false,
+   "residual_rms": 0.0221005659234976
+  },
+  "features": [
+   37.0,
+   1.56716153357387,
+   12.0,
+   6.823741140032485,
+   0.6601881973390333,
+   1.0,
+   78.86645892474543,
+   0.9285714285714286,
+   1.0,
+   0.0221005659234976,
+   0.0
+  ],
+  "probability": 0.9872369998572217
+ },
+ {
+  "flight_ticks": 68,
+  "miss_distance": 0.5372642475690657,
+  "velocity": 12,
+  "noise_scale": 0.7548396019890073,
+  "paths_fitted": 3616,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 44.38805533386345,
+   "planet_only_hit": true,
+   "residual_rms": 0.033066783107232614
+  },
+  "features": [
+   68.0,
+   0.5372642475690657,
+   12.0,
+   51.3290929352525,
+   1.1308231789041567,
+   1.0,
+   44.38805533386345,
+   1.0,
+   1.0,
+   0.033066783107232614,
+   1.0
+  ],
+  "probability": 0.9675440611356009
+ },
+ {
+  "flight_ticks": 41,
+  "miss_distance": 0.6295574544141986,
+  "velocity": 4,
+  "noise_scale": 0.969233234476344,
+  "paths_fitted": 3763,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.676717377123899
+  },
+  "features": [
+   41.0,
+   0.6295574544141986,
+   4.0,
+   39.73856261353011,
+   0.6683696911992187,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   0.676717377123899,
+   0.0
+  ],
+  "probability": 0.020266421666332912
+ },
+ {
+  "flight_ticks": 49,
+  "miss_distance": 2.6461083823500346,
+  "velocity": 11,
+  "noise_scale": 0.6257840096045911,
+  "paths_fitted": 4599,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 93.53410373908397,
+   "planet_only_hit": false,
+   "residual_rms": 0.004961720724264404
+  },
+  "features": [
+   49.0,
+   2.6461083823500346,
+   11.0,
+   30.663416470624966,
+   0.7225441268328877,
+   1.0,
+   93.53410373908397,
+   1.0,
+   1.0,
+   0.004961720724264404,
+   0.0
+  ],
+  "probability": 0.9927668699907924
+ },
+ {
+  "flight_ticks": 22,
+  "miss_distance": 3.4940182012717593,
+  "velocity": 11,
+  "noise_scale": 0.2368069475864729,
+  "paths_fitted": 4976,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.004747306129744242
+  },
+  "features": [
+   22.0,
+   3.4940182012717593,
+   11.0,
+   5.209752846902403,
+   0.3118763874180585,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   0.004747306129744242,
+   0.0
+  ],
+  "probability": 0.9954630502603387
+ },
+ {
+  "flight_ticks": 27,
+  "miss_distance": 0.028269763631112235,
+  "velocity": 10,
+  "noise_scale": 0.1963198549366059,
+  "paths_fitted": 5849,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 41.838510012527166,
+   "planet_only_hit": false,
+   "residual_rms": 0.018466960746173773
+  },
+  "features": [
+   27.0,
+   0.028269763631112235,
+   10.0,
+   5.300636083288359,
+   0.3530392188305489,
+   1.0,
+   41.838510012527166,
+   1.0,
+   1.0,
+   0.018466960746173773,
+   0.0
+  ],
+  "probability": 0.9876314608354704
+ },
+ {
+  "flight_ticks": 72,
+  "miss_distance": 3.5209423829778395,
+  "velocity": 14,
+  "noise_scale": 0.17325166389741178,
+  "paths_fitted": 6643,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 45.90753785577853,
+   "planet_only_hit": false,
+   "residual_rms": 0.14928284550480997
+  },
+  "features": [
+   72.0,
+   3.5209423829778395,
+   14.0,
+   12.474119800613648,
+   0.8833857111233405,
+   1.0,
+   45.90753785577853,
+   1.0,
+   1.0,
+   0.14928284550480997,
+   0.0
+  ],
+  "probability": 0.18141383740126313
+ },
+ {
+  "flight_ticks": 38,
+  "miss_distance": 1.3038299393973773,
+  "velocity": 7,
+  "noise_scale": 4.67002968427987e-05,
+  "paths_fitted": 439,
+  "path": {
+   "covered_fraction": 0.8636363636363636,
+   "minimum_clearance": 34.68335632799422,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   38.0,
+   1.3038299393973773,
+   7.0,
+   0.0017746112800263506,
+   1.8136410476327212,
+   1.0,
+   34.68335632799422,
+   0.8636363636363636,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9989410104215477
+ },
+ {
+  "flight_ticks": 34,
+  "miss_distance": 3.501744077565143,
+  "velocity": 9,
+  "noise_scale": 6.383173758881612e-05,
+  "paths_fitted": 471,
+  "path": {
+   "covered_fraction": 0.9444444444444444,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   34.0,
+   3.501744077565143,
+   9.0,
+   0.002170279078019748,
+   1.5666373037859107,
+   1.0,
+   100.0,
+   0.9444444444444444,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.9993350463976118
+ },
+ {
+  "flight_ticks": 24,
+  "miss_distance": 3.4951354169454496,
+  "velocity": 12,
+  "noise_scale": 0.0006056186642184442,
+  "paths_fitted": 1691,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 3.23222483161522e-05
+  },
+  "features": [
+   24.0,
+   3.4951354169454496,
+   12.0,
+   0.01453484794124266,
+   0.583632459702957,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   3.23222483161522e-05,
+   1.0
+  ],
+  "probability": 0.999642276148309
+ },
+ {
+  "flight_ticks": 34,
+  "miss_distance": 1.4610467709828183,
+  "velocity": 22,
+  "noise_scale": 0.09871582244479976,
+  "paths_fitted": 4603,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 24.810860332129764,
+   "planet_only_hit": true,
+   "residual_rms": 0.0002097807997800771
+  },
+  "features": [
+   34.0,
+   1.4610467709828183,
+   22.0,
+   3.3563379631231918,
+   0.501139262584782,
+   1.0,
+   24.810860332129764,
+   1.0,
+   1.0,
+   0.0002097807997800771,
+   1.0
+  ],
+  "probability": 0.9989646374766012
+ },
+ {
+  "flight_ticks": 18,
+  "miss_distance": 3.204653663336419,
+  "velocity": 16,
+  "noise_scale": 0.0006862558525075278,
+  "paths_fitted": 4655,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 75.91526456029545,
+   "planet_only_hit": true,
+   "residual_rms": 0.00012806839722863536
+  },
+  "features": [
+   18.0,
+   3.204653663336419,
+   16.0,
+   0.0123526053451355,
+   0.2638230048218968,
+   1.0,
+   75.91526456029545,
+   1.0,
+   1.0,
+   0.00012806839722863536,
+   1.0
+  ],
+  "probability": 0.9996761917931747
+ },
+ {
+  "flight_ticks": 11,
+  "miss_distance": 1.2121710087526938,
+  "velocity": 20,
+  "noise_scale": 1.0,
+  "paths_fitted": 5582,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 7.397841620494403e-05
+  },
+  "features": [
+   11.0,
+   1.2121710087526938,
+   20.0,
+   11.0,
+   0.14723049393613852,
+   1.0,
+   100.0,
+   1.0,
+   1.0,
+   7.397841620494403e-05,
+   1.0
+  ],
+  "probability": 0.9999404503515414
+ },
+ {
+  "flight_ticks": 144,
+  "miss_distance": 2.494290331849502,
+  "velocity": 11,
+  "noise_scale": 0.0016984995472323712,
+  "paths_fitted": 6040,
+  "path": {
+   "covered_fraction": 0.55,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": true,
+   "residual_rms": 0.0011486978443624436
+  },
+  "features": [
+   144.0,
+   2.494290331849502,
+   11.0,
+   0.24458393480146146,
+   1.8528660455579233,
+   1.0,
+   100.0,
+   0.55,
+   1.0,
+   0.0011486978443624436,
+   1.0
+  ],
+  "probability": 0.9958598113327529
+ },
+ {
+  "flight_ticks": 50,
+  "miss_distance": 2.686872630437903,
+  "velocity": 10,
+  "noise_scale": 0.1902797279921332,
+  "paths_fitted": 473,
+  "path": {
+   "covered_fraction": 0.7,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.006852978383509154
+  },
+  "features": [
+   50.0,
+   2.686872630437903,
+   10.0,
+   9.51398639960666,
+   2.299002449358514,
+   1.0,
+   100.0,
+   0.7,
+   1.0,
+   0.006852978383509154,
+   0.0
+  ],
+  "probability": 0.9850833640258693
+ },
+ {
+  "flight_ticks": 129,
+  "miss_distance": 3.5522040616015995,
+  "velocity": 10,
+  "noise_scale": 0.00016817422927589286,
+  "paths_fitted": 1092,
+  "path": {
+   "covered_fraction": 0.48,
+   "minimum_clearance": 54.163327238074324,
+   "planet_only_hit": true,
+   "residual_rms": null
+  },
+  "features": [
+   129.0,
+   3.5522040616015995,
+   10.0,
+   0.02169447557659018,
+   3.903717585713776,
+   1.0,
+   54.163327238074324,
+   0.48,
+   0.0,
+   0.0,
+   1.0
+  ],
+  "probability": 0.8857909597380208
+ },
+ {
+  "flight_ticks": 9,
+  "miss_distance": 2.543890916208606,
+  "velocity": 25,
+  "noise_scale": 0.00026874165318183134,
+  "paths_fitted": 1530,
+  "path": {
+   "covered_fraction": 1.0,
+   "minimum_clearance": 93.84337692557402,
+   "planet_only_hit": true,
+   "residual_rms": 6.833930201238552e-05
+  },
+  "features": [
+   9.0,
+   2.543890916208606,
+   25.0,
+   0.002418674878636482,
+   0.23008949665421113,
+   1.0,
+   93.84337692557402,
+   1.0,
+   1.0,
+   6.833930201238552e-05,
+   1.0
+  ],
+  "probability": 0.9998559598395408
+ },
+ {
+  "flight_ticks": 85,
+  "miss_distance": 0.45673659800901223,
+  "velocity": 4,
+  "noise_scale": 0.07,
+  "paths_fitted": 1,
+  "path": {
+   "covered_fraction": 0.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.008807489895788653
+  },
+  "features": [
+   85.0,
+   0.45673659800901223,
+   4.0,
+   5.95,
+   85.0,
+   1.0,
+   100.0,
+   0.0,
+   1.0,
+   0.008807489895788653,
+   0.0
+  ],
+  "probability": 0.025551717544807683
+ },
+ {
+  "flight_ticks": 157,
+  "miss_distance": 3.5878266883526506,
+  "velocity": 7,
+  "noise_scale": 1.0,
+  "paths_fitted": 33,
+  "path": {
+   "covered_fraction": 0.0,
+   "minimum_clearance": 100.0,
+   "planet_only_hit": false,
+   "residual_rms": 0.024254954789824718
+  },
+  "features": [
+   157.0,
+   3.5878266883526506,
+   7.0,
+   157.0,
+   27.33019198504456,
+   1.0,
+   100.0,
+   0.0,
+   1.0,
+   0.024254954789824718,
+   0.0
+  ],
+  "probability": 0.035766006664717666
+ },
+ {
+  "flight_ticks": 43,
+  "miss_distance": 3.485882206963463,
+  "velocity": 18,
+  "noise_scale": 0.14819000116288725,
+  "paths_fitted": 129,
+  "path": {
+   "covered_fraction": 0.3404255319148936,
+   "minimum_clearance": 61.434575432585795,
+   "planet_only_hit": true,
+   "residual_rms": 0.003331737110025975
+  },
+  "features": [
+   43.0,
+   3.485882206963463,
+   18.0,
+   6.372170050004152,
+   3.7859388972001824,
+   1.0,
+   61.434575432585795,
+   0.3404255319148936,
+   1.0,
+   0.003331737110025975,
+   1.0
+  ],
+  "probability": 0.9764263425441002
+ }
+]

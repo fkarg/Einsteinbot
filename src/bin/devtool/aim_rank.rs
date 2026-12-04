@@ -5,20 +5,18 @@ use crate::{
     targeting::{PLAYER_RADIUS, fly},
     world,
 };
-use einsteinbot::coverage::path_cells;
 use einsteinbot::estimator::{
     FogModel, ResidualCorrection, ResidualModel, belief_uncertainty, residual_correction,
     residual_posterior, unseen_fog,
 };
 use einsteinbot::map::{PlanetMap, Vec2};
 use einsteinbot::protocol::{Point, ServerEvent};
-use einsteinbot::simulation::{
-    ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
-};
+use einsteinbot::simulation::{ShotObservation, Termination, WorldParameters};
+use einsteinbot::strategy::hit_model::{self, PathFeatures};
 use einsteinbot::strategy::{BotState, TargetingSettings};
 use nalgebra::DMatrix;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -77,58 +75,6 @@ impl DispatchRoster {
     }
 }
 
-#[derive(Serialize)]
-struct PathFeatures {
-    minimum_clearance: f64,
-    covered_fraction: f64,
-    residual_rms: Option<f64>,
-    planet_only_hit: bool,
-}
-
-fn path_features(
-    map: &PlanetMap,
-    points: &[Point],
-    covered: &BTreeSet<(i32, i32)>,
-    correction: Option<&ResidualCorrection>,
-    planet_only_hit: bool,
-) -> PathFeatures {
-    let vectors: Vec<_> = points
-        .iter()
-        .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
-        .collect();
-    let mut minimum_clearance = 100.0_f64;
-    for pair in vectors.windows(2) {
-        let delta = Vec2::new(pair[1].x - pair[0].x, pair[1].y - pair[0].y);
-        let length2 = delta.norm_squared();
-        for planet in &map.planets {
-            let offset = Vec2::new(planet.x - pair[0].x, planet.y - pair[0].y);
-            let fraction = if length2 > 0.0 {
-                ((offset.x * delta.x + offset.y * delta.y) / length2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let distance = (offset.x - fraction * delta.x).hypot(offset.y - fraction * delta.y);
-            minimum_clearance = minimum_clearance.min(distance - planet.radius);
-        }
-    }
-    let cells = path_cells(points);
-    PathFeatures {
-        minimum_clearance,
-        covered_fraction: cells.intersection(covered).count() as f64 / cells.len().max(1) as f64,
-        residual_rms: correction
-            .filter(|_| !vectors.is_empty())
-            .map(|correction| {
-                (vectors
-                    .iter()
-                    .map(|&p| correction.at(p).norm_squared())
-                    .sum::<f64>()
-                    / vectors.len() as f64)
-                    .sqrt()
-            }),
-        planet_only_hit,
-    }
-}
-
 fn recorded_path_features(
     map: &PlanetMap,
     covered: &BTreeSet<(i32, i32)>,
@@ -137,43 +83,27 @@ fn recorded_path_features(
     own: u32,
     candidate: &Candidate,
 ) -> Option<PathFeatures> {
-    let max_samples = TargetingSettings::default().max_simulation_ticks;
-    let (planet_path, players) = fly(
+    let players: Vec<(u32, Vec2)> = state
+        .player_positions()
+        .iter()
+        .map(|(id, p)| (*id, Vec2::new(f64::from(p.x), f64::from(p.y))))
+        .collect();
+    hit_model::path_features(
         map,
-        state,
-        own,
-        candidate.velocity,
-        candidate.angle_degrees,
-        max_samples,
-    )?;
-    let planet_only_hit = planet_path.termination == Termination::PlayerCollision(candidate.victim);
-    let path = if let Some(correction) = correction {
-        let shot = ShotObservation {
-            player_id: own,
-            angle_degrees: candidate.angle_degrees,
-            velocity: f64::from(candidate.velocity),
-            points: vec![state.player_positions().get(&own)?.clone()],
-        };
-        simulate_corrected_targeting_shot(
-            map,
-            Some(correction),
-            &shot,
-            WorldParameters::default(),
-            max_samples,
-            &players,
-            PLAYER_RADIUS,
-        )
-        .ok()?
-    } else {
-        planet_path
-    };
-    Some(path_features(
-        map,
-        &path.points,
-        covered,
         correction,
-        planet_only_hit,
-    ))
+        WorldParameters::default(),
+        &hit_model::Shot {
+            own,
+            launch: state.player_positions().get(&own)?,
+            velocity: candidate.velocity,
+            angle_degrees: candidate.angle_degrees,
+            victim: candidate.victim,
+        },
+        &players,
+        covered,
+        TargetingSettings::default().max_simulation_ticks,
+        PLAYER_RADIUS,
+    )
 }
 
 /// Distance within which a terminal point counts as hitting a player (radius 4 plus slack, as
@@ -656,23 +586,6 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn path_features_measure_clearance_and_dispatch_coverage() {
-        let map = PlanetMap {
-            planets: vec![einsteinbot::protocol::Planet {
-                x: 130.0,
-                y: 120.0,
-                radius: 5.0,
-                mass: 100.0,
-            }],
-        };
-        let points = [Point { x: 101.0, y: 100.0 }, Point { x: 160.0, y: 100.0 }];
-        let features = path_features(&map, &points, &[(6, 5)].into(), None, true);
-        assert_eq!(features.minimum_clearance, 15.0);
-        assert_eq!(features.covered_fraction, 1.0 / 3.0);
-        assert_eq!(features.residual_rms, None);
-    }
 
     #[test]
     fn a_closer_player_is_a_miss_for_the_intended_target() {

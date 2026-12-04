@@ -21,7 +21,7 @@ use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChang
 use crate::protocol::{ClientCommand, EventParser, Point, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, Priority, TIGHT_LEVEL};
 use crate::strategy::{
-    BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice,
+    BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, Ranker, ShotChoice,
     ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming, VerifiedRoutes, WaitReason,
     live_compute_workers,
 };
@@ -54,6 +54,18 @@ const CENTRE_HITS_ENV: &str = "EINSTEINBOT_CENTRE_HITS";
 /// `0` forecasts only our own in-flight shots in ordinary targeting; `1` (P9, the default)
 /// also other players'. Unset keeps the settings file.
 const OPPONENT_FORECAST_ENV: &str = "EINSTEINBOT_OPPONENT_FORECAST";
+/// Experimental (P7 A/B): `heuristic` (default) or `model` hit ranking (`strategy::Ranker`).
+const RANKER_ENV: &str = "EINSTEINBOT_RANKER";
+
+fn ranker_from_env() -> ClientResult<Ranker> {
+    match std::env::var(RANKER_ENV).ok().as_deref().map(str::trim) {
+        None | Some("" | "heuristic") => Ok(Ranker::Heuristic),
+        Some("model") => Ok(Ranker::Model),
+        Some(other) => {
+            Err(format!("{RANKER_ENV} must be heuristic or model, not {other:?}").into())
+        }
+    }
+}
 
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -436,7 +448,7 @@ fn run_session(
     let mut aim = if aiming {
         let (wake, notify) = TargetWake::pair()?;
         target_wake = Some(wake);
-        let mut policy = TargetingPolicy::new(targeting_settings);
+        let mut policy = TargetingPolicy::new(targeting_settings).with_ranker(ranker_from_env()?);
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
         }

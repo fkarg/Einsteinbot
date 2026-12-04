@@ -317,24 +317,13 @@ impl BeliefRecord {
     }
 }
 
-/// Replay a capture map's recorded decisions with `settings` (P20 method). `beliefs[i]` is the
-/// belief of decision `i`. Bot state comes from the recorded events; while the policy waits the
-/// replay advances with the recorded game (one-second steps, energy +2.55/s, until 52). A true
-/// hit whose victim the recorded game repositions before our impact by someone else's shot is
-/// wasted.
-pub fn replay_capture(
-    world: &World,
-    settings: TargetingSettings,
-    beliefs: &[Option<BeliefRecord>],
-    threads: usize,
-) -> Vec<Outcome> {
+/// Repositions per player: (time, the killer shot (shooter, begin time) when attributable).
+pub type Repositions = HashMap<u32, Vec<(i64, Option<(u32, i64)>)>>;
+
+/// A capture map's repositions and its distinct finished paths `(sequence, time, path)`.
+pub fn history(world: &World) -> (Repositions, Vec<(i64, i64, ShotObservation)>) {
     let events = &world.events;
-    let decisions = &world.decisions;
-    let truth = PlanetMap {
-        planets: world.truth.clone(),
-    };
-    // Repositions per player: (time, killer shot (shooter, begin time) when attributable).
-    let mut repos: HashMap<u32, Vec<(i64, Option<(u32, i64)>)>> = HashMap::new();
+    let mut repos: Repositions = HashMap::new();
     let mut last_pos: HashMap<u32, (f32, f32)> = HashMap::new();
     let mut begins: Vec<(u32, f64, f64, i64)> = vec![];
     let mut fins: Vec<(i64, i64, ShotObservation)> = vec![];
@@ -384,6 +373,45 @@ pub fn replay_capture(
             _ => {}
         }
     }
+    (repos, fins)
+}
+
+/// Whether `victim` is repositioned after `fire_ms` and before `impact_ms` by anything but an
+/// own shot begun at or after `decided_ms` (a true hit then lands on nobody).
+pub fn wasted(
+    repos: &Repositions,
+    victim: u32,
+    own: u32,
+    decided_ms: i64,
+    fire_ms: i64,
+    impact_ms: f64,
+) -> bool {
+    repos.get(&victim).is_some_and(|r| {
+        r.iter().any(|(t, killer)| {
+            (*t as f64) > fire_ms as f64
+                && (*t as f64) < impact_ms
+                && !killer.is_some_and(|(shooter, begun)| shooter == own && begun >= decided_ms)
+        })
+    })
+}
+
+/// Replay a capture map's recorded decisions with `settings` (P20 method). `beliefs[i]` is the
+/// belief of decision `i`. Bot state comes from the recorded events; while the policy waits the
+/// replay advances with the recorded game (one-second steps, energy +2.55/s, until 52). A true
+/// hit whose victim the recorded game repositions before our impact by someone else's shot is
+/// wasted.
+pub fn replay_capture(
+    world: &World,
+    settings: TargetingSettings,
+    beliefs: &[Option<BeliefRecord>],
+    threads: usize,
+) -> Vec<Outcome> {
+    let events = &world.events;
+    let decisions = &world.decisions;
+    let truth = PlanetMap {
+        planets: world.truth.clone(),
+    };
+    let (repos, fins) = history(world);
     // Each bot's state (shared world events and its own) at every decision.
     let mut states: HashMap<&str, (BotState, usize)> = HashMap::new();
     let mut at_decision: Vec<(BotState, usize)> = Vec::with_capacity(decisions.len());
@@ -487,14 +515,7 @@ pub fn replay_capture(
                     && p != own
                 {
                     o.hit = true;
-                    o.wasted = repos.get(&p).is_some_and(|r| {
-                        r.iter().any(|(t, killer)| {
-                            (*t as f64) > step_ts as f64
-                                && (*t as f64) < impact
-                                && !killer
-                                    .is_some_and(|(shooter, begun)| shooter == own && begun >= *dts)
-                        })
-                    });
+                    o.wasted = wasted(&repos, p, own, *dts, step_ts, impact);
                 }
                 o.miss_distance =
                     miss_distance(&path.points, &players, own, c.predicted_victim, o.hit);

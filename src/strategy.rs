@@ -1,5 +1,6 @@
 pub(crate) mod contact_grid;
 mod fractional;
+pub mod hit_model;
 mod near_miss;
 mod screen;
 use contact_grid::ContactGrid;
@@ -744,6 +745,9 @@ pub struct TargetingSettings {
     pub velocity_cost_ticks: f64,
     /// Multiplier for flight time in the ranking score, separate from impact offset.
     pub flight_cost_scale: f64,
+    /// Multiplier for the ticks until a shot is affordable in the ranking score, separate from
+    /// flight time: waiting does not add map error, its cost is target churn and own death.
+    pub wait_cost_scale: f64,
     /// Weight of the victim's inferred bounty (extra score points) when ranking hits; 0 off.
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
@@ -773,6 +777,7 @@ impl Default for TargetingSettings {
             energy_value: 0.0,
             velocity_cost_ticks: 0.0,
             flight_cost_scale: 1.0,
+            wait_cost_scale: 1.0,
             bounty_value: 1.0,
             residual_correction: true,
             centre_hits: true,
@@ -855,6 +860,8 @@ pub struct Decision {
     pub top_hits: Vec<HitSummary>,
     /// Measured passage used by an accepted own-route retry.
     pub observed_retry: Option<ObservedRetry>,
+    /// The hit model rerank of the deciding hit ranking (`Ranker::Model` only).
+    pub rerank: Option<hit_model::Rerank>,
     /// Centring of the chosen predicted hit; `None` when it did not run (switch off, no hit).
     pub centring: Option<HitCentring>,
     /// Other players' in-flight shots forecast for this decision; `None` when the switch is off
@@ -917,6 +924,8 @@ pub struct HitSummary {
     pub victim_bounty: Option<u32>,
     /// In-flight shots predicted to kill the victim before this hit would land.
     pub doomed_by: Vec<PredictedKill>,
+    /// The hit model's probability when the rerank scored this hit.
+    pub model_probability: Option<f64>,
 }
 
 impl Decision {
@@ -945,6 +954,7 @@ impl Decision {
             "observed_retry": self.observed_retry,
             "centring": self.centring,
             "opponent_forecast": self.opponent_forecast,
+            "rerank": self.rerank,
         })
     }
 }
@@ -964,10 +974,22 @@ pub(crate) fn live_compute_workers(
     (targeting, compute - targeting)
 }
 
+/// How predicted hits are ordered: `hit_score` alone, or its shortlist reranked by the frozen
+/// hit model (P7; `EINSTEINBOT_RANKER` selects it live for the A/B).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Ranker {
+    #[default]
+    Heuristic,
+    Model,
+}
+
 pub struct TargetingPolicy {
     settings: TargetingSettings,
     world: WorldParameters,
     pool: Option<Arc<rayon::ThreadPool>>,
+    /// Hits kept in `Decision::top_hits` (offline exports record every hit).
+    recorded_hits: usize,
+    ranker: Ranker,
 }
 
 impl Default for TargetingPolicy {
@@ -982,7 +1004,20 @@ impl TargetingPolicy {
             settings,
             world: WorldParameters::default(),
             pool: None,
+            recorded_hits: RECORDED_HITS,
+            ranker: Ranker::Heuristic,
         }
+    }
+
+    pub fn with_ranker(mut self, ranker: Ranker) -> Self {
+        self.ranker = ranker;
+        self
+    }
+
+    /// Record up to `count` ranked hits in `Decision::top_hits` (default `RECORDED_HITS`).
+    pub fn with_recorded_hits(mut self, count: usize) -> Self {
+        self.recorded_hits = count;
+        self
     }
 
     pub(crate) fn with_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
@@ -1283,6 +1318,21 @@ impl TargetingPolicy {
                 + FIRE_LATENCY_MS
                 + (choice.wait_ticks + choice.flight_ticks) as f64 * ms_per_tick
         };
+        let rerank_context = state.map_belief.as_ref().and_then(|belief| {
+            Some(hit_model::Context {
+                map,
+                correction,
+                world: self.world,
+                own: own_id,
+                launch: start,
+                roster: &players,
+                covered: &state.covered_cells,
+                max_samples,
+                target_radius: self.settings.target_radius,
+                noise_scale: belief.residual_model?.scale,
+                paths_fitted: belief.paths_fitted?,
+            })
+        });
         let rank_hits = |pool: &[ShotChoice], decision: &mut Decision| {
             let mut hits = pool
                 .iter()
@@ -1304,6 +1354,20 @@ impl TargetingPolicy {
                 hit.victim_bounty = state.player_bounty(hit.predicted_victim.unwrap());
             }
             hits.sort_by(|left, right| compare_hit_quality(left, right, &self.settings));
+            let mut probabilities = Vec::new();
+            if self.ranker == Ranker::Model {
+                let (mut rerank, scored) = match &rerank_context {
+                    Some(context) => {
+                        hit_model::HitModel::frozen().rerank(&mut hits, context, |hit| {
+                            time_and_reward_score(hit, &self.settings)
+                        })
+                    }
+                    None => (hit_model::Rerank::unavailable(), Vec::new()),
+                };
+                rerank.chosen_probability = scored.first().copied();
+                decision.rerank = Some(rerank);
+                probabilities = scored;
+            }
             decision.candidates = pool.len();
             decision.hits = hits.len();
             // Race other players for targets that our in-flight shots do not already cover.
@@ -1321,13 +1385,29 @@ impl TargetingPolicy {
                     .count();
                 decision.top_hits = hits
                     .iter()
-                    .take(RECORDED_HITS)
-                    .map(|hit| {
+                    .zip(
+                        probabilities
+                            .iter()
+                            .copied()
+                            .map(Some)
+                            .chain(std::iter::repeat(None)),
+                    )
+                    .take(self.recorded_hits)
+                    .map(|(hit, probability)| {
                         let victim = hit.predicted_victim.unwrap();
                         let impact = impact_ms(hit, now_ms);
-                        hit_summary(hit, victim, &self.settings, &kills, Some(impact))
+                        HitSummary {
+                            model_probability: probability,
+                            ..hit_summary(hit, victim, &self.settings, &kills, Some(impact))
+                        }
                     })
                     .collect();
+                if let Some(rerank) = &mut decision.rerank {
+                    rerank.chosen_probability = hits
+                        .iter()
+                        .position(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold)
+                        .and_then(|index| probabilities.get(index).copied());
+                }
                 if skipped == hits.len() {
                     if let Some(forecast) = &mut decision.opponent_forecast {
                         forecast.doomed_skips += skipped;
@@ -1759,11 +1839,18 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
 /// kill worth (1 + bounty_value * bounty) points. Flight time and launch energy each have a
 /// separate weight, leaving the impact and reward terms in the same units.
 fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
+    MISS_DISTANCE_TICKS * choice.miss_distance
+        + settings.velocity_cost_ticks * f64::from(choice.velocity)
+        + time_and_reward_score(choice, settings)
+}
+
+/// The flight and wait time costs and kill-value terms of the ranking scores; `hit_score` adds
+/// the impact offset and launch energy, the hit model rerank its probability instead.
+fn time_and_reward_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
     let gain = choice.victim_energy.unwrap_or(SPAWN_ENERGY) / 2.0;
     let bounty = f64::from(choice.victim_bounty.unwrap_or(0));
-    settings.flight_cost_scale * (choice.wait_ticks + choice.flight_ticks) as f64
-        + MISS_DISTANCE_TICKS * choice.miss_distance
-        + settings.velocity_cost_ticks * f64::from(choice.velocity)
+    settings.flight_cost_scale * choice.flight_ticks as f64
+        + settings.wait_cost_scale * choice.wait_ticks as f64
         - HIT_TICKS_PER_EFOLD
             * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
 }
@@ -1833,6 +1920,7 @@ fn hit_summary(
             .filter(|kill| kill.victim == victim && deadline.is_some_and(|at| kill.impact_ms < at))
             .copied()
             .collect(),
+        model_probability: None,
     }
 }
 
@@ -3144,6 +3232,168 @@ mod tests {
         assert_eq!(valued.predicted_victim, Some(2));
         // 20 plus the regeneration until our impact.
         assert!((20.0..26.0).contains(&valued.victim_energy.unwrap()));
+    }
+
+    #[test]
+    fn the_model_ranker_reorders_the_shortlist_and_falls_back_without_features() {
+        let mut state = two_target_state();
+        state.set_clock_ms(1_000);
+        let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        belief.paths_fitted = Some(40);
+        belief.residual_model = Some(ResidualModel {
+            scale: 0.8,
+            length: 150.0,
+            white: 0.1,
+            total_planets: None,
+        });
+        state.set_map_belief(Some(belief.clone()));
+        let decide = |state: &BotState, ranker| {
+            TargetingPolicy::default()
+                .with_recorded_hits(usize::MAX)
+                .with_ranker(ranker)
+                .decide(state, 30.0)
+        };
+        let heuristic = decide(&state, Ranker::Heuristic);
+        let reranked = decide(&state, Ranker::Model);
+        assert_eq!(heuristic.rerank, None);
+        let rerank = reranked.rerank.unwrap();
+        let model = hit_model::HitModel::frozen();
+        assert!(rerank.applied);
+        assert!(heuristic.hits > model.shortlist);
+        assert_eq!(rerank.shortlist, model.shortlist);
+
+        // The shortlist is the heuristic's prefix in model-score order; the rest keep their order.
+        let key = |hit: &HitSummary| (hit.velocity, hit.angle_degrees.to_bits(), hit.victim);
+        let (short, rest) = reranked.top_hits.split_at(model.shortlist);
+        let mut prefix: Vec<_> = heuristic.top_hits[..model.shortlist]
+            .iter()
+            .map(key)
+            .collect();
+        let mut reordered: Vec<_> = short.iter().map(key).collect();
+        prefix.sort();
+        reordered.sort();
+        assert_eq!(prefix, reordered);
+        assert_eq!(
+            rest.iter().map(key).collect::<Vec<_>>(),
+            heuristic.top_hits[model.shortlist..]
+                .iter()
+                .map(key)
+                .collect::<Vec<_>>()
+        );
+        let scores: Vec<f64> = short
+            .iter()
+            .map(|hit| {
+                let probability = hit.model_probability.unwrap();
+                (hit.wait_ticks + hit.flight_ticks) as f64
+                    - HIT_TICKS_PER_EFOLD * probability.max(model.probability_floor).ln()
+            })
+            .collect();
+        assert!(scores.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(rest.iter().all(|hit| hit.model_probability.is_none()));
+        let choice = reranked.choice.unwrap();
+        assert_eq!(
+            (choice.velocity, choice.angle_degrees),
+            (short[0].velocity, short[0].angle_degrees)
+        );
+        assert_eq!(rerank.chosen_probability, short[0].model_probability);
+
+        // The rerank sorts whatever order it gets: the shortlist reversed comes back the same.
+        let mut reversed: Vec<ShotChoice> = short
+            .iter()
+            .rev()
+            .map(|hit| ShotChoice {
+                velocity: hit.velocity,
+                angle_degrees: hit.angle_degrees,
+                predicted_victim: Some(hit.victim),
+                flight_ticks: hit.flight_ticks,
+                wait_ticks: hit.wait_ticks,
+                miss_distance: hit.miss_distance,
+                ..test_choice()
+            })
+            .collect();
+        let players = state
+            .player_positions()
+            .iter()
+            .map(|(&id, p)| (id, Vec2::new(f64::from(p.x), f64::from(p.y))))
+            .collect::<Vec<_>>();
+        let settings = TargetingSettings::default();
+        let context = hit_model::Context {
+            map: &PlanetMap { planets: vec![] },
+            correction: None,
+            world: WorldParameters::default(),
+            own: 1,
+            launch: &state.player_positions()[&1],
+            roster: &players,
+            covered: &BTreeSet::new(),
+            max_samples: settings.max_simulation_ticks,
+            target_radius: settings.target_radius,
+            noise_scale: 0.8,
+            paths_fitted: 40,
+        };
+        let (again, probabilities) = model.rerank(&mut reversed, &context, |hit| {
+            time_and_reward_score(hit, &settings)
+        });
+        assert!(again.applied);
+        assert_eq!(
+            reversed
+                .iter()
+                .map(|hit| (
+                    hit.velocity,
+                    hit.angle_degrees.to_bits(),
+                    hit.predicted_victim.unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            short.iter().map(key).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            probabilities.into_iter().map(Some).collect::<Vec<_>>(),
+            short
+                .iter()
+                .map(|hit| hit.model_probability)
+                .collect::<Vec<_>>()
+        );
+
+        // Without the belief's residual model the features are unavailable: heuristic order.
+        belief.residual_model = None;
+        state.set_map_belief(Some(belief));
+        let fallback = decide(&state, Ranker::Model);
+        assert!(!fallback.rerank.unwrap().applied);
+        assert_eq!(fallback.choice, heuristic.choice);
+        assert_eq!(fallback.top_hits, heuristic.top_hits);
+    }
+
+    #[test]
+    fn the_model_ranker_composes_with_centring_and_opponent_forecasts() {
+        let mut state = two_target_state();
+        state.set_clock_ms(1_000);
+        let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        belief.paths_fitted = Some(40);
+        belief.residual_model = Some(ResidualModel {
+            scale: 0.8,
+            length: 150.0,
+            white: 0.1,
+            total_planets: None,
+        });
+        state.set_map_belief(Some(belief));
+        let decision = TargetingPolicy::new(TargetingSettings {
+            centre_hits: true,
+            opponent_forecast: true,
+            ..TargetingSettings::default()
+        })
+        .with_ranker(Ranker::Model)
+        .decide(&state, 30.0);
+        assert!(decision.rerank.unwrap().applied);
+        assert!(decision.opponent_forecast.is_some());
+        // Centring starts from the hit the rerank put first.
+        let centring = decision.centring.unwrap();
+        assert_eq!(
+            centring.from_angle_degrees,
+            decision.top_hits[0].angle_degrees
+        );
+        assert_eq!(
+            decision.choice.unwrap().velocity,
+            decision.top_hits[0].velocity
+        );
     }
 }
 
