@@ -751,6 +751,10 @@ pub struct TargetingSettings {
     /// Aim and predict in-flight kills with the belief's residual correction; off simulates
     /// against the planet map alone (ablation).
     pub residual_correction: bool,
+    /// Centre a chosen predicted hit with `fractional::centered_angle` before firing, keeping the
+    /// centred angle only if it still hits the same victim with the current roster (P8; live
+    /// switch `EINSTEINBOT_CENTRE_HITS`).
+    pub centre_hits: bool,
 }
 
 impl Default for TargetingSettings {
@@ -767,6 +771,7 @@ impl Default for TargetingSettings {
             flight_cost_scale: 1.0,
             bounty_value: 1.0,
             residual_correction: true,
+            centre_hits: false,
         }
     }
 }
@@ -845,6 +850,23 @@ pub struct Decision {
     pub top_hits: Vec<HitSummary>,
     /// Measured passage used by an accepted own-route retry.
     pub observed_retry: Option<ObservedRetry>,
+    /// Centring of the chosen predicted hit; `None` when it did not run (switch off, no hit).
+    pub centring: Option<HitCentring>,
+}
+
+/// Centring of a chosen predicted hit (`TargetingSettings::centre_hits`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct HitCentring {
+    /// The ranked hit's angle.
+    pub from_angle_degrees: f64,
+    /// The centred wire angle and its change (wrapped); `None` when `centered_angle` found no
+    /// step within its limits.
+    pub to_angle_degrees: Option<f64>,
+    pub angle_change_degrees: Option<f64>,
+    /// The centred angle still hit the same victim with the current roster and was chosen;
+    /// otherwise the ranked angle fires.
+    pub kept: bool,
+    pub elapsed_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -896,6 +918,7 @@ impl Decision {
             "hits": self.hits,
             "top_hits": self.top_hits,
             "observed_retry": self.observed_retry,
+            "centring": self.centring,
         })
     }
 }
@@ -1269,6 +1292,67 @@ impl TargetingPolicy {
             .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
             .collect();
         let is_known = |(velocity, angle)| state.is_known_shot(velocity, f64::from(angle));
+        // Simulate a refined control with the current roster; keep it only if it still hits
+        // `victim` (near the measured tick for a retry) and the victim is not doomed first.
+        let check_refined = |velocity, angle, victim, observed_tick: Option<f64>| {
+            let mut refined = evaluate(velocity, angle)?;
+            if refined.predicted_victim != Some(victim)
+                || observed_tick
+                    .is_some_and(|tick| ((refined.flight_ticks - 1) as f64 - tick).abs() > 4.0)
+            {
+                return None;
+            }
+            refined.victim_bounty = state.player_bounty(victim);
+            if let Some(impact) = state.clock_ms.map(|now| impact_ms(&refined, now)) {
+                refined.victim_doom = Some(doom_probability(&kills, victim, impact));
+                refined.victim_energy = state.player_energy(victim, (impact - ms_per_tick) as i64);
+            }
+            if refined
+                .victim_doom
+                .is_some_and(|doom| doom >= self.settings.doom_threshold)
+            {
+                return None;
+            }
+            refined.reason = ShotReason::Hit;
+            refined.contact_before_target = contact_for(&refined);
+            Some(refined)
+        };
+        // P8: centre the chosen hit on its victim as the fallback refinement does.
+        let centre_hit = |hit: ShotChoice, decision: &mut Decision| {
+            if !self.settings.centre_hits || hit.velocity < fractional::MIN_SPEED {
+                return hit;
+            }
+            let victim = hit.predicted_victim.unwrap();
+            let Some(&target) = eligible_targets.iter().find(|(id, _)| *id == victim) else {
+                return hit;
+            };
+            let started = std::time::Instant::now();
+            let centred =
+                fractional::centered_angle(hit.angle_degrees, own_id, &[target], |angle| {
+                    running()
+                        .then(|| simulate_with(hit.velocity, angle, &[], max_samples))
+                        .flatten()
+                })
+                .map(|(angle, _)| angle);
+            let refined = centred
+                .filter(|&angle| running() && !state.is_known_shot(hit.velocity, angle))
+                .and_then(|angle| check_refined(hit.velocity, angle, victim, None));
+            decision.centring = Some(HitCentring {
+                from_angle_degrees: hit.angle_degrees,
+                to_angle_degrees: centred,
+                angle_change_degrees: centred.map(|angle| match angle - hit.angle_degrees {
+                    change if change > 180.0 => change - 360.0,
+                    change if change < -180.0 => change + 360.0,
+                    change => change,
+                }),
+                kept: refined.is_some(),
+                elapsed_us: started.elapsed().as_micros() as u64,
+            });
+            refined.map_or(hit, |refined| ShotChoice {
+                doomed_hits_skipped: hit.doomed_hits_skipped,
+                ..refined
+            })
+        };
         if !map.planets.is_empty()
             && state
                 .map_belief
@@ -1342,6 +1426,7 @@ impl TargetingPolicy {
                         return decision.waiting(WaitReason::Cancelled);
                     }
                     hit.reason = ShotReason::Hit;
+                    let hit = centre_hit(hit, &mut shortlisted);
                     return shortlisted.firing(hit);
                 }
             }
@@ -1383,6 +1468,7 @@ impl TargetingPolicy {
         if let Some(mut best_hit) = rank_hits(&pool, &mut decision) {
             best_hit.contact_before_target = contact_for(&best_hit);
             best_hit.reason = ShotReason::Hit;
+            let best_hit = centre_hit(best_hit, &mut decision);
             return decision.firing(best_hit);
         }
         if decision.wait_reason.is_some() {
@@ -1451,34 +1537,14 @@ impl TargetingPolicy {
                 return None;
             }
             decision.candidates += 1;
-            let mut refined = evaluate(velocity, angle)?;
-            if refined.predicted_victim != Some(victim)
-                || observed_tick
-                    .is_some_and(|tick| ((refined.flight_ticks - 1) as f64 - tick).abs() > 4.0)
-            {
-                return None;
-            }
-            refined.victim_bounty = state.player_bounty(victim);
-            let deadline = state.clock_ms.map(|now| impact_ms(&refined, now));
-            if let Some(impact) = deadline {
-                refined.victim_doom = Some(doom_probability(&kills, victim, impact));
-                refined.victim_energy = state.player_energy(victim, (impact - ms_per_tick) as i64);
-            }
-            if refined
-                .victim_doom
-                .is_some_and(|doom| doom >= self.settings.doom_threshold)
-            {
-                return None;
-            }
+            let refined = check_refined(velocity, angle, victim, observed_tick)?;
             decision.hits += 1;
-            refined.reason = ShotReason::Hit;
-            refined.contact_before_target = contact_for(&refined);
             decision.top_hits.push(hit_summary(
                 &refined,
                 victim,
                 &self.settings,
                 &kills,
-                deadline,
+                state.clock_ms.map(|now| impact_ms(&refined, now)),
             ));
             Some(refined)
         };
@@ -1696,6 +1762,74 @@ mod tests {
         assert_eq!(shot.reason, ShotReason::Hit);
         assert_eq!(shot.predicted_victim, Some(2));
         assert!((shot.angle_degrees - 0.5).abs() < 0.002, "{shot:?}");
+    }
+
+    /// Own player at (100, 100) and players `(id, degrees, distance)` along straight lines
+    /// (empty map).
+    fn straight_line_state(players: &[(u32, f64, f64)]) -> BotState {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        for &(id, degrees, distance) in players {
+            let angle = degrees.to_radians();
+            state.set_player_position(
+                id,
+                Point {
+                    x: (100.0 + distance * angle.cos()) as f32,
+                    y: (100.0 - distance * angle.sin()) as f32,
+                },
+            );
+        }
+        state
+    }
+
+    fn centring_policy(centre_hits: bool) -> TargetingPolicy {
+        TargetingPolicy::new(TargetingSettings {
+            centre_hits,
+            ..TargetingSettings::default()
+        })
+    }
+
+    #[test]
+    fn centring_moves_a_predicted_hit_to_the_victims_centre_only_when_switched_on() {
+        // 0 degrees passes 3.8 units from the victim: an integer-angle hit near the edge.
+        let state = straight_line_state(&[(2, 0.2, 1100.0)]);
+
+        let off = centring_policy(false).decide(&state, 16.0);
+        let shot = off.choice.unwrap();
+        assert_eq!((shot.angle_degrees, shot.predicted_victim), (0.0, Some(2)));
+        assert_eq!(off.centring, None);
+
+        let on = centring_policy(true).decide(&state, 16.0);
+        let shot = on.choice.unwrap();
+        assert_eq!(shot.reason, ShotReason::Hit);
+        assert_eq!(shot.predicted_victim, Some(2));
+        assert!((shot.angle_degrees - 0.2).abs() < 0.01, "{shot:?}");
+        assert!(shot.miss_distance < 0.5, "{shot:?}");
+        let centring = on.centring.unwrap();
+        assert!(centring.kept);
+        assert_eq!(centring.from_angle_degrees, 0.0);
+        assert_eq!(centring.to_angle_degrees, Some(shot.angle_degrees));
+        assert_eq!(centring.angle_change_degrees, Some(shot.angle_degrees));
+    }
+
+    #[test]
+    fn a_centred_angle_that_hits_another_player_first_fires_the_ranked_angle() {
+        // The centred line (0.2 degrees) passes 3.5 units from player 3 at distance 1000; the
+        // integer lines pass it by 7 units or more.
+        let state = straight_line_state(&[(2, 0.2, 1100.0), (3, 0.4, 1000.0)]);
+
+        let decision = centring_policy(true).decide(&state, 16.0);
+        let shot = decision.choice.unwrap();
+        assert_eq!((shot.angle_degrees, shot.predicted_victim), (0.0, Some(2)));
+        let centring = decision.centring.unwrap();
+        assert!(!centring.kept);
+        assert!(
+            centring
+                .to_angle_degrees
+                .is_some_and(|angle| (angle - 0.2).abs() < 0.01),
+            "{centring:?}"
+        );
     }
 
     #[test]

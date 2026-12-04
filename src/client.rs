@@ -48,6 +48,8 @@ const HELD_MAX_AGE: Duration = Duration::from_secs(1);
 const PREPARED_HELD_MAX_AGE: Duration = Duration::from_millis(150);
 /// Experimental (P6 A/B): ticks a shot arrives before its first affordable step, 1 or 2 (D9).
 const ARM_LEAD_ENV: &str = "EINSTEINBOT_ARM_LEAD_TICKS";
+/// `1` centres chosen predicted hits (P8 game A/B), `0` does not; unset keeps the settings file.
+const CENTRE_HITS_ENV: &str = "EINSTEINBOT_CENTRE_HITS";
 
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -420,6 +422,9 @@ fn run_session(
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
+    if let Ok(value) = std::env::var(CENTRE_HITS_ENV) {
+        targeting_settings.centre_hits = value.trim() == "1";
+    }
     let mut target_wake = None;
     let mut aim = if aiming {
         let (wake, notify) = TargetWake::pair()?;
