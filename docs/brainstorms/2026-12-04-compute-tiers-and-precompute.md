@@ -119,6 +119,18 @@ P6 confirmatory, sample pool (pre-registered: new `fda25df` = 9f4fcc1 source vs 
 
 - User (2026-12-04): started the newton-pool pilot on jolly themselves (resolves the classifier block for that run). Observation: Savo / newton-bot looked stronger than Einsteinbot in the early and mid game in the last duel seen. Consistent with the P6 phase split (no kill gain in 0-30 s). Candidate study: per-phase kills focal vs newton-bot in the pilot, and Savo duels 99-170.
 
+## Follow-ups at wind-down (session recommendation, 2026-12-04; user: do not start, list only)
+
+In priority order:
+1. Interpret the running sample-pool A/Bs (9f4fcc1 vs 4be73d5 for P8+P9, 4be73d5 vs da5e74c for P7); under U6 revert any default that loses; update the README performance section with P6's +0.75 kills/min and these.
+2. Before the remote test (2026-12-08): explain the ledger mismatch on remote captures 172-176 (P9 victim energy and doom timing use it); dry-run the current build against rate 2 and an unpinned step clock; check lateness, byte budget, re-anchoring.
+3. Newton-pool confirmatory sized from the user's pilot sd (longer games or a larger effect bar if N is too large); the pool where energy/timing nuances show.
+4. Early-game gap: per-phase focal vs newton-bot kills from the pilot, then Savo duels 99-170 (energy spent, shots, time to first localized planets in 0-30 s). P6's extra early shots (+10.5/min) bought no kills.
+5. Opponent `ShotBegin` as a search trigger (P9 limitation), A/B by build.
+6. P7 robustness: retrain with several seeds and on fresh harness captures (gain concentrated in capture 97); try the local model-error amplitude feature there.
+7. Lower: live covariance carry-forward (COV); D4 per-spawn wave and Pareto list after measuring first-decision-of-life cost in games; Q3 QoS tiers; T1 denial-bonus screen; untested opening variants.
+8. Cleanup (user, Safety Net blocks agents): worktrees under `.claude/worktrees/`, `/tmp/einstein-yield-refund/wt`, `/tmp/einstein-rejudge/*`, stash@{0} (scratch schedule.rs).
+
 ## Backlog
 
 - Q1 Energy-poll cadence: poll densely early in a round to learn the energy rate and timing, then count locally and poll only when needed (after hits, before shots, at intervals). Ready after investigation I3.
