@@ -141,7 +141,7 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
 | I6 | Read-only: tick-precise firing (D3) | reported 2026-12-04: death drops a pending shot and a new angle or `v` replaces it, so early arming risks only the shot; energy replies pin the step index exactly; step 16.67 ms local and remote; today's lateness inferred at 0.5–1 s for low-energy waits |
 | E1–E3, L4 | Firing experiments (scripts `/tmp/einstein-e1/`) | reported 2026-12-04, see below |
-| P6 | Firing controller inside the session loop (D3): step clock first, deadline-aware wake, per-opponent option book, wait-vs-cheap-shot ranking, fire-time check near send, sparse polls | accepted 2026-12-04; delegated after P3 landed |
+| P6 | Firing controller inside the session loop (D3): step clock first, deadline-aware wake, per-opponent option book, wait-vs-cheap-shot ranking, fire-time check near send, sparse polls | implemented on branch `worktree-agent-a83b59b0fa3d3ab1e` (`62ac66e`, `a6ca809`); offline replay: ledger exact (residual p99 < 1e-14), late sends at lead 2 0.0–0.4%. Codex diff review: five must-fix defects (early arming before the period is measured, capped-energy double charge, self-confirming wrong rate, expired held shot, late original ShotBegin after a replacement) plus two should-fix; sent back 2026-12-04. Live A/B blocked: server on 3490 down |
 | P-wave | Finer per-client wave at own spawn feeding per-opponent Pareto lists (D4) | waits for P3 (same files) and I5 (ranking) |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
 
