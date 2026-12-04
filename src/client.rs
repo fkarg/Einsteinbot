@@ -1223,15 +1223,18 @@ impl TargetWorker {
                     let verified = job
                         .route_input
                         .as_ref()
-                        .and_then(|routes| Some((routes.hints.as_deref()?, routes.belief_version)))
-                        .filter(|(hints, _)| !hints.is_empty() && running.load(Ordering::Relaxed))
-                        .and_then(|(hints, prepared_on)| {
+                        .filter(|routes| {
+                            routes.hints.as_ref().is_some_and(|hints| !hints.is_empty())
+                                && running.load(Ordering::Relaxed)
+                        })
+                        .and_then(|routes| {
                             let started = Instant::now();
                             let (result, stages) = policy.verify_routes(
                                 &job.state,
                                 job.energy,
-                                hints,
-                                prepared_on.is_some() && prepared_on == job.progress.belief_version,
+                                routes.hints.as_deref()?,
+                                routes.belief_version.is_some()
+                                    && routes.belief_version == job.progress.belief_version,
                                 flight_paths.as_deref(),
                             );
                             route_verification_us = Some(started.elapsed().as_micros());

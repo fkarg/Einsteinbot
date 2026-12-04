@@ -66,26 +66,16 @@ fn micros(since: Instant) -> u64 {
     since.elapsed().as_micros() as u64
 }
 
-/// The exact path a verified hit was accepted on, for the fire-time roster check.
-#[derive(Clone)]
-struct VerifiedPath {
-    velocity: i32,
-    angle: f64,
-    victim_position: Point,
-    path: Arc<ProjectilePath>,
-}
-
 #[derive(Clone)]
 pub struct VerifiedRoutes {
     hits: Vec<ShotChoice>,
-    paths: Vec<VerifiedPath>,
     residual_agreement: Vec<(i32, f64, bool)>,
     kills: Vec<PredictedKill>,
     own: u32,
-    origin: Point,
+    /// Every player's position at verification, ours included.
+    positions: BTreeMap<u32, Point>,
     own_projectiles: Vec<InFlightShot>,
     settings: TargetingSettings,
-    samples: usize,
     verified_at_ms: i64,
 }
 
@@ -106,17 +96,17 @@ impl VerifiedRoutes {
             })
     }
 
-    /// Why `shot` can no longer fire as verified, judged on the inputs that decide it: our
-    /// identity, placement and projectiles in flight, the victim's position, and every current
-    /// player along the stored path. Events elsewhere (other players' shots, a far opponent's
-    /// respawn) do not matter here; the caller still checks energy, the round and the age.
+    /// Why `shot` can no longer fire as verified: our identity, placement or projectiles in
+    /// flight changed, or any player moved, joined or left (the victim, a blocker on the path,
+    /// or a player our own projectile's race depends on). Other players' shots do not matter
+    /// here; the caller still checks energy, the round and the age.
     pub(crate) fn fire_time_change(
         &self,
         shot: ShotChoice,
         state: &BotState,
     ) -> Option<&'static str> {
         if state.own_id != Some(self.own)
-            || state.player_positions.get(&self.own) != Some(&self.origin)
+            || state.player_positions.get(&self.own) != self.positions.get(&self.own)
         {
             return Some("prepared_own_changed");
         }
@@ -124,23 +114,10 @@ impl VerifiedRoutes {
             return Some("prepared_projectiles_changed");
         }
         let victim = shot.predicted_victim?;
-        let Some(verified) = self
-            .paths
-            .iter()
-            .find(|path| (path.velocity, path.angle) == (shot.velocity, shot.angle_degrees))
-        else {
-            return Some("prepared_state_changed");
-        };
-        if state.player_positions.get(&victim) != Some(&verified.victim_position) {
+        if state.player_positions.get(&victim) != self.positions.get(&victim) {
             return Some("victim_changed");
         }
-        let first = verified.path.first_hit(
-            self.own,
-            &roster(state),
-            self.settings.target_radius,
-            self.samples,
-        );
-        (first != Some((victim, shot.flight_ticks - 1))).then_some("prepared_path_blocked")
+        (state.player_positions != self.positions).then_some("prepared_roster_changed")
     }
 
     /// Set the race and value fields `compare_hit_quality` ranks by.
@@ -462,22 +439,15 @@ impl TargetingPolicy {
         let short_range = correction.and_then(|field| Some((field, field.short_range()?)));
         let empty_result = VerifiedRoutes {
             hits: Vec::new(),
-            paths: Vec::new(),
             residual_agreement: Vec::new(),
             kills,
             own,
-            origin: origin.clone(),
+            positions: state.player_positions.clone(),
             own_projectiles,
             settings: self.settings,
-            samples: self.route_samples(),
             verified_at_ms: now,
         };
         // Prefer exact and race-safe integer routes over the fractional set.
-        // Routes at targets our own projectiles cover are not verified, but they still let
-        // firing control report the `own_hit_pending` wait.
-        let covered = eligible.iter().any(|route| {
-            !route.fractional() && own_hit_pending(&empty_result.kills, own, route.victim)
-        });
         let mut integer = empty_result.clone();
         let integer_safe = self.verify_in_rank_order(
             state,
@@ -503,9 +473,18 @@ impl TargetingPolicy {
                 timing,
             );
             timing.fractional_us = micros(started);
+            // Like an integer hit, a confirmed route at a target our own projectiles cover keeps
+            // the result, so firing control can report the `own_hit_pending` wait.
+            let covered = |route: &&PreparedRoute| {
+                !route.fractional()
+                    && own_hit_pending(&integer.kills, own, route.victim)
+                    && self
+                        .confirm(state, &players, route, prepared_on_current_belief, timing)
+                        .is_some()
+            };
             if fractional_safe {
                 fractional
-            } else if !integer.hits.is_empty() || covered {
+            } else if !integer.hits.is_empty() || eligible.iter().any(covered) {
                 integer
             } else {
                 return None;
@@ -596,26 +575,7 @@ impl TargetingPolicy {
                     continue;
                 }
             }
-            let started = Instant::now();
-            let confirmed = if stored && route.origin == into.origin {
-                timing.path_checks += 1;
-                route
-                    .path
-                    .first_hit(into.own, players, self.settings.target_radius, into.samples)
-                    .filter(|&hit| hit == (route.victim, route.hit.flight_ticks - 1))
-                    .map(|_| route.clone())
-            } else {
-                timing.simulations += 1;
-                self.trace(
-                    state,
-                    players,
-                    route.hit.velocity,
-                    route.hit.angle_degrees,
-                    route.victim,
-                )
-            };
-            timing.confirm_us += micros(started);
-            let Some(confirmed) = confirmed else {
+            let Some(confirmed) = self.confirm(state, players, route, stored, timing) else {
                 continue;
             };
             let started = Instant::now();
@@ -627,12 +587,6 @@ impl TargetingPolicy {
             into.annotate(&mut hit, state, now);
             let safe = hit.victim_doom.unwrap() < self.settings.doom_threshold;
             into.hits.push(hit);
-            into.paths.push(VerifiedPath {
-                velocity: hit.velocity,
-                angle: hit.angle_degrees,
-                victim_position: confirmed.position,
-                path: confirmed.path,
-            });
             match best {
                 None if safe => best = Some(hit),
                 Some(_) if safe => found_alternatives += 1,
@@ -640,6 +594,45 @@ impl TargetingPolicy {
             }
         }
         best.is_some()
+    }
+
+    /// Whether `route` still hits its victim on the current roster. With `stored` (prepared on
+    /// the current belief) and an unchanged launch position the stored path is exact, so only
+    /// the roster is re-tested; otherwise the route is simulated again.
+    fn confirm(
+        &self,
+        state: &BotState,
+        players: &[(u32, Vec2)],
+        route: &PreparedRoute,
+        stored: bool,
+        timing: &mut VerificationTiming,
+    ) -> Option<PreparedRoute> {
+        let started = Instant::now();
+        let own = state.own_id?;
+        let confirmed = if stored && state.player_positions.get(&own) == Some(&route.origin) {
+            timing.path_checks += 1;
+            route
+                .path
+                .first_hit(
+                    own,
+                    players,
+                    self.settings.target_radius,
+                    self.route_samples(),
+                )
+                .filter(|&hit| hit == (route.victim, route.hit.flight_ticks - 1))
+                .map(|_| route.clone())
+        } else {
+            timing.simulations += 1;
+            self.trace(
+                state,
+                players,
+                route.hit.velocity,
+                route.hit.angle_degrees,
+                route.victim,
+            )
+        };
+        timing.confirm_us += micros(started);
+        confirmed
     }
 
     fn route_samples(&self) -> usize {
@@ -959,11 +952,9 @@ mod tests {
         state.set_player_position(1, Point { x: 100.0, y: 100.0 });
         let target = Point { x: 304.0, y: 100.0 };
         state.set_player_position(2, target.clone());
-        let routes = [12, 7].map(|velocity| {
-            TargetingPolicy::default()
-                .trace(&state, &roster(&state), velocity, 0.0, 2)
-                .unwrap()
-        });
+        let (policy, players) = (TargetingPolicy::default(), roster(&state));
+        let routes =
+            [12, 7].map(|velocity| policy.trace(&state, &players, velocity, 0.0, 2).unwrap());
         for (settings, expected_velocity) in [
             ("{}", 12),
             (r#"{"velocity_cost_ticks":4.0}"#, 7),
@@ -1108,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn fire_time_check_ignores_far_events_but_not_our_shot_inputs() {
+    fn fire_time_check_ignores_other_shots_but_not_our_inputs_or_any_move() {
         let state = bent_field_state();
         let policy = TargetingPolicy::default();
         let routes = policy.prepare_routes(&state);
@@ -1125,7 +1116,7 @@ mod tests {
             verified.fire_time_change(shot, &later)
         };
         assert_eq!(changed(&|_| {}), None);
-        // Another player's shot and the other opponent's respawn are not inputs of this shot.
+        // Another player's shot is not an input of this shot.
         assert_eq!(
             changed(&|s| s.observe_at(
                 &ServerEvent::ShotBegin {
@@ -1137,9 +1128,11 @@ mod tests {
             )),
             None
         );
+        // A respawn far from the path still discards it: the player may have been intercepting
+        // one of our projectiles, which could now reach our victim first.
         assert_eq!(
             changed(&|s| s.set_player_position(other, Point { x: 700.0, y: 500.0 })),
-            None
+            Some("prepared_roster_changed")
         );
         let victim_at = state.player_positions[&victim].clone();
         assert_eq!(
@@ -1152,15 +1145,9 @@ mod tests {
             )),
             Some("victim_changed")
         );
-        // A newcomer on the stored path, halfway to the impact.
-        let path = &verified.paths[0];
-        let midway = path
-            .path
-            .tick_points(Point { x: 100.0, y: 100.0 })
-            .swap_remove(shot.flight_ticks / 2);
         assert_eq!(
-            changed(&|s| s.set_player_position(4, midway.clone())),
-            Some("prepared_path_blocked")
+            changed(&|s| s.set_player_position(4, Point { x: 600.0, y: 100.0 })),
+            Some("prepared_roster_changed")
         );
         assert_eq!(
             changed(&|s| s.observe_at(
@@ -1262,6 +1249,43 @@ mod tests {
             .unwrap();
         let other = verified.choose(&state, 24.0, 0).choice.unwrap();
         assert_eq!(other.predicted_victim, Some(3));
+    }
+
+    #[test]
+    fn a_covered_target_with_only_blocked_routes_falls_back_to_ordinary_search() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        // Our earlier shot climbs from (300, 300) to the target at (300, 100).
+        state.set_player_position(1, Point { x: 300.0, y: 300.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        state.observe_at(
+            &ServerEvent::ShotBegin {
+                player_id: 1,
+                angle: 90.0,
+                velocity: 2.0,
+            },
+            0,
+        );
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        let policy = TargetingPolicy::default();
+        let routes = policy.prepare_routes(&state);
+        assert!(!routes.is_empty());
+        let covered = policy
+            .verify_routes(&state, 24.0, &routes, true, None)
+            .0
+            .unwrap();
+        assert_eq!(
+            covered.choose(&state, 24.0, 0).wait_reason,
+            Some(WaitReason::OwnHitPending)
+        );
+        // A newcomer blocks every route: no prepared result, so ordinary search decides.
+        state.set_player_position(3, Point { x: 200.0, y: 100.0 });
+        assert!(
+            policy
+                .verify_routes(&state, 24.0, &routes, true, None)
+                .0
+                .is_none()
+        );
     }
 
     #[test]
