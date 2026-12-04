@@ -755,6 +755,11 @@ pub struct TargetingSettings {
     /// centred angle only if it still hits the same victim with the current roster (P8; live
     /// switch `EINSTEINBOT_CENTRE_HITS`).
     pub centre_hits: bool,
+    /// Also forecast other players' in-flight shots in ordinary targeting (P9, experiment
+    /// switch `EINSTEINBOT_OPPONENT_FORECAST`): doomed-target skips and victim energy at impact.
+    /// Off forecasts only our own shots. Omitted from JSON when off, so config hashes stay put.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opponent_forecast: bool,
 }
 
 impl Default for TargetingSettings {
@@ -772,6 +777,7 @@ impl Default for TargetingSettings {
             bounty_value: 1.0,
             residual_correction: true,
             centre_hits: false,
+            opponent_forecast: false,
         }
     }
 }
@@ -852,6 +858,9 @@ pub struct Decision {
     pub observed_retry: Option<ObservedRetry>,
     /// Centring of the chosen predicted hit; `None` when it did not run (switch off, no hit).
     pub centring: Option<HitCentring>,
+    /// Other players' in-flight shots forecast for this decision; `None` when the switch is off
+    /// or there is no clock.
+    pub opponent_forecast: Option<OpponentForecast>,
 }
 
 /// Centring of a chosen predicted hit (`TargetingSettings::centre_hits`).
@@ -867,6 +876,23 @@ pub struct HitCentring {
     /// otherwise the ranked angle fires.
     pub kept: bool,
     pub elapsed_us: u64,
+}
+
+/// What forecasting other players' in-flight shots did in one decision (P9).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct OpponentForecast {
+    /// Other players' shots simulated (debris included).
+    pub shots: usize,
+    /// Wall time of their simulation, in microseconds.
+    pub micros: u64,
+    /// Their predicted kills, in shot order.
+    pub kills: Vec<PredictedKill>,
+    /// Ranked hits skipped because another shot kills the victim before ours lands (fallback
+    /// and centring checks are not counted).
+    pub doomed_skips: usize,
+    /// Ranked hits whose victim energy at impact includes a kill the victim's own shot makes
+    /// first.
+    pub energy_gains: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -919,6 +945,7 @@ impl Decision {
             "top_hits": self.top_hits,
             "observed_retry": self.observed_retry,
             "centring": self.centring,
+            "opponent_forecast": self.opponent_forecast,
         })
     }
 }
@@ -1070,7 +1097,7 @@ impl TargetingPolicy {
             .map(|(&id, position)| (id, Vec2::new(f64::from(position.x), f64::from(position.y))))
             .collect::<Vec<_>>();
         // Forecast our own projectiles to avoid firing again at a covered target.
-        let kills = match state.clock_ms {
+        let mut kills = match state.clock_ms {
             Some(now_ms) if state.has_own_projectile() => predict_kills(
                 map,
                 correction,
@@ -1084,6 +1111,35 @@ impl TargetingPolicy {
             ),
             _ => Vec::new(),
         };
+        if self.settings.opponent_forecast
+            && let Some(now_ms) = state.clock_ms
+        {
+            let started = std::time::Instant::now();
+            let others = state
+                .in_flight
+                .iter()
+                .filter(|shot| Some(shot.player_id) != state.own_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            let predicted = predict_kills(
+                map,
+                correction,
+                &others,
+                &players,
+                now_ms,
+                state.step_rate(),
+                self.world,
+                self.settings.max_simulation_ticks,
+                self.settings.target_radius,
+            );
+            kills.extend_from_slice(&predicted);
+            decision.opponent_forecast = Some(OpponentForecast {
+                shots: others.len(),
+                micros: started.elapsed().as_micros() as u64,
+                kills: predicted,
+                ..OpponentForecast::default()
+            });
+        }
         if let Some(now_ms) = state.clock_ms {
             decision.own_doom = Some(doom_probability(
                 &kills,
@@ -1236,10 +1292,13 @@ impl TargetingPolicy {
                 .collect::<Vec<_>>();
             if let Some(now_ms) = state.clock_ms {
                 for hit in &mut hits {
-                    hit.victim_energy = state.player_energy(
-                        hit.predicted_victim.unwrap(),
-                        impact_ms(hit, now_ms) as i64,
-                    );
+                    let (victim, impact) = (hit.predicted_victim.unwrap(), impact_ms(hit, now_ms));
+                    hit.victim_energy = victim_energy_at(state, &kills, victim, impact);
+                    if let Some(forecast) = &mut decision.opponent_forecast
+                        && hit.victim_energy != state.player_energy(victim, impact as i64)
+                    {
+                        forecast.energy_gains += 1;
+                    }
                 }
             }
             for hit in &mut hits {
@@ -1271,6 +1330,9 @@ impl TargetingPolicy {
                     })
                     .collect();
                 if skipped == hits.len() {
+                    if let Some(forecast) = &mut decision.opponent_forecast {
+                        forecast.doomed_skips += skipped;
+                    }
                     // Every predicted hit is doomed: wait for the targets to respawn rather than
                     // spend the energy on a shot that lands on nobody (P24: doomed hits fired
                     // anyway were all wasted in replays, 17 of 17).
@@ -1278,6 +1340,9 @@ impl TargetingPolicy {
                     return None;
                 }
                 hits.retain(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold);
+                if let Some(forecast) = &mut decision.opponent_forecast {
+                    forecast.doomed_skips += skipped;
+                }
                 for hit in &mut hits {
                     hit.doomed_hits_skipped = skipped;
                 }
@@ -1305,7 +1370,8 @@ impl TargetingPolicy {
             refined.victim_bounty = state.player_bounty(victim);
             if let Some(impact) = state.clock_ms.map(|now| impact_ms(&refined, now)) {
                 refined.victim_doom = Some(doom_probability(&kills, victim, impact));
-                refined.victim_energy = state.player_energy(victim, (impact - ms_per_tick) as i64);
+                refined.victim_energy =
+                    victim_energy_at(state, &kills, victim, impact - ms_per_tick);
             }
             if refined
                 .victim_doom
@@ -1701,6 +1767,26 @@ fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
         + settings.velocity_cost_ticks * f64::from(choice.velocity)
         - HIT_TICKS_PER_EFOLD
             * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
+}
+
+/// The inferred energy of `victim` at `impact_ms`, plus half the energy of each player the
+/// victim's own in-flight shots are predicted to kill first (the killer's gain). Only other
+/// players' shots can be the victim's, so with own-only forecasts this is the plain ledger.
+fn victim_energy_at(
+    state: &BotState,
+    kills: &[PredictedKill],
+    victim: u32,
+    impact_ms: f64,
+) -> Option<f64> {
+    let energy = state.player_energy(victim, impact_ms as i64)?;
+    let gain = kills
+        .iter()
+        .filter(|kill| kill.shooter == victim && kill.victim != victim)
+        .filter(|kill| kill.impact_ms < impact_ms)
+        .filter_map(|kill| state.player_energy(kill.victim, kill.impact_ms as i64))
+        .map(|energy| energy / 2.0)
+        .sum::<f64>();
+    Some((energy + gain).min(crate::players::ENERGY_LIMIT.max(energy)))
 }
 
 /// Rank by `hit_score`, using lower launch energy to break ties.
@@ -2838,6 +2924,74 @@ mod tests {
         assert_eq!(shot.predicted_victim, Some(2));
         assert_eq!(shot.velocity, baseline.velocity);
         assert_eq!(shot.angle_degrees, baseline.angle_degrees);
+    }
+
+    #[test]
+    fn opponent_forecast_skips_a_victim_another_shot_kills_first() {
+        let forecasting = TargetingPolicy::new(TargetingSettings {
+            opponent_forecast: true,
+            ..TargetingSettings::default()
+        });
+        let mut state = flat_field_state();
+        state.set_player_position(9, Point { x: 500.0, y: 700.0 });
+        // Player 9 shoots straight up at player 2, 7 units per tick: impact after 86 ticks
+        // (about 2.8 s at 30.5 steps per second).
+        begin(&mut state, 9, 90.0, 7.0, 0);
+        // At 0.1 s our 8-unit shot reaches player 2 first: we win the race.
+        state.set_clock_ms(100);
+        assert_eq!(
+            forecasting.choose(&state, 8.0).unwrap().predicted_victim,
+            Some(2)
+        );
+
+        // At 1.5 s the slow shot lands before ours would: aim at player 9 instead.
+        state.set_clock_ms(1_500);
+        let decision = forecasting.decide(&state, 8.0);
+        assert_eq!(decision.choice.unwrap().predicted_victim, Some(9));
+        let forecast = decision.opponent_forecast.as_ref().unwrap();
+        assert_eq!((forecast.shots, forecast.kills.len()), (1, 1));
+        assert!(forecast.doomed_skips > 0);
+        let json = decision.diagnostic_json()["opponent_forecast"].clone();
+        for key in ["shots", "micros", "kills", "doomed_skips", "energy_gains"] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+        // The switch off keeps the own-only forecast.
+        let plain = TargetingPolicy::default().decide(&state, 8.0);
+        assert_eq!(plain.choice.unwrap().predicted_victim, Some(2));
+        assert_eq!(plain.opponent_forecast, None);
+
+        // Player 2's return shot also lands before any shot we could fire at player 9.
+        begin(&mut state, 2, -90.0, 30.0, 1_400);
+        let decision = forecasting.decide(&state, 8.0);
+        assert_eq!(decision.choice, None);
+        assert_eq!(decision.wait_reason, Some(WaitReason::AllHitsDoomed));
+    }
+
+    #[test]
+    fn opponent_forecast_adds_the_victims_earlier_kill_to_its_energy_at_impact() {
+        let mut state = flat_field_state();
+        state.set_player_position(9, Point { x: 500.0, y: 700.0 });
+        state.observe_at(&ServerEvent::Planets { planets: vec![] }, 1_000);
+        // Player 2 shoots down at player 9: 40 ticks, landing well before our shot at player 2.
+        begin(&mut state, 2, -90.0, 15.0, 1_000);
+        state.set_clock_ms(1_000);
+        let forecasting = TargetingPolicy::new(TargetingSettings {
+            opponent_forecast: true,
+            ..TargetingSettings::default()
+        });
+        let decision = forecasting.decide(&state, 8.0);
+        let forecast = decision.opponent_forecast.unwrap();
+        assert_eq!(forecast.kills.len(), 1);
+        let kill = forecast.kills[0];
+        assert_eq!((kill.shooter, kill.victim), (2, 9));
+        assert!(forecast.energy_gains > 0);
+        let gained = decision.choice.unwrap();
+        let plain = TargetingPolicy::default().choose(&state, 8.0).unwrap();
+        assert_eq!(gained.predicted_victim, Some(2));
+        assert_eq!(plain.predicted_victim, Some(2));
+        let half = state.player_energy(9, kill.impact_ms as i64).unwrap() / 2.0;
+        let added = gained.victim_energy.unwrap() - plain.victim_energy.unwrap();
+        assert!((added - half).abs() < 1e-9, "{added} vs {half}");
     }
 
     #[test]

@@ -50,6 +50,9 @@ const PREPARED_HELD_MAX_AGE: Duration = Duration::from_millis(150);
 const ARM_LEAD_ENV: &str = "EINSTEINBOT_ARM_LEAD_TICKS";
 /// `1` centres chosen predicted hits (P8 game A/B), `0` does not; unset keeps the settings file.
 const CENTRE_HITS_ENV: &str = "EINSTEINBOT_CENTRE_HITS";
+/// Experimental (P9 A/B): `1` forecasts other players' in-flight shots in ordinary targeting,
+/// `0` (default) only our own.
+const OPPONENT_FORECAST_ENV: &str = "EINSTEINBOT_OPPONENT_FORECAST";
 
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -424,6 +427,9 @@ fn run_session(
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     if let Ok(value) = std::env::var(CENTRE_HITS_ENV) {
         targeting_settings.centre_hits = value.trim() == "1";
+    }
+    if let Ok(value) = std::env::var(OPPONENT_FORECAST_ENV) {
+        targeting_settings.opponent_forecast = value.trim() == "1";
     }
     let mut target_wake = None;
     let mut aim = if aiming {

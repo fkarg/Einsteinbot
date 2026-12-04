@@ -34,6 +34,10 @@ pub struct Outcome {
     pub miss_distance: Option<f64>,
     pub wait_s: f64,
     pub choose_ms: f64,
+    /// Capture replays: the fired shot's velocity and angle.
+    pub shot: Option<(i32, f64)>,
+    /// Capture replays: microseconds of each policy call's opponent forecast (switch on).
+    pub forecast_us: Vec<u64>,
 }
 
 /// A decision situation without a recording (synthetic worlds and degradation ladders).
@@ -251,6 +255,39 @@ pub fn summary(outcomes: &[Outcome]) -> Value {
     })
 }
 
+/// Paired capture replays with the opponent forecast on and off (P9): how many decisions
+/// changed, how the changed ones scored on the truth, and the forecast's cost per policy call.
+pub fn forecast_comparison(on: &[Outcome], off: &[Outcome]) -> Value {
+    assert_eq!(on.len(), off.len(), "paired replays");
+    let changed: Vec<(&Outcome, &Outcome)> = on
+        .iter()
+        .zip(off)
+        .filter(|(a, b)| (a.shot, a.wait_s) != (b.shot, b.wait_s))
+        .collect();
+    let count = |switch_on: bool, test: fn(&Outcome) -> bool| {
+        changed
+            .iter()
+            .filter(|(on, off)| test(if switch_on { on } else { off }))
+            .count()
+    };
+    let mut us: Vec<u64> = on.iter().flat_map(|o| o.forecast_us.clone()).collect();
+    us.sort_unstable();
+    let q = |q: f64| (!us.is_empty()).then(|| us[((us.len() as f64 - 1.0) * q).round() as usize]);
+    json!({
+        "changed": changed.len(),
+        "changed_fired_on": count(true, |o| o.fired),
+        "changed_fired_off": count(false, |o| o.fired),
+        "changed_true_hits_on": count(true, |o| o.hit && !o.wasted),
+        "changed_true_hits_off": count(false, |o| o.hit && !o.wasted),
+        "changed_wasted_on": count(true, |o| o.wasted),
+        "changed_wasted_off": count(false, |o| o.wasted),
+        "forecast_calls": us.len(),
+        "forecast_us_p50": q(0.5),
+        "forecast_us_p95": q(0.95),
+        "forecast_us_max": us.last(),
+    })
+}
+
 /// Per-decision belief of a capture replay: the planets and the model scalars (the residual
 /// correction is rebuilt from them and the map's paths before the decision, as recorded beliefs
 /// carry no rows).
@@ -424,9 +461,12 @@ pub fn replay_capture(
                 data["angle_step_degrees"].as_u64().unwrap_or(10) as u16;
             let policy = TargetingPolicy::new(policy_settings);
             let started = Instant::now();
-            let choice = policy.choose(&st, e);
+            let decision = policy.decide(&st, e);
             o.choose_ms += started.elapsed().as_secs_f64() * 1e3;
-            if let Some(c) = choice {
+            o.forecast_us
+                .extend(decision.opponent_forecast.map(|forecast| forecast.micros));
+            if let Some(c) = decision.choice {
+                o.shot = Some((c.velocity, c.angle_degrees));
                 let Some((path, players)) = fly(
                     &truth,
                     &st,

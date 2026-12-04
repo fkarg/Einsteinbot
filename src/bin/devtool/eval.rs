@@ -472,6 +472,14 @@ fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
         let outcomes = targeting::replay_capture(world, config.targeting, &beliefs, args.threads);
         out["targeting"] = summary(&outcomes);
         out["targeting"]["belief"] = json!(args.belief);
+        if config.targeting.opponent_forecast {
+            let mut own_only = config.targeting;
+            own_only.opponent_forecast = false;
+            let base = targeting::replay_capture(world, own_only, &beliefs, args.threads);
+            out["targeting"]["opponent_forecast"] =
+                targeting::forecast_comparison(&outcomes, &base);
+            out["targeting"]["own_only"] = summary(&base);
+        }
     } else {
         let r = replay
             .as_ref()
