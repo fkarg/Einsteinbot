@@ -59,8 +59,11 @@ Use spare CPU to raise accuracy early and mid game while keeping shot latency lo
 | P1 | Deferred opening backup (D1) | not adopted 2026-12-04: panel median flat (−1 ms at full power), 35414 gives back ~270 ms, 34021 −81 ms, 186 unchanged; settled path 32 better on 35412, worse on 186. Code on branch `worktree-agent-a4c9c0085ebc8a364`; results in the performance log, "Deferred opening backups" |
 | P2 | Spawn-cache cleanup (U3): route batches and the known-shot index scoped to one own life | landed `f6c53f7`, `6d09951`; Codex diff review: death-gap and same-coordinate findings graded non-blocking (no regression; zero exact spawn repeats), nits applied. Live check 2026-12-04 (2 min, `--precompute-targets`, 3 sample bots, 2 maps): 57 decisions, no panics, one prepared shot used. `observed_spawn_locations` (viewer and coordination contract) left for the user |
 | I2 | Read-only: targeting precompute, Pareto set, wave wiring, verification cost | reported 2026-12-04; options A/B/C feed Q2 |
-| P3 | Cheaper verification (I2 fixes) | accepted 2026-12-04 |
-| P4 | Measurements (verification stages, event rates, spawn-to-decision, M1, M2) | accepted 2026-12-04 |
+| P3 | Cheaper verification (I2 fixes) | accepted 2026-12-04, delegated (worktree) |
+| P4 | Measurements and paired-statistics protocol (U5); event rates, spawn-to-decision, M1, M2, spawn route retention | accepted 2026-12-04, delegated (worktree; verification stage timing moved into P3) |
+| I5 | Read-only: calibrated hit probability over map uncertainty (D7) | running |
+| I6 | Read-only: tick-precise firing and continuous firing control (D3) | running |
+| P-wave | Finer per-client wave at own spawn feeding per-opponent Pareto lists (D4) | waits for P3 (same files) and I5 (ranking) |
 | I3 | Read-only: energy rate, timing and polling | reported 2026-12-04; feeds Q1 |
 
 ## Round 1 (prepared 2026-12-04)
