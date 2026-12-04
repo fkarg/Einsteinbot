@@ -36,10 +36,28 @@ fn sustained_field_threshold(timeline: &[(f64, Option<f64>)], threshold: f64) ->
     timeline.get(start).map(|(time, _)| *time)
 }
 
+/// Time-weighted mean of the error over `[0, end]`, holding each publication's error until the
+/// next one and `flat` before the first (and for unscored publications).
+fn time_mean_error(timeline: &[(f64, Option<f64>)], flat: f64, end: f64) -> f64 {
+    let mut steps = vec![(0.0, flat)];
+    steps.extend(
+        timeline
+            .iter()
+            .map(|(time, error)| (time.min(end), error.unwrap_or(flat))),
+    );
+    let area: f64 = steps
+        .iter()
+        .zip(steps.iter().skip(1).map(|(time, _)| *time).chain([end]))
+        .map(|((start, error), stop)| (stop - start) * error)
+        .sum();
+    area / end
+}
+
 fn opening_quality(
     truth: PlanetMap,
     prefix: &[ShotObservation],
     publications: Vec<(f64, Vec<Planet>)>,
+    end_ms: f64,
 ) -> serde_json::Value {
     let rmse = |planets| {
         let belief = MapBelief::new(PlanetMap { planets }, None);
@@ -56,6 +74,9 @@ fn opening_quality(
     let reached =
         threshold.and_then(|threshold| first_field_threshold(timeline.iter().copied(), threshold));
     let sustained = threshold.and_then(|threshold| sustained_field_threshold(&timeline, threshold));
+    let mean_ratio = flat
+        .filter(|flat| *flat > 0.0)
+        .map(|flat| time_mean_error(&timeline, flat, end_ms) / flat);
     let localized_six_ms = publications.iter().find_map(|(time, planets)| {
         let found = truth
             .planets
@@ -72,6 +93,7 @@ fn opening_quality(
         "explored_rmse_threshold": threshold,
         "first_field_threshold_ms": reached,
         "sustained_field_threshold_ms": sustained,
+        "mean_explored_rmse_ratio": mean_ratio,
         "first_six_localized_ms": localized_six_ms,
         "final_explored_rmse": timeline.last().and_then(|(_, error)| *error),
     })
@@ -113,6 +135,15 @@ mod tests {
             Some(9.0)
         );
     }
+
+    #[test]
+    fn time_mean_error_holds_each_publication_until_the_next() {
+        // Flat 1.0 for 10 ms, 0.5 for 10 ms, unscored (flat) for 10 ms, 0.2 for 10 ms.
+        let timeline = [(10.0, Some(0.5)), (20.0, None), (30.0, Some(0.2))];
+        assert!((time_mean_error(&timeline, 1.0, 40.0) - 0.675).abs() < 1e-12);
+        // A publication after the end adds nothing.
+        assert_eq!(time_mean_error(&[(50.0, Some(0.0))], 1.0, 40.0), 1.0);
+    }
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -132,7 +163,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing."
                 );
                 return Ok(());
             }
@@ -233,7 +264,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (k, hit) = recall(&estimator);
     let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "worst_publish_lag_ms": q(1.0),
                "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
-               "cpu_per_path_ms": cpu_per_path_ms, "polish": work,
+               "cpu_per_path_ms": cpu_per_path_ms, "polish": work, "slice_stops": estimator.slice_stops(),
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
                "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()});
     if score_opening {
@@ -248,6 +279,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             },
             &prefix,
             publications,
+            (period_ms * total as u64) as f64,
         );
     }
     println!("{summary}");

@@ -342,6 +342,8 @@ pub struct Estimator {
     fog_coverage: count::Coverage,
     /// Work of the full-row refits of the map epoch.
     polish_work: PolishWork,
+    /// Why the search slices and refits of the map epoch stopped.
+    slice_stops: SliceStops,
     /// The latest full-row refit: cut ones continue, a finished one warm-starts the next.
     polish: Option<Polish>,
 }
@@ -374,6 +376,28 @@ pub struct PolishWork {
     /// The most paths given to the search between two completed refits (or since the first
     /// path before the first one).
     pub longest_gap_paths: usize,
+}
+
+/// Why the search slices and full-row refits of one map epoch stopped, for scheduling
+/// measurements (each slice or cut refit counts once).
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct SliceStops {
+    /// The search ran out of work for the latest path.
+    pub finished: u64,
+    /// The slice spent its evaluation budget.
+    pub budget: u64,
+    /// A new path pre-empted the slice before its budget was spent.
+    pub preempted: u64,
+    /// The slice ended early to publish an opening birth.
+    pub yielded_birth: u64,
+    /// The slice's wall-clock ceiling cut it (or a cancellation did).
+    pub ceiling: u64,
+    /// Full-row refits cut by a waiting path (they continue at the next refit).
+    pub polish_preempted: u64,
+    /// Full-row refits cut by the wall ceiling.
+    pub polish_ceiling: u64,
+    /// Full-row refits that spent their evaluation budget unfinished.
+    pub polish_budget: u64,
 }
 
 /// What the estimator holds about its map epoch, for status output (cheap: no fit).
@@ -433,6 +457,7 @@ impl Default for Estimator {
             learner: None,
             fog_coverage: count::Coverage::new(WorldParameters::default()),
             polish_work: PolishWork::default(),
+            slice_stops: SliceStops::default(),
             polish: None,
         }
     }
@@ -624,6 +649,11 @@ impl Estimator {
         self.polish_work
     }
 
+    /// Why the search slices and refits of the map epoch so far stopped.
+    pub fn slice_stops(&self) -> SliceStops {
+        self.slice_stops
+    }
+
     /// Whether an audit is running, so that `step` will have a map to adopt at some point.
     pub fn audit_running(&self) -> bool {
         self.audit.is_some()
@@ -683,6 +713,18 @@ impl Estimator {
                 Some(SearchLimit::TimeBudget)
             };
             self.polish_due |= changed;
+            let stops = &mut self.slice_stops;
+            *if self.search.idle() {
+                &mut stops.finished
+            } else if preempted && spent < self.settings.slice_evaluations {
+                &mut stops.preempted
+            } else if result == SearchStep::YieldedBirth {
+                &mut stops.yielded_birth
+            } else if spent >= self.settings.slice_evaluations {
+                &mut stops.budget
+            } else {
+                &mut stops.ceiling
+            } += 1;
             if preempted {
                 // A cut slice is not spent: the next one continues the same work.
                 self.slices_left += usize::from(spent < self.settings.slice_evaluations);
@@ -747,6 +789,14 @@ impl Estimator {
                 };
                 full.advance(&mut refinement, &budget);
                 if !refinement.finished() || full.preempted() {
+                    let stops = &mut self.slice_stops;
+                    *if full.preempted() {
+                        &mut stops.polish_preempted
+                    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        &mut stops.polish_ceiling
+                    } else {
+                        &mut stops.polish_budget
+                    } += 1;
                     // Cut by a waiting path or by the wall ceiling: nothing is published, the
                     // refinement is kept and continues at the next refit, on the rows known
                     // then (the starvation count keeps running). Every refit makes at least
