@@ -847,12 +847,29 @@ fn run_session(
                     let outcome = SearchOutcome::Shot {
                         payload: result,
                         velocity: f64::from(shot.velocity),
+                        angle_degrees: shot.angle_degrees,
                         max_age,
                     };
                     if let SearchAction::Replace(result, plan) =
                         firing.search_finished(now, outcome)
                     {
-                        // Re-aim: the armed shot went stale before firing; this replaces it.
+                        // Re-aim: the armed shot went stale before firing; this replaces it,
+                        // through the same send-time check as a held shot.
+                        if let Some(reason) = send_time_rejection(
+                            &result,
+                            shot,
+                            board.active(),
+                            awaiting_own_position,
+                            map_feed,
+                            local_boundary.as_deref(),
+                            &bot_state,
+                            world_revision,
+                        ) {
+                            record_discard(&event_log, name, now_ms, &result, reason, Some(&plan))?;
+                            full_search_next |= result.verified.is_some();
+                            firing.rejected(now);
+                            continue 'session;
+                        }
                         let firing_json = firing_diagnostic(&result, &plan, 0.0, true);
                         let angle = shot.angle_degrees;
                         match commit_target_result(
@@ -895,18 +912,16 @@ fn run_session(
             if let Some((held, plan)) = firing.take_due(now) {
                 let result = held.payload;
                 let shot = result.outcome.choice.expect("held results carry a shot");
-                let rejection = if board.active() {
-                    Some("board")
-                } else if awaiting_own_position {
-                    Some("cancelled")
-                } else if result.verified.is_some()
-                    && prepared_state_changed(&result.job, map_feed, local_boundary.as_deref())
-                {
-                    Some("prepared_state_changed")
-                } else {
-                    // Roster changes drop a held shot in the controller already.
-                    fire_time_rejection(&result, shot, &bot_state, &BTreeSet::new(), world_revision)
-                };
+                let rejection = send_time_rejection(
+                    &result,
+                    shot,
+                    board.active(),
+                    awaiting_own_position,
+                    map_feed,
+                    local_boundary.as_deref(),
+                    &bot_state,
+                    world_revision,
+                );
                 if let Some(reason) = rejection {
                     record_discard(&event_log, name, now_ms, &result, reason, Some(&plan))?;
                     full_search_next |= result.verified.is_some();
@@ -935,86 +950,92 @@ fn run_session(
                 }
             }
 
+            // D11: no map wait. The search uses the latest published belief; the fire-time check
+            // stays exact on roster and own state (D5). After a boundary the live map must belong
+            // to the new round (never the previous epoch's belief) and the roster must be usable.
+            let roster_usable = bot_state
+                .own_id()
+                .is_some_and(|own| bot_state.player_positions().contains_key(&own))
+                && bot_state.player_positions().len() > 1;
             if !aim.busy()
                 && !board.active()
                 && !awaiting_own_position
+                && roster_usable
+                && (oracle_map_for_policy
+                    || map_feed
+                        .progress()
+                        .matches_boundary(local_boundary.as_deref()))
                 && let Some(request) = firing.search_request(now)
             {
-                // D11: no map wait. The search uses the latest published belief; the fire-time
-                // check stays exact on roster and own state (D5).
                 let (progress, belief, report) = if oracle_map_for_policy {
                     (map_feed.progress(), oracle_belief.clone(), None)
                 } else {
                     map_feed.snapshot_with_progress()
                 };
-                {
-                    let full_search_only = std::mem::take(&mut full_search_next);
-                    let map_source = if oracle_map_for_policy {
-                        "oracle"
-                    } else {
-                        "online"
-                    };
-                    let mut state = bot_state.snapshot_for_aim();
-                    state.set_map_belief(belief.clone());
-                    state.set_clock_ms(now_ms);
-                    state.set_energy_outlook(request.outlook);
-                    let capture_id = lock_event_log(&event_log)?.map(|log| log.capture_id());
-                    let route_input = routes.as_ref().map(|search| {
-                        let matching_map = progress.matches_boundary(local_boundary.as_deref());
-                        let batch = matching_map
-                            .then(|| search.usable(progress.epoch))
-                            .flatten();
-                        let state = if full_search_only {
-                            "fallback"
-                        } else if !matching_map {
-                            "boundary_pending"
-                        } else if batch.is_none() {
-                            if search.pending() {
-                                "searching"
-                            } else {
-                                "unavailable"
-                            }
-                        } else if batch.is_some_and(|batch| batch.routes.is_empty()) {
-                            "empty"
+                let full_search_only = std::mem::take(&mut full_search_next);
+                let map_source = if oracle_map_for_policy {
+                    "oracle"
+                } else {
+                    "online"
+                };
+                let mut state = bot_state.snapshot_for_aim();
+                state.set_map_belief(belief.clone());
+                state.set_clock_ms(now_ms);
+                state.set_energy_outlook(request.outlook);
+                let capture_id = lock_event_log(&event_log)?.map(|log| log.capture_id());
+                let route_input = routes.as_ref().map(|search| {
+                    let matching_map = progress.matches_boundary(local_boundary.as_deref());
+                    let batch = matching_map
+                        .then(|| search.usable(progress.epoch))
+                        .flatten();
+                    let state = if full_search_only {
+                        "fallback"
+                    } else if !matching_map {
+                        "boundary_pending"
+                    } else if batch.is_none() {
+                        if search.pending() {
+                            "searching"
                         } else {
-                            "ready"
-                        };
-                        RouteInput {
-                            state,
-                            refresh_pending: search.pending(),
-                            hints: batch
-                                .filter(|_| !full_search_only)
-                                .map(|batch| Arc::clone(&batch.routes)),
-                            flight_paths: matching_map
-                                .then(|| {
-                                    search.flight_paths(progress.epoch, progress.belief_version)
-                                })
-                                .flatten(),
-                            belief_version: batch.and_then(|batch| batch.belief_version),
-                            age_ms: batch.map(|batch| batch.ready_at.elapsed().as_millis()),
-                            search_us: batch.map(|batch| batch.search_time.as_micros()),
-                            ready_before_energy: batch
-                                .map(|batch| batch.ready_at <= request.requested_at),
+                            "unavailable"
                         }
-                    });
-                    firing.search_started();
-                    aim.start(TargetJob {
+                    } else if batch.is_some_and(|batch| batch.routes.is_empty()) {
+                        "empty"
+                    } else {
+                        "ready"
+                    };
+                    RouteInput {
                         state,
-                        history: bot_state.history_prefix(),
-                        dispatched_at: Instant::now(),
-                        requested_at: request.requested_at,
-                        world_revision,
-                        route_input,
-                        belief,
-                        report,
-                        progress,
-                        energy: request.energy,
-                        outlook: request.outlook,
-                        trigger: request.trigger,
-                        map_source,
-                        capture_id,
-                    })?;
-                }
+                        refresh_pending: search.pending(),
+                        hints: batch
+                            .filter(|_| !full_search_only)
+                            .map(|batch| Arc::clone(&batch.routes)),
+                        flight_paths: matching_map
+                            .then(|| search.flight_paths(progress.epoch, progress.belief_version))
+                            .flatten(),
+                        belief_version: batch.and_then(|batch| batch.belief_version),
+                        age_ms: batch.map(|batch| batch.ready_at.elapsed().as_millis()),
+                        search_us: batch.map(|batch| batch.search_time.as_micros()),
+                        ready_before_energy: batch
+                            .map(|batch| batch.ready_at <= request.requested_at),
+                    }
+                });
+                firing.search_started();
+                aim.start(TargetJob {
+                    state,
+                    history: bot_state.history_prefix(),
+                    dispatched_at: Instant::now(),
+                    requested_at: request.requested_at,
+                    world_revision,
+                    route_input,
+                    belief,
+                    report,
+                    progress,
+                    energy: request.energy,
+                    outlook: request.outlook,
+                    trigger: request.trigger,
+                    map_source,
+                    capture_id,
+                })?;
             }
         }
 
@@ -1383,6 +1404,33 @@ fn prepared_state_changed(
     progress.epoch != job.progress.epoch
         || !progress.matches_boundary(local_boundary)
         || job.dispatched_at.elapsed() > crate::strategy::ROUTE_VERIFICATION_AGE
+}
+
+/// The check every send runs (held shots and re-aim replacements): board mode, our respawn
+/// wait, a prepared result's round and age, and the fire-time check. Roster changes since the
+/// result drop a held shot in the controller already.
+#[allow(clippy::too_many_arguments)]
+fn send_time_rejection(
+    result: &TargetResult,
+    shot: ShotChoice,
+    board_active: bool,
+    awaiting_own_position: bool,
+    map_feed: &LiveMap,
+    local_boundary: Option<&[(u32, f32, f32)]>,
+    state: &BotState,
+    world_revision: u64,
+) -> Option<&'static str> {
+    if board_active {
+        Some("board")
+    } else if awaiting_own_position {
+        Some("cancelled")
+    } else if result.verified.is_some()
+        && prepared_state_changed(&result.job, map_feed, local_boundary)
+    {
+        Some("prepared_state_changed")
+    } else {
+        fire_time_rejection(result, shot, state, &BTreeSet::new(), world_revision)
+    }
 }
 
 /// The fire-time check (D5) of a search result's shot against the current state: own life,
@@ -1928,6 +1976,171 @@ mod tests {
     #[test]
     fn targeting_uses_a_newton_batch_prepared_before_the_energy_reply() {
         check_targeting_while_map_work_is_pending(true, true);
+    }
+
+    #[test]
+    fn the_first_decision_after_a_boundary_waits_for_the_new_rounds_map() {
+        // D11 removed the map wait, not the round check: after a boundary (every player moved),
+        // a session whose live map still holds the previous round's publication must not aim
+        // with it; once the map is reset for the new round it aims at once.
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let (feed, fitter) = LiveMap::spawn_with(Settings::default(), move |_, event, _| {
+            matches!(event, ServerEvent::PlayerLeave { player_id: 98 }).then(|| {
+                let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+                belief.paths_fitted = Some(192);
+                belief
+            })
+        });
+        // The previous round's mature publication.
+        feed.observe(&ServerEvent::PlayerLeave { player_id: 98 })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.progress().belief_version.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (early_tx, early_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (shots_tx, shots_rx) = mpsc::channel();
+        let new_positions = [(1u32, 110.0f32, 110.0f32), (2, 210.0, 110.0)];
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(b"welcome> ").unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            socket.write_all(b"> ").unwrap();
+            for _ in 0..3 {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            let mut frames = Vec::new();
+            frames.extend(1u32.to_ne_bytes());
+            frames.extend(1u32.to_ne_bytes());
+            for (id, x, y) in [(1u32, 100.0f32, 100.0f32), (2, 200.0, 100.0)]
+                .into_iter()
+                .chain(new_positions)
+            {
+                frames.extend(3u32.to_ne_bytes());
+                frames.extend(id.to_ne_bytes());
+                frames.extend(x.to_ne_bytes());
+                frames.extend(y.to_ne_bytes());
+            }
+            frames.extend(8u32.to_ne_bytes());
+            frames.extend(1u32.to_ne_bytes());
+            frames.extend(8.0f64.to_ne_bytes());
+            socket.write_all(&frames).unwrap();
+            let is_shot = |line: &str| line.trim().parse::<f64>().is_ok() || line.starts_with("v ");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let quiet_until = Instant::now() + Duration::from_millis(500);
+            let mut early = 0;
+            while Instant::now() < quiet_until {
+                line.clear();
+                if reader.read_line(&mut line).is_ok_and(|n| n > 0) && is_shot(&line) {
+                    early += 1;
+                }
+            }
+            early_tx.send(early).unwrap();
+            go_rx.recv().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut shots = 0;
+            while shots < 2 {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if is_shot(&line) => shots += 1,
+                    _ => {}
+                }
+            }
+            shots_tx.send(shots).unwrap();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running);
+        let worker_feed = feed.clone();
+        let path = std::env::temp_dir().join(format!(
+            "einsteinbot-boundary-{}-{}.sqlite",
+            std::process::id(),
+            now_unix_ms().unwrap()
+        ));
+        let log = Arc::new(Mutex::new(
+            Recording::spawn(
+                EventLog::create(
+                    &path,
+                    &CaptureMetadata {
+                        started_at_unix_ms: 1,
+                        process_id: 42,
+                        host: "localhost".into(),
+                        port: 3490,
+                        client_name: "Einstein".into(),
+                        protocol_version: 8,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let worker_log = Arc::clone(&log);
+        let client = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            // Not the canonical session: the live map is reset by another session.
+            run_session(
+                &mut socket,
+                "Einstein",
+                1,
+                false,
+                true,
+                false,
+                TargetingSettings::default(),
+                &worker_running,
+                Some(worker_log),
+                &worker_feed,
+                &Mutex::new(SessionTally::new("Einstein")),
+                None,
+                None,
+                None,
+            )
+        });
+        assert_eq!(
+            early_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            0,
+            "aimed with the previous round's map"
+        );
+        feed.reset(&new_positions);
+        go_tx.send(()).unwrap();
+        assert_eq!(shots_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+        running.store(false, Ordering::SeqCst);
+        client.join().unwrap().unwrap();
+        server.join().unwrap();
+        drop(feed);
+        fitter.join().unwrap();
+        log.lock().unwrap().drain().unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let data: String = db
+            .query_row(
+                "SELECT data_json FROM diagnostics WHERE kind = 'target_decision' ORDER BY sequence LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let decision: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(decision["map_epoch"], 1);
+        assert!(decision["map_belief"].is_null());
+        drop(db);
+        drop(log);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// D11: a search starts without waiting for queued map work, on the latest publication
