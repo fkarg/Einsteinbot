@@ -10,6 +10,8 @@ Einsteinbot is a Rust bot for NewtonWars. It learns the gravity field and collis
 - In the inspector, prefer visual layers, glyphs, and timelines. Make it easy to see why the bot chose a shot and what differed between prediction and reality.
 - `Notes.md` is user-owned. Leave it untouched.
 - The bot binary runs the tuned optimum: an improvement verified by measurement becomes the default, with no runtime experiment switches or extra options. Variants for comparison live in `devtool` or in builds of different commits.
+- Bias towards Action: Experimentally verify improvements, if both options are pareto-optimal tradeoffs, or improvements are unclear or statistically insignificant, ask the user for default and keep the alternative variant in devtool.
+- Don't ask questions that can be experimentally verified. Try to keep individual experiments <10mins, and go for cheaper 80/20 runs for earlier signals before longer runs.
 
 ## Verification
 
