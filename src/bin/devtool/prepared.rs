@@ -2,8 +2,11 @@
 //! the chosen shot, one JSON line per decision. Each mature decision is replayed twice: routes
 //! prepared on the decision's own belief (`same`) and on the previous mature decision's belief
 //! (`changed`), both verified against the decision's state, belief and recorded energy.
-use crate::targeting::BeliefRecord;
+use crate::targeting::{BeliefRecord, fly_choice};
+use crate::wave;
 use crate::world::{self, World};
+use einsteinbot::event_store::read_target_decision;
+use einsteinbot::map::PlanetMap;
 use einsteinbot::protocol::ServerEvent;
 use einsteinbot::simulation::ShotObservation;
 use einsteinbot::strategy::{BotState, MapBelief, TargetingPolicy, TargetingSettings};
@@ -11,16 +14,28 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] capture:ID[:MAP]...
-  JSON lines on stdout: one per mature recorded decision and arm (same, changed).";
+const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] [--wave [--limit N]] capture:ID[:MAP]...
+  JSON lines on stdout: one per mature recorded decision and arm (same, changed).
+  --wave compares Newton with the three wave checkpoints on the same captured dispatch state.
+  --limit N samples at most N wave cases per layout, spread across the capture.";
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut db = "einsteinbot.sqlite3".to_owned();
     let mut min_paths = 96;
     let mut specs = Vec::new();
+    let mut compare_wave = false;
+    let mut limit = usize::MAX;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
+            "--wave" => compare_wave = true,
+            "--limit" => {
+                limit = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or(USAGE)?;
+            }
             "--min-paths" => min_paths = args.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -29,13 +44,18 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             _ => specs.push(arg),
         }
     }
-    if specs.is_empty() {
+    if specs.is_empty() || (!compare_wave && limit != usize::MAX) {
         return Err(USAGE.into());
     }
     let mut out = std::io::stdout().lock();
     for spec in specs {
         let world = world::load(&spec, 0, &db)?;
-        for line in replay(&world, min_paths) {
+        let lines = if compare_wave {
+            replay_wave(&world, min_paths, limit, &db)?
+        } else {
+            replay(&world, min_paths)
+        };
+        for line in lines {
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
         }
     }
@@ -115,4 +135,119 @@ fn replay(world: &World, min_paths: u64) -> Vec<Value> {
         previous = Some(belief);
     }
     lines
+}
+
+fn replay_wave(
+    world: &World,
+    min_paths: u64,
+    limit: usize,
+    db: &str,
+) -> Result<Vec<Value>, String> {
+    let capture = world
+        .id
+        .split(':')
+        .nth(1)
+        .and_then(|id| id.parse().ok())
+        .ok_or("wave verification requires a recorded capture")?;
+    let db = world::open(db)?;
+    let decisions: Vec<_> = world
+        .decisions
+        .iter()
+        .filter(|d| {
+            d.data["map_source"] == "online"
+                && d.data["map_belief"]["paths_fitted"].as_u64().unwrap_or(0) >= min_paths
+        })
+        .collect();
+    let paths = world.paths();
+    let truth = PlanetMap {
+        planets: world.truth.clone(),
+    };
+    let settings = TargetingSettings::default();
+    let policy = TargetingPolicy::new(settings);
+    let mut lines = Vec::new();
+    for (index, decision) in decisions
+        .iter()
+        .step_by(decisions.len().div_ceil(limit).max(1))
+        .enumerate()
+    {
+        let data = read_target_decision(&db, capture, decision.seq).map_err(|e| e.to_string())?;
+        let (Ok(mut state), Some(energy), Some(paths_fitted)) = (
+            BotState::from_diagnostic_snapshot(&data["bot_state"]),
+            data["energy"].as_f64(),
+            data["map_belief"]["paths_fitted"].as_u64(),
+        ) else {
+            continue;
+        };
+        let clock = data["bot_state"]["clock_ms"]
+            .as_i64()
+            .unwrap_or(decision.ts);
+        let record = BeliefRecord::recorded(&data);
+        let mut belief = if data["map_belief"]["residual_correction"].is_object() {
+            let prefix: Vec<_> = paths
+                .iter()
+                .filter(|(i, _)| {
+                    let event = &world.events[*i];
+                    event.seq < decision.seq && event.ts <= clock
+                })
+                .take(paths_fitted as usize)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if prefix.len() != paths_fitted as usize {
+                continue;
+            }
+            record.belief(&prefix)
+        } else {
+            MapBelief::new(
+                PlanetMap {
+                    planets: record.planets,
+                },
+                None,
+            )
+        };
+        belief.paths_fitted = Some(paths_fitted as usize);
+        state.set_map_belief(Some(belief));
+        state.set_clock_ms(clock);
+        state.set_energy_outlook(serde_json::from_value(data["firing"]["outlook"].clone()).ok());
+        let build_newton = || {
+            let start = Instant::now();
+            let routes = policy.prepare_routes(&state);
+            (None, routes, start.elapsed().as_micros())
+        };
+        let build_wave = || {
+            let mut snapshots = Vec::new();
+            let start = Instant::now();
+            let (routes, rows) = wave::prepare(settings, &state, &mut |routes, rows| {
+                snapshots.push((Some(rows), routes, start.elapsed().as_micros()));
+                true
+            });
+            snapshots.push((rows, routes, start.elapsed().as_micros()));
+            snapshots
+        };
+        let (newton, wave) = if index % 2 == 0 {
+            (build_newton(), build_wave())
+        } else {
+            let wave = build_wave();
+            (build_newton(), wave)
+        };
+        for (rows, routes, prepare_us) in std::iter::once(newton).chain(wave) {
+            let (verified, timing) = policy.verify_routes(&state, energy, &routes, true, None);
+            let decision_taken = verified.map(|routes| routes.choose(&state, energy, clock));
+            let choice = decision_taken.as_ref().and_then(|outcome| outcome.choice);
+            let score = fly_choice(&truth, &state, choice);
+            lines.push(json!({
+                "world": world.id, "decision_sequence": decision.seq,
+                "arm": if rows.is_some() { "wave" } else { "newton" },
+                "wave_rows": rows, "paths_fitted": paths_fitted, "energy": energy,
+                "prepare_us": prepare_us, "timing": timing,
+                "verified": decision_taken.is_some(),
+                "wait_reason": decision_taken.and_then(|outcome| outcome.wait_reason),
+                "oracle_hit": score.hit,
+                "choice": choice.map(|c| json!({
+                    "victim": c.predicted_victim, "speed": c.velocity,
+                    "flight_ticks": c.flight_ticks, "wait_ticks": c.wait_ticks,
+                })),
+            }));
+        }
+    }
+    Ok(lines)
 }

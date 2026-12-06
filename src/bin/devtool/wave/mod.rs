@@ -8,6 +8,7 @@
 mod batch;
 mod fmm;
 mod grid;
+mod live;
 mod progressive;
 mod quadtree;
 mod rays;
@@ -32,6 +33,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::time::Instant;
 use tiles::Tiles;
+
+pub(super) use live::{play, prepare};
 
 const MATURE_PATHS: u64 = 96;
 

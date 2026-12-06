@@ -8,12 +8,23 @@ use std::time::{Duration, Instant};
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 
+pub type RoutePreparation = Box<
+    dyn Fn(
+            TargetingSettings,
+            &BotState,
+            &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
+        ) -> (Vec<PreparedRoute>, Option<usize>)
+        + Send,
+>;
+
 pub(super) struct RouteBatch {
     epoch: u64,
     pub belief_version: Option<u64>,
     pub routes: Arc<[PreparedRoute]>,
     pub search_time: Duration,
     pub ready_at: Instant,
+    pub wave_rows: Option<usize>,
+    complete: bool,
 }
 
 struct FlightBatch {
@@ -50,7 +61,12 @@ pub(super) struct RoutePool {
 }
 
 impl RoutePool {
+    #[cfg(test)]
     pub fn spawn() -> io::Result<Self> {
+        Self::spawn_with(None)
+    }
+
+    pub fn spawn_with(prepare: Option<RoutePreparation>) -> io::Result<Self> {
         let (tasks, jobs) = mpsc::sync_channel::<Work>(1);
         let idle = Arc::new(AtomicBool::new(true));
         let slot = Arc::clone(&idle);
@@ -84,15 +100,31 @@ impl RoutePool {
             .spawn(move || {
                 while let Ok(work) = jobs.recv() {
                     let started = Instant::now();
-                    let routes = TargetingPolicy::new(work.settings).prepare_routes(&work.state);
+                    let publish = |routes: Vec<PreparedRoute>, wave_rows, complete| {
+                        work.reply
+                            .send(RouteBatch {
+                                epoch: work.epoch,
+                                belief_version: work.belief_version,
+                                routes: routes.into(),
+                                search_time: started.elapsed(),
+                                ready_at: Instant::now(),
+                                wave_rows,
+                                complete,
+                            })
+                            .is_ok()
+                    };
+                    let (routes, rows) = if let Some(prepare) = &prepare {
+                        prepare(work.settings, &work.state, &mut |routes, rows| {
+                            publish(routes, Some(rows), false)
+                        })
+                    } else {
+                        (
+                            TargetingPolicy::new(work.settings).prepare_routes(&work.state),
+                            None,
+                        )
+                    };
+                    publish(routes, rows, true);
                     let search_time = started.elapsed();
-                    let _ = work.reply.send(RouteBatch {
-                        epoch: work.epoch,
-                        belief_version: work.belief_version,
-                        routes: routes.into(),
-                        search_time,
-                        ready_at: Instant::now(),
-                    });
                     // Maintain route generation's existing duty budget.
                     thread::park_timeout(search_time * 9);
                     slot.store(true, Ordering::Release);
@@ -180,9 +212,11 @@ impl<'a> RouteSearch<'a> {
     }
 
     pub fn accept_results(&mut self) {
-        if let Ok(result) = self.replies.try_recv() {
-            self.pending = false;
-            self.batch = Some(result);
+        while let Ok(result) = self.replies.try_recv() {
+            self.pending = !result.complete;
+            if result.complete || !result.routes.is_empty() {
+                self.batch = Some(result);
+            }
         }
     }
 
@@ -283,6 +317,46 @@ impl<'a> RouteSearch<'a> {
 mod tests {
     use super::*;
     use crate::protocol::{Point, ServerEvent};
+
+    #[test]
+    fn partial_routes_are_ready_while_the_producer_is_still_running() {
+        let (finish, allow_finish) = mpsc::channel();
+        let pool = RoutePool::spawn_with(Some(Box::new(move |settings, state, publish| {
+            let routes = TargetingPolicy::new(settings).prepare_routes(state);
+            assert!(publish(routes.clone(), 4));
+            let _ = allow_finish.recv_timeout(Duration::from_secs(2));
+            (routes, Some(17))
+        })))
+        .unwrap();
+        let mut search = RouteSearch::new(&pool);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        search.start(TargetingSettings::default(), || Some((1, Some(1), state)));
+        let wait_for = |search: &mut RouteSearch<'_>, rows| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                search.accept_results();
+                if search
+                    .usable(1)
+                    .is_some_and(|batch| batch.wave_rows == Some(rows))
+                {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("wave checkpoint {rows} did not arrive");
+        };
+        wait_for(&mut search, 4);
+        assert!(search.pending());
+        assert!(!search.usable(1).unwrap().routes.is_empty());
+        finish.send(()).unwrap();
+        wait_for(&mut search, 17);
+        assert!(!search.pending());
+        search.reset();
+        assert!(search.usable(1).is_none());
+    }
 
     #[test]
     fn worker_publishes_routes_without_a_firing_request() {

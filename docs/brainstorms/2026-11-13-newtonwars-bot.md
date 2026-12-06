@@ -1914,6 +1914,44 @@ The 4,896-ray grid is the better starting point for a live comparison on this ev
 
 Claude Sonnet 5.5 challenged the fitted band's recall and the strength of the known-target and neighbor-retention checks. The review led to the spawn-only probe, exact shortlist parity checks, and a regression test that fails if neighbor retention is removed. Memory results describe retained allocations. OpenCode model discovery failed.
 
+### Live pilot of the 4,896-ray wave
+
+`devtool play-wave` substitutes the wave for the optional Newton route producer. It publishes exact confirmed routes at four, eight, and 17 speed rows. The three shortlist caps are 12, 24, and 50 energy so later high-speed candidates do not crowd out inexpensive routes. Current opponents are included in spawn filtering, and the wave index lives for the duration of a worker job. Firing uses the latest batch available at dispatch, with the same verification, energy outlook, projectile races, and ordinary fallback as Newton preparation. Both begin preparing at 96 fitted paths. The snapshot roster and own placement still control whether a cached route is eligible at fire time.
+
+On the Linux game harness, run the two arms from the same checkout.
+
+```sh
+bash scripts/harness/waves.sh --pairs 4 --concurrent 2 --random-seat \
+    --rounds 1 --roundtime 120 --boardtime 5 --seed-base 14000 --out /tmp/wave-pilot
+python3 scripts/harness/metrics.py /tmp/wave-pilot --phases 0,30,60,90,120 > /tmp/wave-pilot.jsonl
+python3 scripts/harness/analyze.py /tmp/wave-pilot.jsonl --base newton --arm wave
+```
+
+**Live feasibility.** The compute host was unreachable. The local pilot used the headless macOS build of referee fork `df56f06` with the harness reseed patch and the normal client dev profile. Four pairs, seeds 14000–14003, each played a 120-second round against three sample bots at rate 4. Arms played sequentially within a pair in randomized order, with up to four pairs running together on shared cores. All eight games completed and every pair had identical planets, starting spawns, and seats. One-minute load ranged from 5.3 to 21.3. The short same-build setup check verified starting fingerprints and the referee logs.
+
+| Metric | Newton | Wave |
+| --- | ---: | ---: |
+| Kills/min | 23.25 | 18.63 |
+| Shots/min | 36.13 | 30.50 |
+| Mean energy/shot | 8.93 | 10.04 |
+| Prepared selections on mature recorded decisions | 9 / 798 | 7 / 736 |
+| Available preparation time at mature dispatch, median | 4.85 ms | 35.05 ms |
+
+The four differences in kills/min were −5, −18.5, +3, and +2. The paired mean was −4.63 with a 95% t interval of [−20.4, +11.1]. The wave had a batch for 730 mature aims. 722 of those attempts had zero eligible routes under the energy, roster, and repeat-shot checks. Six of seven prepared selections used 17 rows and one used eight. At dispatch, observed 17-row batches took 35.48 ms at the median and 97 ms at p95. Those times reflect local contention and sampled batches. Across both arms, only 37 of 298 mature full-search hit selections fit the prepared horizon of 49 samples, including the launch. A horizon of 96 samples would cover 156 of those selected routes and 120 samples would cover 204. That screen measures the duration of shots the ordinary search found. Median searched energy was 8.9, with 903 of 1,534 mature decisions below 10. Raw games and analysis are under `/tmp/einstein-wave-live.Ix44zO`.
+
+**Matched decision replay.** `devtool prepared-verify --wave --limit 48` compared both producers on the same captured dispatch state. The replay restored each energy outlook and in-flight roster and used one fitted belief for proposal and verification. It checked the chosen shot on disclosed planets with the roster held fixed, with ordinary fallback excluded from the counts. The verification pass ran without a warmed flight-path cache. Across 419 mature decisions on nine layouts, searched energy had a median of 18.23.
+
+| Prepared routes | Verified selections that hit on disclosed map | Release preparation median / p95 |
+| --- | ---: | ---: |
+| Newton | 222 | 5.49 / 7.94 ms |
+| Wave, four rows | 235 | 6.25 / 7.38 ms |
+| Wave, eight rows | 245 | 10.71 / 12.36 ms |
+| Wave, 17 rows | 257 | 21.24 / 24.70 ms |
+
+The full wave gained 39 replay hits and lost four. Below 10 searched energy, Newton found two and the full wave five out of 117 cases. The readiness checks and the matched replay support continuing to test longer low-speed trajectories. The live pilot had too few prepared selections to isolate the wave's effect on kills/min.
+
+The design review by Claude Sonnet 5.5 added checks for partial checkpoint availability, fallback use, and seed-level outcomes. The pilot tracks ready batches and prepared decisions by checkpoint. OpenCode returned an execution error.
+
 ### Flex-mode replay screen
 
 ```sh

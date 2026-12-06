@@ -7,13 +7,15 @@ use super::*;
 const SPEEDS: &[i32] = &[
     4, 8, 12, 18, 24, 30, 40, 50, 5, 6, 7, 10, 15, 21, 27, 35, 45,
 ];
+pub(super) const LIVE_DENSITY: Density = Density {
+    label: "progressive_1_25deg",
+    angles: 288,
+    speeds: SPEEDS,
+};
+pub(super) const CHECKPOINTS: [usize; 3] = [4, 8, 17];
 pub(super) const DENSITIES: &[Density] = &[
     BASELINE,
-    Density {
-        label: "progressive_1_25deg",
-        angles: 288,
-        speeds: SPEEDS,
-    },
+    LIVE_DENSITY,
     Density {
         label: "progressive_0_625deg",
         angles: 576,
@@ -88,7 +90,7 @@ fn run(
         players.sort_by_key(|&(id, _)| id);
         ((victim, position), players)
     });
-    for end in [4, 8, 17]
+    for end in CHECKPOINTS
         .into_iter()
         .take_while(|&end| end <= density.speeds.len())
     {

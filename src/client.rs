@@ -3,6 +3,7 @@ mod routes;
 mod wake;
 
 use self::recording::{Console, Recording};
+pub use self::routes::RoutePreparation;
 use self::routes::{RoutePool, RouteSearch};
 use self::wake::TargetWake;
 use crate::config::AppConfig;
@@ -53,6 +54,14 @@ type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const STOP_SETTLE: Duration = Duration::from_secs(1);
 
 pub fn run(config: &AppConfig) -> ClientResult<()> {
+    run_with_route_preparation(config, None)
+}
+
+/// Use a different producer for the existing prepared-route experiment.
+pub fn run_with_route_preparation(
+    config: &AppConfig,
+    prepare: Option<RoutePreparation>,
+) -> ClientResult<()> {
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
     if config.targeting && !config.dummy && !config.oracle_map_for_policy {
@@ -203,7 +212,7 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     let routes = (config.precompute_targets
         && estimating
         && !config.targeting_settings.flex.needs_full_search())
-    .then(RoutePool::spawn)
+    .then(|| RoutePool::spawn_with(prepare))
     .transpose()?
     .map(Arc::new);
     let mut workers = Vec::new();
@@ -1040,6 +1049,7 @@ fn run_session(
                         belief_version: batch.and_then(|batch| batch.belief_version),
                         age_ms: batch.map(|batch| batch.ready_at.elapsed().as_millis()),
                         search_us: batch.map(|batch| batch.search_time.as_micros()),
+                        wave_rows: batch.and_then(|batch| batch.wave_rows),
                         ready_before_energy: batch
                             .map(|batch| batch.ready_at <= request.requested_at),
                     }
@@ -1219,6 +1229,7 @@ struct RouteInput {
     belief_version: Option<u64>,
     age_ms: Option<u128>,
     search_us: Option<u128>,
+    wave_rows: Option<usize>,
     ready_before_energy: Option<bool>,
 }
 
@@ -1239,7 +1250,7 @@ struct TargetResult {
 impl TargetResult {
     fn route_diagnostics(&self) -> Option<serde_json::Value> {
         let routes = self.job.route_input.as_ref()?;
-        Some(serde_json::json!({
+        let mut diagnostic = serde_json::json!({
             "state":routes.state,
             "refresh_pending":routes.refresh_pending,
             "available":routes.hints.as_ref().map(|hints|hints.len()),
@@ -1254,7 +1265,11 @@ impl TargetResult {
             "firing_energy":self.firing_inputs.map(|(_, energy)| energy),
             "firing_clock_ms":self.firing_inputs.map(|(clock, _)| clock),
             "selection":if self.verified.is_some() {"prepared"} else {"full_search"},
-        }))
+        });
+        if let Some(rows) = routes.wave_rows {
+            diagnostic["wave_rows"] = serde_json::json!(rows);
+        }
+        Some(diagnostic)
     }
 }
 

@@ -360,6 +360,25 @@ impl TargetingPolicy {
         routes
     }
 
+    /// Confirm proposed wire controls with the same exact path as the Newton producer.
+    pub fn prepare_route_controls(
+        &self,
+        state: &BotState,
+        controls: impl IntoIterator<Item = (u32, i32, i32)>,
+    ) -> Vec<PreparedRoute> {
+        let players = roster(state);
+        controls
+            .into_iter()
+            .filter_map(|(victim, speed, millidegrees)| {
+                let angle = f64::from(millidegrees) / 1000.0;
+                if state.is_known_shot(speed, angle) {
+                    return None;
+                }
+                self.trace(state, &players, speed, angle, victim)
+            })
+            .collect()
+    }
+
     /// Verify prepared routes against `state` at fire time. Routes are ranked with the current
     /// energy and races first and verified in that order until the first race-safe hit (and the
     /// close same-victim alternatives the residual agreement check compares it with), integer

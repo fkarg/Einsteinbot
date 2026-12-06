@@ -717,6 +717,10 @@ impl BotState {
         self.own_id
     }
 
+    pub fn map_belief(&self) -> Option<&MapBelief> {
+        self.map_belief.as_ref()
+    }
+
     pub fn set_map_belief(&mut self, map_belief: Option<MapBelief>) {
         self.map_belief = map_belief;
     }

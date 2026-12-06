@@ -27,6 +27,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
+  play-wave        use progressive 4,896-ray prepared routes in a paired game
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
@@ -52,6 +53,7 @@ fn main() {
         Some("flex-replay") => flex::run(args),
         Some("firing-replay") => firing::run(args),
         Some("games") => games::run(args),
+        Some("play-wave") => wave::play(args),
         Some("wave-replay") => wave::run(args),
         Some("prepared-verify") => prepared::run(args),
         Some("capture-report") => report::run(args).map_err(|e| e.to_string()),
