@@ -139,8 +139,33 @@ Shape restrictions start after 96 fitted paths on each map, or immediately
 with an explicit disclosed oracle map. Single-projectile and fixed-speed
 limits also apply in the opening. The client uses full targeting search when
 a rule requires shot shape, timing, or fixed speed. The flags are set at
-launch. The [replay results](brainstorms/2026-11-13-newtonwars-bot.md#flex-mode-replay-screen)
-give a first estimate of how restrictive each rule is.
+launch.
+
+#### Estimated gameplay penalties
+
+Each rule was screened on its own across 120 mature decisions, sampled evenly
+from five maps with disclosed planets (captures 179, 183, 185, 186, and 187).
+Both the ordinary search and the expanded search verified 87 hits. The replay
+applies the projectile cap to ordinary choices and draws shape and fixed-speed
+candidates from the expanded search. It freezes the roster and energy at each
+decision, so the percentages estimate lost hit opportunities. Match kills per
+minute also depend on how long the bot waits and which targets survive until
+impact.
+
+| Rule | Replay result |
+| --- | --- |
+| Full orbit | 8 verified hits, **91% fewer** |
+| Half orbit | 82 verified hits, **6% fewer** |
+| Single projectile | 54 verified hits, **38% fewer**. In the 701–307 match, dropping overlapping launches on their original schedule retained 299 of 633 deliberate kills, **53% fewer**. |
+| Blocked loop | 2 verified hits, **98% fewer** |
+| S-curve | 54 verified hits, **38% fewer** |
+| Fixed speed | 47 verified hits, **46% fewer** |
+| Overtake | Candidate pairs in 69 of 120 decisions (**58%**). The screen assumes a one-second launch gap and holds both targets fixed. It does not verify the paired hits. |
+| Long Goodbye | 2 verified loop hits had a simulated impact after the shooter's recorded respawn, **98% fewer** than the unrestricted hits. This uses the recorded respawn as a proxy for the live incoming-hit forecast. |
+
+To repeat the screen, run `cargo run --bin devtool -- flex-replay CAPTURE 24`
+for each of the five captures and compare their mature results.
+[Experiment details](brainstorms/2026-11-13-newtonwars-bot.md#flex-mode-replay-screen)
 
 ## Planet count
 

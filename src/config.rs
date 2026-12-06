@@ -452,6 +452,21 @@ Flex rules (off by default)
   Shape rules allow ordinary aim until 96 fitted paths on each map. An explicit
   oracle map is ready immediately. Individual flags combine as requirements.
   Flex rules apply to targeting. Shape, timing and fixed-speed rules use full search.
+
+  Estimated gameplay penalties (120 mature decisions across five recorded maps)
+    Full orbit         91% fewer verified hits (8 vs 87 unrestricted)
+    Half orbit          6% fewer (82 vs 87)
+    Single projectile  38% fewer (54 vs 87), or 53% fewer kills when dropping
+                       overlapping launches from a separate match's fixed schedule
+    Blocked loop       98% fewer (2 vs 87)
+    S-curve            38% fewer (54 vs 87)
+    Fixed speed        46% fewer (47 vs 87)
+    Overtake           Candidate pairs in 69 of 120 decisions (58%), before
+                       checking both hits or replaying the second launch
+    Long Goodbye       2 verified hits vs 87 unrestricted, using recorded
+                       respawn times as a proxy for predicted incoming hits
+
+  Estimates use recorded rosters. Live kills per minute can differ.
 "#
     )
 }
