@@ -2,6 +2,8 @@
 
 Einsteinbot is a Rust bot for NewtonWars. It learns the gravity field and collision geometry incrementally, maintains map uncertainty, and uses the latest belief to choose shots. The upstream checkout at `../NewtonWars` is the reference for the server build, game behavior, and wire protocol.
 
+Optimization targets: kills/min, and by proxy map accuracy (for the estimator), shot accuracy, energy management, and everything else downstream.
+
 ## Working in this repo
 
 - Keep transport, typed protocol events, game state, estimation, simulation, and targeting separate. Prefer small end-to-end experiments with local source, synthetic examples, or recorded games.
@@ -25,5 +27,6 @@ Einsteinbot is a Rust bot for NewtonWars. It learns the gravity field and collis
 - [Active design log](docs/brainstorms/2026-11-13-newtonwars-bot.md) for the current workstream, decisions, open questions, and experiment history.
 - [Runtime contracts](docs/runtime-contracts.md) for implementation guarantees and module interactions.
 - [Usage and development builds](docs/usage.md) for setup, options, capture behavior, and tools.
+- Commit periodically. Live bot binary has the tuned optimum, pareto-optimal alternatives with different tradeoffs may persist as an arm in devtool.
 
 Keep project-wide instructions and pointers here. Update the linked docs as runtime behavior, operator guidance, and research findings change.
