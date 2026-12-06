@@ -1883,6 +1883,37 @@ cargo run --release --bin devtool -- wave-replay --quadtree --density-sweep \
 
 With the original eight speeds, 2.5° and 1.25° both selected faster disclosed-map hits in six cases, with no slower selections among the shared hits. Neither added selected hits. The 1.25° shortlist gained one case with an available hit and lost another. With 17 speeds at 5°, direct selected faster shots in 54 of the 130 cases where both that grid and the baseline selected a disclosed-map hit. Each faster choice used more energy, with median differences of three flight ticks and three energy in those 54 cases. The additional selected and available hit was an early case at 43 fitted paths. Combining denser headings and speeds yielded the same total selected-hit count, but its extra hit was on a different case. The denser speed grid offers a wider time/energy tradeoff. This replay ranks confirmed shots by flight time and does not measure whether the added spend or the denser waves improve live match outcomes. Raw `/tmp/einstein-wave-density.QV43qK/replay.jsonl`.
 
+### Progressive waves with spawn filtering
+
+`devtool wave-replay --progressive-spawn` appends four complete speed rows, then four more, then nine intermediate speeds for the dense grids. After each chunk it shortlists affordable controls and exact-checks previously unseen controls. Earlier confirmed routes remain eligible. The replay uses direct force below 96 fitted paths and the quadtree after that. Timings model when a chunk could be queried on the same recorded belief. They include filter setup, construction, shortlisting, and exact confirmation. They exclude oracle scoring, thread scheduling, and snapshot handoff.
+
+The filtered arm keeps cells within the heading-refinement search distance of a plausible spawn or current opponent. It bounds fitted-map potential over an expanded cell and pads the server's potential interval by 20 on both sides. A cell can also be excluded when the entire candidate region falls inside the shooter's spawn-clearance disk or one planet's clearance disk. Other current players do not exclude future spawn positions because they can move. A planet impact ends a trace. If none of its earlier segments qualifies, the trace has no index entries. It can still supply points for adjacent headings and is discarded entirely when neither neighbor needs it.
+
+```sh
+cargo build --release --bin devtool
+target/release/devtool wave-replay --progressive-spawn --limit-per-phase 16 --repeats 3 \
+    capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 \
+    capture:185 capture:186 capture:187
+```
+
+**Release replay.** Across 144 decisions on nine layouts, including 29 early fits, the filtered and unfiltered waves selected identical shots at every checkpoint. The full-wave timings below use per-decision medians across the three repeats. MB is decimal and retained storage is estimated from allocated vector and map capacities. It excludes allocator overhead, the quadtree, and other worker state.
+
+| Heading step | Full rays | Filtered median / p95 | Unfiltered median / p95 | Filtered / unfiltered retained MB | Selected disclosed-map hits | Held-out positions with a hit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5° | 576 | 3.58 / 4.36 ms | 2.92 / 3.60 ms | 0.60 / 1.08 | 130 | 73 |
+| 1.25° | 4,896 | 18.96 / 23.63 ms | 19.23 / 23.97 ms | 4.87 / 8.31 | 131 | 92 |
+| 0.625° | 9,792 | 35.14 / 45.26 ms | 36.61 / 46.62 ms | 9.69 / 16.53 | 131 | 94 |
+
+Each held-out probe uses a later opponent position from the same capture beyond the shooter's clearance disk. The replay keeps the launch and other players fixed and checks the proposed shot on both the fitted and disclosed maps. Both arms found the same controls on these probes at every checkpoint. A follow-up check also queried with the known-opponent cells disabled. It retained every verified control in the same 144 probes, including hits at 14 early and 78 mature positions in the 4,896-ray wave. The known-opponent shortlists matched exactly at every checkpoint. Poor fitted maps can still put a real spawn outside the padded band. In the 9,792-ray arm, 51,463 planet-bound traces contributed no index entries across the panel. Of those, 49,687 had their point storage dropped entirely. The full wave's median shortlist and exact-confirmation times were 0.38 ms and 0.78 ms across all three checkpoints. Filtering primarily saved storage and some build time at scale.
+
+The first filtered checkpoint selected a disclosed-map hit in 129 cases at 1.25° and 130 at 0.625°. Time to the first such selection on cases with a hit was 6.02 and 10.45 ms at the median. As the 1.25° wave filled, it gained one selected hit over the 576-ray baseline and lost none. Among the 130 shared hits, 60 arrived sooner. The faster choices saved three ticks and used three extra energy at the median. The median change in closest approach for shared hits was 0.010 units toward the target center, using the disclosed-map flight continued through the victim's disk and scoring the segments around the confirmed encounter. The 0.625° wave gained two selected hits and lost one compared with baseline. Its median precision change was 0.004 units toward the center.
+
+**All placements.** A single replay of all 1,403 matching placements on the same nine layouts selected 1,159 disclosed-map hits with 576 rays and 1,292 with either larger grid. The 4,896-ray grid gained 136 and lost three. Captures 97 and 98 accounted for 129 of the 133 net gains. The 4,896-ray checkpoints selected 1,235, 1,247, and 1,292 hits respectively. Among the 1,156 shared selected hits with baseline, 658 arrived sooner and none arrived later. The faster choices again saved three ticks and used three extra energy at the median. Median closest approach improved by 0.023 units. The filter preserved every shot selection and every verified held-out control in this run. The two larger grids verified shots on 908 and 921 of 1,402 held-out probes respectively. Raw output is at `/tmp/einstein-progressive-spawn/all-placements.jsonl`.
+
+The 4,896-ray grid is the better starting point for a live comparison on this evidence. A live test would need to measure energy recovery, projectile races, worker contention and hits per minute. The replay uses fixed rosters and a flight-time-first rank. The dense grids also check more controls over their three checkpoints. Raw timing runs are at `/tmp/einstein-progressive-spawn/replay.jsonl`. The follow-up with separate trace and index timings and the spawn-only probe is at `/tmp/einstein-progressive-spawn/probe-control.jsonl`.
+
+Claude Sonnet 5.5 challenged the fitted band's recall and the strength of the known-target and neighbor-retention checks. The review led to the spawn-only probe, exact shortlist parity checks, and a regression test that fails if neighbor retention is removed. Memory results describe retained allocations. OpenCode model discovery failed.
+
 ### Flex-mode replay screen
 
 ```sh

@@ -4,8 +4,8 @@ use einsteinbot::simulation::{ShotObservation, Termination, WorldParameters, sim
 use einsteinbot::strategy::MapBelief;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const CELL: f64 = 48.0;
-const ACROSS: f64 = CELL * 1.2;
+pub(super) const CELL: f64 = 48.0;
+pub(super) const ACROSS: f64 = CELL * 1.2;
 const SPEEDS: &[i32] = &[4, 8, 12, 18, 24, 30, 40, 50];
 const DENSE_SPEEDS: &[i32] = &[
     4, 5, 6, 7, 8, 10, 12, 15, 18, 21, 24, 27, 30, 35, 40, 45, 50,
@@ -62,6 +62,8 @@ pub(super) struct Wave {
     cells: HashMap<(i32, i32), Vec<(usize, usize)>>,
     pub segments: usize,
     pub indexed: usize,
+    pub unindexed_planet_rays: usize,
+    pub dropped_planet_rays: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -74,7 +76,7 @@ struct Seed {
     slope: f64,
 }
 
-fn tile(x: f64) -> i32 {
+pub(super) fn tile(x: f64) -> i32 {
     (x / CELL).floor() as i32
 }
 
@@ -107,13 +109,23 @@ impl Wave {
         density: Density,
         mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
     ) -> Self {
-        let map = &belief.map;
-        let correction = belief.residual_correction.as_ref();
+        let rays = Self::trace(own, &origin, belief, world, density, &mut approximate);
+        Self::index(origin, rays, density)
+    }
+
+    pub fn trace(
+        own: u32,
+        origin: &Point,
+        belief: &MapBelief,
+        world: WorldParameters,
+        density: Density,
+        approximate: &mut impl FnMut(Vec2) -> Option<Vec2>,
+    ) -> Vec<Ray> {
         let world = WorldParameters {
             substeps_per_tick: 2,
             ..world
         };
-        let rays = launches(density)
+        launches(density)
             .map(|(speed, angle)| {
                 let shot = ShotObservation {
                     player_id: own,
@@ -122,12 +134,12 @@ impl Wave {
                     points: vec![origin.clone()],
                 };
                 let (points, termination) = match simulate_wave_ray(
-                    map,
-                    correction,
+                    &belief.map,
+                    belief.residual_correction.as_ref(),
                     &shot,
                     world,
                     HORIZON + 1,
-                    &mut approximate,
+                    &mut *approximate,
                 ) {
                     Ok(path) => (path.points, Some(path.termination)),
                     Err(_) => (Vec::new(), None),
@@ -139,20 +151,33 @@ impl Wave {
                     termination,
                 }
             })
-            .collect();
-        Self::index(origin, rays, density)
+            .collect()
     }
 
-    pub fn index(origin: Point, rays: Vec<Ray>, density: Density) -> Self {
-        let mut wave = Self {
-            angles: density.angles,
+    pub fn empty(origin: Point, angles: usize) -> Self {
+        Self {
+            angles,
             origin,
-            rays,
+            rays: Vec::new(),
             cells: HashMap::new(),
             segments: 0,
             indexed: 0,
-        };
-        for (ray, path) in wave.rays.iter().enumerate() {
+            unindexed_planet_rays: 0,
+            dropped_planet_rays: 0,
+        }
+    }
+
+    pub fn index(origin: Point, rays: Vec<Ray>, density: Density) -> Self {
+        let mut wave = Self::empty(origin, density.angles);
+        wave.append(rays, None);
+        wave
+    }
+
+    /// Append complete speed rows so a published ray always has its neighbors.
+    pub fn append(&mut self, mut rays: Vec<Ray>, filter: Option<&super::spawn::SpawnCells>) {
+        debug_assert_eq!(rays.len() % self.angles, 0);
+        let mut needed = filter.map(|_| vec![0; rays.len()]);
+        for (ray, path) in rays.iter().enumerate() {
             for (tick, p) in path.points.windows(2).enumerate() {
                 let (a, b) = (point(&p[0]), point(&p[1]));
                 let (x0, x1) = (tile(a.x.min(b.x)), tile(a.x.max(b.x)));
@@ -161,16 +186,68 @@ impl Wave {
                 if x1 - x0 > 4 || y1 - y0 > 4 {
                     continue;
                 }
-                wave.segments += 1;
+                let mut retained = false;
                 for x in x0..=x1 {
                     for y in y0..=y1 {
-                        wave.cells.entry((x, y)).or_default().push((ray, tick));
-                        wave.indexed += 1;
+                        if filter.is_some_and(|filter| !filter.contains(x, y)) {
+                            continue;
+                        }
+                        self.cells
+                            .entry((x, y))
+                            .or_default()
+                            .push((self.rays.len() + ray, tick));
+                        self.indexed += 1;
+                        retained = true;
+                    }
+                }
+                if retained {
+                    self.segments += 1;
+                    if let Some(needed) = &mut needed {
+                        needed[ray] = tick + 2;
                     }
                 }
             }
         }
-        wave
+        if let Some(needed) = needed {
+            for (i, path) in rays.iter_mut().enumerate() {
+                let start = i / self.angles * self.angles;
+                let angle = i % self.angles;
+                let left = start + (angle + self.angles - 1) % self.angles;
+                let right = start + (angle + 1) % self.angles;
+                let keep = needed[i].max(needed[left]).max(needed[right]);
+                if matches!(path.termination, Some(Termination::PlanetCollision(_))) {
+                    self.unindexed_planet_rays += usize::from(needed[i] == 0);
+                    self.dropped_planet_rays += usize::from(keep == 0);
+                }
+                if keep == 0 {
+                    path.points = Vec::new();
+                } else if keep < path.points.len() {
+                    path.points.truncate(keep);
+                    path.points.shrink_to_fit();
+                }
+            }
+        }
+        if self.rays.is_empty() {
+            self.rays = rays;
+        } else {
+            self.rays.append(&mut rays);
+        }
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.rays.capacity() * size_of::<Ray>()
+            + self
+                .rays
+                .iter()
+                .map(|ray| ray.points.capacity() * size_of::<Point>())
+                .sum::<usize>()
+            + self.cells.capacity() * size_of::<((i32, i32), Vec<(usize, usize)>)>()
+            + self
+                .cells
+                .values()
+                .map(|seeds| seeds.capacity() * size_of::<(usize, usize)>())
+                .sum::<usize>()
     }
 
     fn seed(&self, ray: usize, tick: usize, target: Vec2) -> Option<Seed> {
@@ -235,6 +312,16 @@ impl Wave {
         players: &[(u32, Vec2)],
         own: u32,
     ) -> Vec<(u32, i32, i32)> {
+        self.shortlist_in(energy, players, own, |_, _| true)
+    }
+
+    pub fn shortlist_in(
+        &self,
+        energy: f64,
+        players: &[(u32, Vec2)],
+        own: u32,
+        cell_allowed: impl Fn(i32, i32) -> bool,
+    ) -> Vec<(u32, i32, i32)> {
         let mut targets: Vec<_> = players.iter().filter(|(id, _)| *id != own).collect();
         let origin = point(&self.origin);
         let distance = |p: Vec2| (p.x - origin.x).hypot(p.y - origin.y);
@@ -246,6 +333,9 @@ impl Wave {
             let mut candidates = BTreeMap::<usize, Seed>::new();
             for x in tx - 2..=tx + 2 {
                 for y in ty - 2..=ty + 2 {
+                    if !cell_allowed(x, y) {
+                        continue;
+                    }
                     for &(ray, tick) in self.cells.get(&(x, y)).into_iter().flatten() {
                         if f64::from(self.rays[ray].speed) > energy {
                             continue;

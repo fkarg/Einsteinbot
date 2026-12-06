@@ -8,8 +8,10 @@
 mod batch;
 mod fmm;
 mod grid;
+mod progressive;
 mod quadtree;
 mod rays;
+mod spawn;
 mod tiles;
 
 use crate::targeting::BeliefRecord;
@@ -37,6 +39,7 @@ const USAGE: &str =
     "Usage: devtool wave-replay [--db PATH] [--repeats N] [--limit-per-phase N] capture:ID[:MAP]...
   Compare direct, cold lazy tiles and spawn-warmed tiles on first decisions after placement.
   Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.
+  --progressive-spawn Compare incremental dense waves with and without spawn filtering.
   --density-sweep     Compare the baseline with denser heading and speed grids.
   --quadtree          Compare the shallow custom quadtree against direct force.
   --quadtree-switch   Compare direct force with switching to the quadtree at 96 fitted paths.
@@ -57,6 +60,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let mut grid_only = false;
     let mut quadtree_arm = None;
     let mut density_sweep = false;
+    let mut progressive_spawn = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
@@ -67,6 +71,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     .filter(|&n| n > 0)
                     .ok_or(USAGE)?;
             }
+            "--progressive-spawn" => progressive_spawn = true,
             "--density-sweep" => density_sweep = true,
             "--quadtree" | "--quadtree-switch" => {
                 let arm = if arg == "--quadtree" {
@@ -110,6 +115,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         }
     }
     if specs.is_empty()
+        || (progressive_spawn && (density_sweep || quadtree_arm.is_some() || fmm_path.is_some()))
         || (grid_only && fmm_path.is_none())
         || (quadtree_arm.is_some() && fmm_path.is_some())
     {
@@ -140,7 +146,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     } else {
         &["direct", "cold", "warmed"]
     };
-    let densities = if density_sweep {
+    let densities = if progressive_spawn {
+        progressive::DENSITIES
+    } else if density_sweep {
         DENSITIES
     } else {
         &[BASELINE]
@@ -155,7 +163,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             &mut out,
             fmm.as_ref(),
             limit,
-            names,
+            if progressive_spawn { &[] } else { names },
             densities,
         )?;
     }
@@ -353,10 +361,38 @@ fn replay(
             lead_us,
             belief,
         };
+        let future_spawn = names
+            .is_empty()
+            .then(|| {
+                let from = world
+                    .events
+                    .partition_point(|event| event.seq <= decision.seq);
+                world.events[from..].iter().find_map(|event| {
+                    if event.bot.as_deref().is_some_and(|bot| bot != decision.bot) {
+                        return None;
+                    }
+                    let ServerEvent::PlayerPosition { player_id, x, y } = event.event else {
+                        return None;
+                    };
+                    let position = Vec2::new(f64::from(x), f64::from(y));
+                    (player_id != own
+                        && !case.players.contains(&(player_id, position))
+                        && (position.x - f64::from(origin.x))
+                            .hypot(position.y - f64::from(origin.y))
+                            > spawn::SPAWN_SPACING)
+                        .then_some((player_id, position))
+                })
+            })
+            .flatten();
         for repeat in 0..repeats {
             for i in 0..densities.len() {
                 let density = densities[(i + count + repeat) % densities.len()];
-                let arms = compare(&case, count + repeat + i, fmm, names, density)?;
+                let rotation = count + repeat + i;
+                let arms = if names.is_empty() {
+                    progressive::compare(&case, rotation, density, future_spawn)
+                } else {
+                    compare(&case, rotation, fmm, names, density)?
+                };
                 writeln!(out, "{}", json!({
                 "world": world.id, "bot": decision.bot, "decision_sequence": decision.seq,
                 "spawn_sequence": spawn_sequence, "initial_placement": stream.first().is_some_and(|p| p.seq == *spawn_sequence),
