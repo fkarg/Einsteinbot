@@ -1,4 +1,4 @@
-//! Offline evaluation and diagnosis. Truth scores estimator and policy outputs. In explicit
+//! Evaluation and diagnosis. Truth scores estimator and policy outputs. In explicit
 //! oracle targeting experiments, the policy also aims on the true map.
 mod aim_data;
 mod aim_fractional;
@@ -24,6 +24,8 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pilot       compare default and wider targeting search on one synthetic oracle map (JSON)
   aim-rank-data   export recorded shot menus with frozen-roster oracle labels (JSON)
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
+  play-short-angles  run the live client with verified shorter hit angles for a paired game
+  play-full-angles  run the live client with the byte-budget angle fallback disabled
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
@@ -41,6 +43,8 @@ fn main() {
         Some("aim-pilot") => aim_pilot::run(args),
         Some("aim-rank-data") => aim_rank::run(args),
         Some("aim-pool-data") => aim_pool::run(args),
+        Some("play-short-angles") => play_angle_experiment(args, true),
+        Some("play-full-angles") => play_angle_experiment(args, false),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("firing-replay") => firing::run(args),
@@ -59,4 +63,22 @@ fn main() {
         eprintln!("devtool: {error}");
         std::process::exit(2);
     }
+}
+
+fn play_angle_experiment(
+    args: impl Iterator<Item = String>,
+    always_shorten: bool,
+) -> Result<(), String> {
+    let Some(mut config) = einsteinbot::config::load_args(args)? else {
+        return Ok(());
+    };
+    if config.precompute_targets {
+        return Err("angle experiments require ordinary targeting; disable --precompute-targets in both arms".into());
+    }
+    if !config.targeting || config.dummy {
+        return Err("angle experiments require targeting enabled".into());
+    }
+    config.targeting_settings.experiment_short_angles = always_shorten;
+    config.targeting_settings.disable_budget_angles = true;
+    einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }

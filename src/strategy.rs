@@ -13,7 +13,8 @@ use crate::in_flight::{
 };
 use crate::map::{PlanetMap, Vec2};
 use crate::players::{PlayerLedger, SPAWN_ENERGY};
-use crate::protocol::{Point, ServerEvent};
+use crate::protocol::{ClientCommand, Point, ServerEvent};
+use crate::rate_limit::{CommandPlanner, HIT_RESERVE};
 use crate::round_clock::RoundClock;
 use crate::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
@@ -23,6 +24,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// One retained alternative map with its approximate-evidence weight.
 #[derive(Clone, Debug)]
@@ -719,6 +721,10 @@ const RECORDED_HITS: usize = 5;
 /// Flight ticks over which a predicted hit's chance falls by a factor e (the recalibrated
 /// `in_flight::kill_probability`: 0.72 below 40 ticks, 0.25 at 80-99).
 const HIT_TICKS_PER_EFOLD: f64 = 55.0;
+const PREFER_TENTHS_LEVEL: f64 = HIT_RESERVE / 2.0;
+const PREFER_WHOLE_LEVEL: f64 = PREFER_TENTHS_LEVEL / 2.0;
+/// When the original fits, only trade this much predicted impact offset for a cheaper angle.
+const MAX_PROACTIVE_MISS_INCREASE: f64 = 1.0;
 
 /// Loadable from JSON (`devtool eval --config`): missing keys take the defaults, unknown keys are
 /// errors.
@@ -760,6 +766,12 @@ pub struct TargetingSettings {
     /// switch `EINSTEINBOT_OPPONENT_FORECAST`): doomed-target skips and victim energy at impact.
     /// Off forecasts only our own shots.
     pub opponent_forecast: bool,
+    /// Devtool's live comparison arm. The normal client never enables it.
+    #[serde(skip)]
+    pub experiment_short_angles: bool,
+    /// Disable the live budget fallback for devtool comparisons.
+    #[serde(skip)]
+    pub disable_budget_angles: bool,
 }
 
 impl Default for TargetingSettings {
@@ -778,6 +790,8 @@ impl Default for TargetingSettings {
             residual_correction: true,
             centre_hits: true,
             opponent_forecast: true,
+            experiment_short_angles: false,
+            disable_budget_angles: false,
         }
     }
 }
@@ -844,6 +858,7 @@ pub enum WaitReason {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Decision {
     pub choice: Option<ShotChoice>,
+    budget_angles: BudgetAngles,
     pub wait_reason: Option<WaitReason>,
     /// Estimated playing time left (`round_clock`); `None` until a full map was observed.
     pub round_time_left_ms: Option<i64>,
@@ -863,6 +878,12 @@ pub struct Decision {
     /// Other players' in-flight shots forecast for this decision; `None` when the switch is off
     /// or there is no clock.
     pub opponent_forecast: Option<OpponentForecast>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BudgetAngles {
+    tenth: Option<ShotChoice>,
+    whole: Option<ShotChoice>,
 }
 
 /// Centring of a chosen predicted hit (`TargetingSettings::centre_hits`).
@@ -925,6 +946,38 @@ pub struct HitSummary {
 }
 
 impl Decision {
+    pub(crate) fn choice_for_budget(&self, planner: &CommandPlanner) -> Option<ShotChoice> {
+        let full = self.choice?;
+        let BudgetAngles { tenth, whole } = self.budget_angles;
+        if tenth.is_none() && whole.is_none() {
+            return Some(full);
+        }
+        let now = Instant::now();
+        let fits = |shot: &ShotChoice| planner.can_send_hit(shot.velocity, shot.angle_degrees, now);
+        if !fits(&full) {
+            return tenth
+                .filter(fits)
+                .or_else(|| whole.filter(fits))
+                .or(Some(full));
+        }
+
+        let credit = planner.credit_at(now);
+        let similar_miss = |short: &ShotChoice| {
+            short.miss_distance <= full.miss_distance + MAX_PROACTIVE_MISS_INCREASE
+        };
+        if credit < PREFER_WHOLE_LEVEL
+            && let Some(short) = whole.filter(similar_miss)
+        {
+            return Some(short);
+        }
+        if credit < PREFER_TENTHS_LEVEL
+            && let Some(short) = tenth.filter(similar_miss)
+        {
+            return Some(short);
+        }
+        Some(full)
+    }
+
     fn waiting(self, reason: WaitReason) -> Self {
         Self {
             wait_reason: Some(reason),
@@ -1035,19 +1088,21 @@ impl TargetingPolicy {
         energy: f64,
         running: &std::sync::atomic::AtomicBool,
     ) -> Decision {
-        self.decide_on_worker(state, energy, running, || {})
+        self.decide_on_worker(state, energy, None, running, || {})
     }
 
     pub(crate) fn decide_on_worker(
         &self,
         state: &BotState,
         energy: f64,
+        budget: Option<&CommandPlanner>,
         running: &std::sync::atomic::AtomicBool,
         on_start: impl FnOnce() + Send,
     ) -> Decision {
         self.choose_with_start(
             state,
             energy,
+            budget,
             || running.load(std::sync::atomic::Ordering::Relaxed),
             on_start,
         )
@@ -1059,19 +1114,20 @@ impl TargetingPolicy {
         energy: f64,
         running: impl Fn() -> bool + Sync,
     ) -> Decision {
-        self.choose_with_start(state, energy, running, || {})
+        self.choose_with_start(state, energy, None, running, || {})
     }
 
     fn choose_with_start(
         &self,
         state: &BotState,
         energy: f64,
+        budget: Option<&CommandPlanner>,
         running: impl Fn() -> bool + Sync,
         on_start: impl FnOnce() + Send,
     ) -> Decision {
         let choose = || {
             on_start();
-            self.choose_candidates(state, energy, &running)
+            self.choose_candidates(state, energy, budget, &running)
         };
         match &self.pool {
             Some(pool) => pool.install(choose),
@@ -1083,6 +1139,7 @@ impl TargetingPolicy {
         &self,
         state: &BotState,
         energy: f64,
+        budget: Option<&CommandPlanner>,
         running: &(impl Fn() -> bool + Sync),
     ) -> Decision {
         let mut decision = Decision::default();
@@ -1494,6 +1551,56 @@ impl TargetingPolicy {
                 ..refined
             })
         };
+        let finish_hit = |mut decision: Decision, hit: ShotChoice| {
+            if budget.is_none() && !self.settings.experiment_short_angles {
+                return decision.firing(hit);
+            }
+            if hit.angle_degrees.fract() == 0.0 {
+                return decision.firing(hit);
+            }
+
+            let wire_len = |angle| ClientCommand::SetAngle { angle }.wire_line().unwrap().len();
+            let original_bytes = wire_len(hit.angle_degrees);
+            let victim = hit.predicted_victim.unwrap();
+            // Normalize negative zero so it costs the same as positive zero on the wire.
+            let rounded = |scale: f64| {
+                let scaled = hit.angle_degrees * scale;
+                let nearest = scaled.round();
+                let other = scaled.floor() + scaled.ceil() - nearest;
+                [nearest / scale + 0.0, other / scale + 0.0]
+            };
+            let [whole, other_whole] = rounded(1.0);
+            let [tenth, other_tenth] = rounded(10.0);
+            let verify_angles = |angles: &[f64]| {
+                angles.iter().enumerate().find_map(|(i, &angle)| {
+                    if !running()
+                        || angles[..i].contains(&angle)
+                        || wire_len(angle) >= original_bytes
+                        || state.is_known_shot(hit.velocity, angle)
+                    {
+                        return None;
+                    }
+                    check_refined(hit.velocity, angle, victim, None)
+                        .filter(|refined| refined.flight_ticks <= hit.flight_ticks)
+                        .map(|refined| ShotChoice {
+                            doomed_hits_skipped: hit.doomed_hits_skipped,
+                            ..refined
+                        })
+                })
+            };
+            if let Some(budget) = budget {
+                let credit = budget.credit_at(Instant::now());
+                if credit < HIT_RESERVE {
+                    decision.budget_angles.tenth = verify_angles(&[tenth, other_tenth]);
+                }
+                if credit < PREFER_TENTHS_LEVEL {
+                    decision.budget_angles.whole = verify_angles(&[whole, other_whole]);
+                }
+                decision.firing(hit)
+            } else {
+                decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
+            }
+        };
         if !map.planets.is_empty()
             && state
                 .map_belief
@@ -1568,7 +1675,7 @@ impl TargetingPolicy {
                     }
                     hit.reason = ShotReason::Hit;
                     let hit = centre_hit(hit, &mut shortlisted);
-                    return shortlisted.firing(hit);
+                    return finish_hit(shortlisted, hit);
                 }
             }
         }
@@ -1610,7 +1717,7 @@ impl TargetingPolicy {
             best_hit.contact_before_target = contact_for(&best_hit);
             best_hit.reason = ShotReason::Hit;
             let best_hit = centre_hit(best_hit, &mut decision);
-            return decision.firing(best_hit);
+            return finish_hit(decision, best_hit);
         }
         if decision.wait_reason.is_some() {
             return decision;
@@ -1699,7 +1806,7 @@ impl TargetingPolicy {
                 })
             && let Some(refined) = confirm(seed.velocity, angle, victim, None)
         {
-            return decision.firing(refined);
+            return finish_hit(decision, refined);
         }
         if let Some(now_ms) = state.clock_ms
             && let Some(miss) = state.recent_own_paths.recent_miss(
@@ -1721,7 +1828,7 @@ impl TargetingPolicy {
                 finished_ms: miss.finished_ms,
                 passage_tick: miss.tick,
             });
-            return decision.firing(refined);
+            return finish_hit(decision, refined);
         }
         if !running() {
             return decision.waiting(WaitReason::Cancelled);
@@ -1990,6 +2097,109 @@ mod tests {
         assert_eq!(centring.from_angle_degrees, 0.0);
         assert_eq!(centring.to_angle_degrees, Some(shot.angle_degrees));
         assert_eq!(centring.angle_change_degrees, Some(shot.angle_degrees));
+    }
+
+    #[test]
+    fn short_angles_keep_the_same_victim_without_landing_later() {
+        let full = TargetingPolicy::default();
+        let short = TargetingPolicy::new(TargetingSettings {
+            experiment_short_angles: true,
+            ..TargetingSettings::default()
+        });
+        // A whole degree still hits the first placement. For the second, it misses by
+        // about eight units, so the shorter shot needs a tenth of a degree.
+        for (bearing, expected) in [(0.2, 0.0), (0.42, 0.4)] {
+            let state = straight_line_state(&[(2, bearing, 1100.0)]);
+            let baseline = full.choose(&state, 16.0).unwrap();
+            let treatment = short.choose(&state, 16.0).unwrap();
+            assert_ne!(baseline.angle_degrees, expected);
+            assert_eq!(treatment.angle_degrees, expected);
+            assert_eq!(treatment.predicted_victim, baseline.predicted_victim);
+            assert_eq!(treatment.velocity, baseline.velocity);
+            assert!(treatment.flight_ticks <= baseline.flight_ticks);
+        }
+    }
+
+    #[test]
+    fn budget_alternative_is_only_used_when_the_full_angle_cannot_be_sent() {
+        let state = straight_line_state(&[(2, 0.2, 1100.0)]);
+        let policy = TargetingPolicy::default();
+        let original = policy.choose(&state, 16.0).unwrap();
+        assert_eq!(original.angle_degrees, 0.2);
+
+        let now = std::time::Instant::now();
+        let full = crate::rate_limit::CommandPlanner::new(now);
+        let mut tight = full.clone();
+        tight.budget().set_step_rate(0.001, now);
+        // Seven bytes fit "v NN\n0\n", but cannot carry the original angle.
+        assert!(tight.budget().try_spend(505, 0.0, now));
+        let choose =
+            |planner| policy.choose_with_start(&state, 16.0, Some(planner), || true, || {});
+        assert_eq!(choose(&full).budget_angles, BudgetAngles::default());
+        let decision = choose(&tight);
+        assert_eq!(decision.choice, Some(original));
+        let compact = decision.choice_for_budget(&tight).unwrap();
+        assert_eq!(compact.angle_degrees, 0.0);
+        assert_eq!(compact.velocity, original.velocity);
+        assert_eq!(compact.predicted_victim, original.predicted_victim);
+        assert!(compact.flight_ticks <= original.flight_ticks);
+        assert_eq!(decision.choice_for_budget(&full), Some(original));
+
+        let mut enough_for_full = full.clone();
+        enough_for_full.budget().set_step_rate(0.001, now);
+        assert!(enough_for_full.budget().try_spend(489, 0.0, now));
+        // This rounded shot grazes the victim. Keep it as an emergency option only.
+        assert_eq!(decision.choice_for_budget(&enough_for_full), Some(original));
+
+        let mut too_tight = tight.clone();
+        assert!(too_tight.budget().try_spend(1, 0.0, now));
+        assert_eq!(decision.choice_for_budget(&too_tight), Some(original));
+
+        let commands = tight
+            .shot(
+                f64::from(compact.velocity),
+                compact.angle_degrees,
+                crate::rate_limit::Priority::Hit,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(commands[1].wire_line().unwrap(), "0\n");
+        assert_eq!(tight.budget().level(now), 0.0);
+    }
+
+    #[test]
+    fn budget_pressure_prepares_before_it_shortens_and_then_prefers_whole_angles() {
+        let state = straight_line_state(&[(2, 0.22, 240.0)]);
+        let policy = TargetingPolicy::default();
+        let original = policy.choose(&state, 16.0).unwrap();
+        assert_eq!(original.angle_degrees, 0.22);
+
+        let now = Instant::now();
+        let with_credit = |credit: usize| {
+            let mut planner = CommandPlanner::new(now);
+            planner.budget().set_step_rate(0.001, now);
+            assert!(planner.budget().try_spend(512 - credit, 0.0, now));
+            planner
+        };
+        let early = with_credit(95);
+        let decision = policy.choose_with_start(&state, 16.0, Some(&early), || true, || {});
+        assert_eq!(decision.budget_angles.tenth.unwrap().angle_degrees, 0.2);
+        assert!(decision.budget_angles.whole.is_none());
+        assert_eq!(decision.choice_for_budget(&early), Some(original));
+
+        let moderate = with_credit(47);
+        let decision = policy.choose_with_start(&state, 16.0, Some(&moderate), || true, || {});
+        assert_eq!(
+            decision.choice_for_budget(&moderate).unwrap().angle_degrees,
+            0.2
+        );
+
+        let severe = with_credit(23);
+        assert_eq!(
+            decision.choice_for_budget(&severe).unwrap().angle_degrees,
+            0.0
+        );
     }
 
     #[test]

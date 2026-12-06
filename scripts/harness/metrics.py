@@ -16,6 +16,7 @@ round's layout fingerprint (planets and spawns) for the pairing check in analyze
     python3 metrics.py runs/pilot --phases 0,20,60 > pilot.jsonl
 """
 import argparse
+from decimal import Decimal
 import hashlib
 import json
 import sqlite3
@@ -37,6 +38,32 @@ def is_debris(angle, velocity):
     """The bot's own rule (src/players.rs `is_debris`): a kill launches ten debris shots owned by
     the victim, at the server's debris speed 3 and a random fractional angle."""
     return velocity == 3.0 and angle % 1 != 0
+
+
+def budget_metrics(db):
+    """Shot and poll wire bytes, and predicted-hit attempts deferred by the client."""
+    commands = []
+    for ts, kind, raw in db.execute(
+        "select timestamp_unix_ms, event_type, event_json from events "
+        "where direction='outbound' and event_type in "
+        "('set_angle', 'set_velocity', 'request_energy')"
+    ):
+        if kind == "request_energy":
+            size = len("u\n")
+        else:
+            event = json.loads(raw, parse_float=Decimal)["event"]
+            key = "angle" if kind == "set_angle" else "velocity"
+            prefix = "" if kind == "set_angle" else "v "
+            size = len(f"{prefix}{Decimal(event[key]).normalize():f}\n")
+        commands.append((ts, kind, size))
+    deferrals = [
+        ts for ts, raw in db.execute(
+            "select timestamp_unix_ms, data_json from diagnostics "
+            "where kind='byte_budget_deferred'"
+        )
+        if json.loads(raw).get("priority") == "Hit"
+    ]
+    return commands, deferrals
 
 
 def capture(path):
@@ -65,7 +92,9 @@ def capture(path):
         rec = json.loads(data).get("record") or {}
         if rec.get("lateness_ticks") is not None and (rec.get("plan") or {}).get("energy_limited"):
             lateness.append((ts, rec["lateness_ticks"]))
-    return own, begins, fins, lateness, has_firing
+    commands, deferrals = budget_metrics(db)
+    db.close()
+    return own, begins, fins, lateness, has_firing, commands, deferrals
 
 
 def game_row(game_dir, bounds):
@@ -82,7 +111,7 @@ def game_row(game_dir, bounds):
     if left:  # a player missing from the paired game changes both layout and opposition
         raise ValueError(f"{game_dir}: left during play: {left}")
     focal = [int(f["slot"]) for k, f in rows if k == "name" and f["name"] == "Einstein"][-1]
-    own, begins, fins, lateness, has_firing = capture(game_dir / "einstein.sqlite3")
+    own, begins, fins, lateness, has_firing, commands, deferrals = capture(game_dir / "einstein.sqlite3")
     if own != focal:
         raise ValueError(f"{game_dir}: capture own id {own}, server slot {focal}")
     # Exposure is the configured round length (game time: the server plays a fixed number of
@@ -109,6 +138,8 @@ def game_row(game_dir, bounds):
     shots = [(place(ts), v) for ts, v in begins]
     flights = [(place(ts), t) for ts, t in fins]
     late = [(place(ts), x) for ts, x in lateness]
+    sent = [(place(ts), kind, size) for ts, kind, size in commands]
+    deferred = [place(ts) for ts in deferrals]
 
     windows = {"": (lambda at: True, len(played) * roundtime)}
     for lo, hi in zip(bounds, bounds[1:]):
@@ -141,6 +172,14 @@ def game_row(game_dir, bounds):
         out[f"late_ticks{suffix}"] = st.fmean(lt) if lt else None
         out[f"late_share{suffix}"] = sum(x >= 1 for x in lt) / len(lt) if lt else None
         out[f"energy_limited_shots{suffix}"] = len(lt) if has_firing else None
+        tx = [(kind, size) for at, kind, size in sent if at and inside(at)]
+        angle_count = sum(kind == "set_angle" for kind, _ in tx)
+        out[f"shot_bytes_per_command{suffix}"] = (
+            sum(size for kind, size in tx if kind != "request_energy") / angle_count
+            if angle_count else None
+        )
+        out[f"shot_and_poll_bytes_per_min{suffix}"] = sum(size for _, size in tx) / minutes
+        out[f"hit_deferrals_per_min{suffix}"] = sum(bool(at and inside(at)) for at in deferred) / minutes
     return out
 
 

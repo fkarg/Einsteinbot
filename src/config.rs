@@ -104,7 +104,11 @@ enum ParsedCli {
 }
 
 pub fn load() -> Result<Option<AppConfig>, String> {
-    let cli = match parse_args(std::env::args().skip(1))? {
+    load_args(std::env::args().skip(1))
+}
+
+pub fn load_args(args: impl Iterator<Item = String>) -> Result<Option<AppConfig>, String> {
+    let cli = match parse_args(args)? {
         ParsedCli::Help => {
             print_help();
             return Ok(None);
@@ -476,11 +480,13 @@ mod tests {
         let config = load(r#"{"doom_threshold": 2.0, "residual_correction": false}"#).unwrap();
         assert_eq!(config.targeting_settings.doom_threshold, 2.0);
         assert!(!config.targeting_settings.residual_correction);
+        assert!(!config.targeting_settings.disable_budget_angles);
         assert_eq!(
             config.targeting_settings.bounty_value,
             TargetingSettings::default().bounty_value
         );
         assert!(load(r#"{"doom": 2.0}"#).is_err());
+        assert!(load(r#"{"disable_budget_angles": true}"#).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

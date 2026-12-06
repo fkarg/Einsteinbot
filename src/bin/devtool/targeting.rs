@@ -288,6 +288,55 @@ pub fn forecast_comparison(on: &[Outcome], off: &[Outcome]) -> Value {
     })
 }
 
+pub(super) fn short_angle_comparison(full: &[Outcome], short: &[Outcome]) -> Value {
+    assert_eq!(full.len(), short.len(), "paired replays");
+    let angle_bytes = |outcomes: &[Outcome]| {
+        outcomes
+            .iter()
+            .filter(|o| o.fired)
+            .filter_map(|o| o.shot)
+            .map(|(_, angle)| {
+                einsteinbot::protocol::ClientCommand::SetAngle { angle }
+                    .wire_line()
+                    .unwrap()
+                    .len()
+            })
+            .sum::<usize>()
+    };
+    let hit = |outcome: &Outcome| outcome.hit && !outcome.wasted;
+    let (mut changed, mut hits_lost, mut hits_gained) = (0, 0, 0);
+    for (a, b) in full.iter().zip(short) {
+        changed += usize::from(a.shot != b.shot);
+        hits_lost += usize::from(hit(a) && !hit(b));
+        hits_gained += usize::from(!hit(a) && hit(b));
+    }
+    json!({
+        "changed": changed,
+        "angle_bytes_full": angle_bytes(full),
+        "angle_bytes_short": angle_bytes(short),
+        "hits_lost": hits_lost,
+        "hits_gained": hits_gained,
+    })
+}
+
+#[test]
+fn short_angle_comparison_counts_wire_savings_and_changed_hits() {
+    let shot = |angle, hit| Outcome {
+        fired: true,
+        hit,
+        shot: Some((12, angle)),
+        ..Outcome::default()
+    };
+    let full = [shot(-12.345, true), shot(80.55, false), shot(15.0, true)];
+    let short = [shot(-12.3, false), shot(81.0, true), shot(15.0, true)];
+    let report = short_angle_comparison(&full, &short);
+    assert_eq!(report["changed"], 2);
+    assert_eq!(report["angle_bytes_full"], 17);
+    assert_eq!(report["angle_bytes_short"], 12);
+    assert_eq!(report["hits_lost"], 1);
+    assert_eq!(report["hits_gained"], 1);
+}
+
 /// Per-decision belief of a capture replay: the planets and the model scalars (the residual
 /// correction is rebuilt from them and the map's paths before the decision, as recorded beliefs
 /// carry no rows).

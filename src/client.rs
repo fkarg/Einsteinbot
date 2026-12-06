@@ -19,7 +19,7 @@ use crate::live_map::{LiveMap, MapProgress, TargetBoost};
 use crate::map::PlanetMap;
 use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChangeDetector};
 use crate::protocol::{ClientCommand, EventParser, Point, RecordedEvent, ServerEvent};
-use crate::rate_limit::{CommandPlanner, Priority, TIGHT_LEVEL};
+use crate::rate_limit::{CommandPlanner, HIT_RESERVE, Priority, TIGHT_LEVEL};
 use crate::strategy::{
     BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice,
     ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming, VerifiedRoutes, WaitReason,
@@ -904,7 +904,18 @@ fn run_session(
             // A held shot is due: check it against the current state (D5), then send it.
             let now = Instant::now();
             if let Some((held, plan)) = firing.take_due(now) {
-                let result = held.payload;
+                let mut result = held.payload;
+                let full_angle = result
+                    .outcome
+                    .choice
+                    .expect("held results carry a shot")
+                    .angle_degrees;
+                if let Some(shot) = result.outcome.choice_for_budget(&planner)
+                    && Some(shot) != result.outcome.choice
+                    && !became_known(&result.job.state, &bot_state, shot)
+                {
+                    result.outcome.choice = Some(shot);
+                }
                 let shot = result.outcome.choice.expect("held results carry a shot");
                 let rejection = send_time_rejection(
                     &result,
@@ -937,7 +948,17 @@ fn run_session(
                         &mut planner,
                         console,
                     )? {
-                        Commit::Sent => firing.sent(now, plan, shot.angle_degrees),
+                        Commit::Sent => {
+                            firing.sent(now, plan, shot.angle_degrees);
+                            if shot.angle_degrees != full_angle {
+                                recording::print(console, || {
+                                    format!(
+                                        "BudgetAngle bot={name} full={full_angle} sent={}",
+                                        shot.angle_degrees
+                                    )
+                                });
+                            }
+                        }
                         Commit::Deferred => firing.deferred(now),
                         Commit::NotSent => firing.rejected(now),
                     }
@@ -1015,6 +1036,12 @@ fn run_session(
                 });
                 firing.search_started();
                 aim.start(TargetJob {
+                    // Replacement searches keep their original controls for the armed-shot
+                    // duplicate check. An ordinary held shot is scheduled by speed alone.
+                    budget_preview: (!targeting_settings.disable_budget_angles
+                        && !matches!(request.trigger, Trigger::Reaim | Trigger::Refresh)
+                        && planner.budget().level(now) < HIT_RESERVE)
+                        .then(|| planner.clone()),
                     state,
                     history: bot_state.history_prefix(),
                     dispatched_at: Instant::now(),
@@ -1155,6 +1182,7 @@ fn report_board_change(
 }
 
 struct TargetJob {
+    budget_preview: Option<CommandPlanner>,
     state: BotState,
     history: HistoryPrefix,
     dispatched_at: Instant,
@@ -1290,12 +1318,18 @@ impl TargetWorker {
                             &policy
                         };
                         let queued_for_pool_at = Instant::now();
-                        policy.decide_on_worker(&job.state, job.energy, &running, || {
-                            queue_delay = job.dispatched_at.elapsed();
-                            if let Some(boost) = &boost {
-                                boost.record_aim_queue_delay(queued_for_pool_at.elapsed());
-                            }
-                        })
+                        policy.decide_on_worker(
+                            &job.state,
+                            job.energy,
+                            job.budget_preview.as_ref(),
+                            &running,
+                            || {
+                                queue_delay = job.dispatched_at.elapsed();
+                                if let Some(boost) = &boost {
+                                    boost.record_aim_queue_delay(queued_for_pool_at.elapsed());
+                                }
+                            },
+                        )
                     };
                     let search_duration_ms = started.elapsed().as_millis();
                     if completed

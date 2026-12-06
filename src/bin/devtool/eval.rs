@@ -18,6 +18,7 @@ const USAGE: &str = "Usage: devtool eval --world synth:SEED[:K] | w1:SEED[:DISTA
 Deterministic: slices are never cut by the wall clock (the config's slice_ceiling_ms is ignored) and no audit runs.
 Estimator metrics at each checkpoint (paths): recall within 2 and 15 units, spurious planets, chi2 ratio to the truth on the exact likelihood, field RMSE explored/unexplored/whole (flat in *_flat), prequential path RMSE; work counters.
 --contact-metrics: score the first observed contact per planet and recognition by the next recorded decision, using the settled causal replay of a capture prefix.
+--compare-short-angles: replay capture decisions with verified shorter angles and compare angle bytes and oracle hits.
 Targeting: captures replay the recorded decisions (beliefs as recorded or refit by this config's estimator; wasted = victim killed first); synthetic worlds score --situations generated decisions at each checkpoint. Shots are scored on the true map.";
 
 pub struct Args {
@@ -31,6 +32,7 @@ pub struct Args {
     pub contact_metrics: bool,
     /// Capture targeting replays: also replay with `opponent_forecast` off and compare (P9).
     pub compare_opponent_forecast: bool,
+    pub compare_short_angles: bool,
     pub threads: usize,
     pub db: String,
     pub cache: Option<PathBuf>,
@@ -48,6 +50,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
         checkpoints: vec![4, 8, 16, 32, 60],
         contact_metrics: false,
         compare_opponent_forecast: false,
+        compare_short_angles: false,
         threads: 1,
         db: "einsteinbot.sqlite3".into(),
         cache: Some(PathBuf::from("target/devtool-cache")),
@@ -72,6 +75,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
             "--threads" => a.threads = num(value()?)?.max(1),
             "--contact-metrics" => a.contact_metrics = true,
             "--compare-opponent-forecast" => a.compare_opponent_forecast = true,
+            "--compare-short-angles" => a.compare_short_angles = true,
             "--db" => a.db = value()?,
             "--cache" => a.cache = Some(PathBuf::from(value()?)),
             "--no-cache" => a.cache = None,
@@ -94,6 +98,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, Str
     }
     if a.contact_metrics && (!a.world.starts_with("capture:") || a.mode == "targeting") {
         return Err("--contact-metrics requires a capture and estimator evaluation".into());
+    }
+    if a.compare_short_angles && (!a.world.starts_with("capture:") || a.mode == "estimator") {
+        return Err("--compare-short-angles requires a capture and targeting evaluation".into());
     }
     Ok(Some(a))
 }
@@ -119,7 +126,7 @@ pub fn run(args: Args) -> Result<(), String> {
         String::new()
     };
     let key = format!(
-        "{revision}|{}|{}{source}|paths={}|mode={}|belief={}|situations={}|checkpoints={:?}|contact_metrics={}",
+        "{revision}|{}|{}{source}|paths={}|mode={}|belief={}|situations={}|checkpoints={:?}|contact_metrics={}|compare_short_angles={}",
         config.hash(),
         args.world,
         args.paths,
@@ -127,7 +134,8 @@ pub fn run(args: Args) -> Result<(), String> {
         args.belief,
         args.situations,
         args.checkpoints,
-        args.contact_metrics
+        args.contact_metrics,
+        args.compare_short_angles
     );
     let cache_file = args
         .cache
@@ -476,6 +484,14 @@ fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
         let outcomes = targeting::replay_capture(world, config.targeting, &beliefs, args.threads);
         out["targeting"] = summary(&outcomes);
         out["targeting"]["belief"] = json!(args.belief);
+        if args.compare_short_angles {
+            let mut short_settings = config.targeting;
+            short_settings.experiment_short_angles = true;
+            let short = targeting::replay_capture(world, short_settings, &beliefs, args.threads);
+            out["targeting"]["short_angle_comparison"] =
+                targeting::short_angle_comparison(&outcomes, &short);
+            out["targeting"]["short_angles"] = summary(&short);
+        }
         if args.compare_opponent_forecast && config.targeting.opponent_forecast {
             let mut own_only = config.targeting;
             own_only.opponent_forecast = false;

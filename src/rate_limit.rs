@@ -139,6 +139,17 @@ impl CommandPlanner {
         self.server_velocity = None;
     }
 
+    pub(crate) fn credit_at(&self, now: Instant) -> f64 {
+        self.budget.clone().level(now)
+    }
+
+    /// Preview a hit using the same byte accounting as the actual send.
+    pub(crate) fn can_send_hit(&self, velocity: i32, angle: f64, now: Instant) -> bool {
+        self.clone()
+            .shot(f64::from(velocity), angle, Priority::Hit, now)
+            .is_ok_and(|commands| commands.is_some())
+    }
+
     /// Connection setup (name, protocol): always fits a fresh budget.
     pub fn setup(&mut self, command: ClientCommand, now: Instant) -> Result<ClientCommand, String> {
         let bytes = command
