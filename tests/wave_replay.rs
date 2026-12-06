@@ -15,6 +15,7 @@ fn wave_replay_describes_its_comparison_arms() {
         "--fmm-library",
         "--quadtree",
         "--quadtree-switch",
+        "--density-sweep",
     ] {
         assert!(help.contains(arm));
     }

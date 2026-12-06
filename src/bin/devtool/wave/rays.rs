@@ -6,10 +6,47 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const CELL: f64 = 48.0;
 const ACROSS: f64 = CELL * 1.2;
-pub(super) const SPEEDS: [i32; 8] = [4, 8, 12, 18, 24, 30, 40, 50];
+const SPEEDS: &[i32] = &[4, 8, 12, 18, 24, 30, 40, 50];
+const DENSE_SPEEDS: &[i32] = &[
+    4, 5, 6, 7, 8, 10, 12, 15, 18, 21, 24, 27, 30, 35, 40, 45, 50,
+];
 pub(super) const HORIZON: usize = 48;
-const ANGLES: usize = 72;
-const ANGLE_STEP: usize = 360 / ANGLES;
+
+#[derive(Clone, Copy)]
+pub(super) struct Density {
+    pub label: &'static str,
+    pub angles: usize,
+    pub speeds: &'static [i32],
+}
+
+pub(super) const BASELINE: Density = Density {
+    label: "baseline",
+    angles: 72,
+    speeds: SPEEDS,
+};
+pub(super) const DENSITIES: &[Density] = &[
+    BASELINE,
+    Density {
+        label: "angles_2x",
+        angles: 144,
+        speeds: SPEEDS,
+    },
+    Density {
+        label: "angles_4x",
+        angles: 288,
+        speeds: SPEEDS,
+    },
+    Density {
+        label: "dense_speeds",
+        angles: 72,
+        speeds: DENSE_SPEEDS,
+    },
+    Density {
+        label: "angles_2x_dense_speeds",
+        angles: 144,
+        speeds: DENSE_SPEEDS,
+    },
+];
 
 pub(super) struct Ray {
     pub speed: i32,
@@ -19,6 +56,7 @@ pub(super) struct Ray {
 }
 
 pub(super) struct Wave {
+    angles: usize,
     origin: Point,
     pub rays: Vec<Ray>,
     cells: HashMap<(i32, i32), Vec<(usize, usize)>>,
@@ -50,11 +88,13 @@ fn between(a: &Point, b: &Point, f: f64) -> Vec2 {
     Vec2::new(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
 }
 
-pub(super) fn launches() -> impl Iterator<Item = (i32, f64)> {
-    SPEEDS.into_iter().flat_map(|speed| {
-        (0..360)
-            .step_by(ANGLE_STEP)
-            .map(move |angle| (speed, ((angle + 180) % 360) as f64 - 180.0))
+pub(super) fn launches(density: Density) -> impl Iterator<Item = (i32, f64)> {
+    let step = 360.0 / density.angles as f64;
+    density.speeds.iter().flat_map(move |&speed| {
+        (0..density.angles).map(move |angle| {
+            let signed = ((angle + density.angles / 2) % density.angles) as f64 * step - 180.0;
+            (speed, signed)
+        })
     })
 }
 
@@ -64,6 +104,7 @@ impl Wave {
         origin: Point,
         belief: &MapBelief,
         world: WorldParameters,
+        density: Density,
         mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
     ) -> Self {
         let map = &belief.map;
@@ -72,7 +113,7 @@ impl Wave {
             substeps_per_tick: 2,
             ..world
         };
-        let rays = launches()
+        let rays = launches(density)
             .map(|(speed, angle)| {
                 let shot = ShotObservation {
                     player_id: own,
@@ -99,11 +140,12 @@ impl Wave {
                 }
             })
             .collect();
-        Self::index(origin, rays)
+        Self::index(origin, rays, density)
     }
 
-    pub fn index(origin: Point, rays: Vec<Ray>) -> Self {
+    pub fn index(origin: Point, rays: Vec<Ray>, density: Density) -> Self {
         let mut wave = Self {
+            angles: density.angles,
             origin,
             rays,
             cells: HashMap::new(),
@@ -148,7 +190,7 @@ impl Wave {
         }
         let project = |q: Vec2| (dx * (q.y - target.y) - dy * (q.x - target.x)) / len;
         let cross = project(nearest);
-        let angles = ANGLES;
+        let angles = self.angles;
         let speed_index = ray / angles;
         let angle_index = ray % angles;
         let other = |j: usize| {
@@ -163,7 +205,7 @@ impl Wave {
             other((angle_index + angles - 1) % angles),
             other((angle_index + 1) % angles),
         );
-        let step = ANGLE_STEP as f64;
+        let step = 360.0 / angles as f64;
         let slope = match (left, right) {
             (Some(l), Some(r)) => (r - l) / (2.0 * step),
             (Some(l), None) => (cross - l) / step,
@@ -231,7 +273,7 @@ impl Wave {
                 }
                 let correction = -seed.cross / seed.slope;
                 let angle =
-                    if correction.is_finite() && correction.abs() <= ANGLE_STEP as f64 * 0.75 {
+                    if correction.is_finite() && correction.abs() <= 270.0 / self.angles as f64 {
                         ray.angle + correction
                     } else if seed.distance <= 6.0 {
                         ray.angle
@@ -252,5 +294,29 @@ impl Wave {
             }
         }
         shortlist
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_density_retains_the_original_launch_grid_and_wire_angle_order() {
+        let baseline = launches(BASELINE).collect::<Vec<_>>();
+        assert_eq!(baseline.len(), 576);
+        assert_eq!(baseline[0], (4, 0.0));
+        assert_eq!(baseline[36], (4, -180.0));
+        assert_eq!(baseline[71], (4, -5.0));
+        for (density, count) in DENSITIES.iter().zip([576, 1152, 2304, 1224, 2448]) {
+            let launches = launches(*density).collect::<Vec<_>>();
+            assert_eq!(launches.len(), count);
+            assert!(baseline.iter().all(|ray| launches.contains(ray)));
+            assert_eq!(launches[density.angles / 2], (4, -180.0));
+            assert_eq!(
+                launches[density.angles - 1],
+                (4, -360.0 / density.angles as f64)
+            );
+        }
     }
 }

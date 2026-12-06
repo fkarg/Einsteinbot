@@ -1859,3 +1859,26 @@ cargo run --release --bin devtool -- wave-replay --quadtree-switch --repeats 3 \
 **Release replay.** Across nine distinct layouts, 1,403 first recorded decisions ran three times per arm with alternating execution order. Both arms selected direct below 96 fitted paths and produced identical reported shots in all 29 early cases. The other 1,374 cases selected the quadtree in the switch arm. On these mature cases, median wave-through-confirmation work was 2.978 ms direct and 2.889 ms switched. The median paired saving was 97 µs, and p95 fell from 3.529 to 3.403 ms. Eight of nine layouts had a positive median paired saving. Excluding the 36 mature cases from the earlier screen, the median paired saving was 98 µs across the remaining 1,338 cases. The captures use the same layouts as the screen.
 
 On mature fits, the selected shot hit on the disclosed map in 1,140 direct cases and 1,139 switched cases. Four direct hits were lost and three were gained. Both arms found at least one disclosed-map hit in 1,150 decisions, with three cases lost and three gained. Fifteen decisions lost a victim from the exact-confirmed shortlist and seven gained one. The switch is worth keeping as an offline comparison for denser waves. This small latency saving alone does not establish a live benefit. Raw `/tmp/einstein-quad-switch.UyPWCh/replay.jsonl`.
+
+### Denser first-wave launch grids
+
+`devtool wave-replay --quadtree --density-sweep` compares the 576-ray baseline with two finer heading grids, a denser speed grid, and the denser speeds with twice as many headings. The variants retain all original rays. The extra speed rows are 5, 6, 7, 10, 15, 21, 27, 35, and 45. The 48-tick horizon, two proposal substeps, shortlist budget, and exact confirmation are shared. Local heading refinement uses the actual spacing of each grid.
+
+```sh
+cargo run --release --bin devtool -- wave-replay --quadtree --density-sweep \
+    --limit-per-phase 16 --repeats 3 \
+    capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 \
+    capture:185 capture:186 capture:187
+```
+
+**Release replay.** The panel contains 144 first recorded decisions on nine distinct layouts, including 29 below 96 fitted paths. It takes the first 16 available cases in each phase per layout. Density and backend execution order rotate across cases and repeats. Times include wave generation, shortlisting, and exact confirmation. Disclosed-map scoring uses the frozen roster without projectile races.
+
+| Heading step | Speed rows | Rays | Direct median | Quadtree median | Paired quadtree saving | Selected disclosed-map hits per backend |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5° | 8 | 576 | 2.92 ms | 2.86 ms | 0.09 ms | 130 |
+| 2.5° | 8 | 1,152 | 5.40 ms | 5.03 ms | 0.44 ms | 130 |
+| 1.25° | 8 | 2,304 | 10.21 ms | 9.07 ms | 1.29 ms | 130 |
+| 5° | 17 | 1,224 | 6.01 ms | 5.49 ms | 0.53 ms | 131 |
+| 2.5° | 17 | 2,448 | 11.22 ms | 9.95 ms | 1.46 ms | 131 |
+
+With the original eight speeds, 2.5° and 1.25° both selected faster disclosed-map hits in six cases, with no slower selections among the shared hits. Neither added selected hits. The 1.25° shortlist gained one case with an available hit and lost another. With 17 speeds at 5°, direct selected faster shots in 54 of the 130 cases where both that grid and the baseline selected a disclosed-map hit. Each faster choice used more energy, with median differences of three flight ticks and three energy in those 54 cases. The additional selected and available hit was an early case at 43 fitted paths. Combining denser headings and speeds yielded the same total selected-hit count, but its extra hit was on a different case. The denser speed grid offers a wider time/energy tradeoff. This replay ranks confirmed shots by flight time and does not measure whether the added spend or the denser waves improve live match outcomes. Raw `/tmp/einstein-wave-density.QV43qK/replay.jsonl`.

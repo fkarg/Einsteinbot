@@ -1,7 +1,7 @@
 //! Step all active rays together so each native FMM call sees a full batch.
 //! The direct batch arm uses this same integration, collision and indexing.
 use super::fmm::Fmm;
-use super::rays::{HORIZON, Ray, Wave, launches};
+use super::rays::{Density, HORIZON, Ray, Wave, launches};
 use einsteinbot::map::Vec2;
 use einsteinbot::protocol::Point;
 use einsteinbot::simulation::{Termination, WorldParameters};
@@ -27,6 +27,7 @@ pub(super) fn build(
     origin: &Point,
     belief: &MapBelief,
     world: WorldParameters,
+    density: Density,
     fmm: Option<&Fmm>,
 ) -> Result<(Wave, BatchStats), String> {
     let map = &belief.map;
@@ -38,7 +39,7 @@ pub(super) fn build(
     };
     let initial = super::point(origin);
     let Ok(gravity) = map.acceleration(initial) else {
-        let rays = launches()
+        let rays = launches(density)
             .map(|(speed, angle)| Ray {
                 speed,
                 angle,
@@ -46,11 +47,14 @@ pub(super) fn build(
                 termination: None,
             })
             .collect();
-        return Ok((Wave::index(origin.clone(), rays), BatchStats::default()));
+        return Ok((
+            Wave::index(origin.clone(), rays, density),
+            BatchStats::default(),
+        ));
     };
     let residual = correction(initial);
     let acceleration = Vec2::new(gravity.x + residual.x, gravity.y + residual.y);
-    let (mut rays, mut motions): (Vec<_>, Vec<_>) = launches()
+    let (mut rays, mut motions): (Vec<_>, Vec<_>) = launches(density)
         .map(|(speed, angle)| {
             let radians = angle.to_radians();
             (
@@ -160,12 +164,13 @@ pub(super) fn build(
             motion.acceleration = next;
         }
     }
-    Ok((Wave::index(origin.clone(), rays), stats))
+    Ok((Wave::index(origin.clone(), rays, density), stats))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wave::rays::BASELINE;
     use einsteinbot::{map::PlanetMap, protocol::Planet};
 
     #[test]
@@ -184,8 +189,8 @@ mod tests {
         );
         let world = WorldParameters::default();
         for wave in [
-            Wave::build(1, origin.clone(), &belief, world, |_| None),
-            build(&origin, &belief, world, None).unwrap().0,
+            Wave::build(1, origin.clone(), &belief, world, BASELINE, |_| None),
+            build(&origin, &belief, world, BASELINE, None).unwrap().0,
         ] {
             assert_eq!(wave.rays.len(), 576);
             assert!(
@@ -211,8 +216,8 @@ mod tests {
             None,
         );
         let world = WorldParameters::default();
-        let scalar = Wave::build(1, origin.clone(), &belief, world, |_| None);
-        let (batch, _) = build(&origin, &belief, world, None).unwrap();
+        let scalar = Wave::build(1, origin.clone(), &belief, world, BASELINE, |_| None);
+        let (batch, _) = build(&origin, &belief, world, BASELINE, None).unwrap();
         assert_eq!(scalar.rays.len(), 576);
         assert!(
             scalar

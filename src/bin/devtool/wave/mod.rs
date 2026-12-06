@@ -23,7 +23,7 @@ use einsteinbot::strategy::{MapBelief, TargetingSettings};
 use fmm::{Field, Fmm};
 use grid::Grid;
 use quadtree::Quadtree;
-use rays::Wave;
+use rays::{BASELINE, DENSITIES, Density, Wave};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,6 +37,7 @@ const USAGE: &str =
     "Usage: devtool wave-replay [--db PATH] [--repeats N] [--limit-per-phase N] capture:ID[:MAP]...
   Compare direct, cold lazy tiles and spawn-warmed tiles on first decisions after placement.
   Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.
+  --density-sweep     Compare the baseline with denser heading and speed grids.
   --quadtree          Compare the shallow custom quadtree against direct force.
   --quadtree-switch   Compare direct force with switching to the quadtree at 96 fitted paths.
   --fmm-library PATH  Compare native FMM3D (lfmm3d_ndiv_) for per-substep batches and eager grids.
@@ -55,6 +56,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let mut limit = usize::MAX;
     let mut grid_only = false;
     let mut quadtree_arm = None;
+    let mut density_sweep = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
@@ -65,6 +67,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     .filter(|&n| n > 0)
                     .ok_or(USAGE)?;
             }
+            "--density-sweep" => density_sweep = true,
             "--quadtree" | "--quadtree-switch" => {
                 let arm = if arg == "--quadtree" {
                     "quadtree"
@@ -137,11 +140,24 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     } else {
         &["direct", "cold", "warmed"]
     };
+    let densities = if density_sweep {
+        DENSITIES
+    } else {
+        &[BASELINE]
+    };
     let mut out = std::io::stdout().lock();
     let mut count = 0;
     for spec in specs {
         let world = world::load(&spec, 0, &db)?;
-        count += replay(&world, repeats, &mut out, fmm.as_ref(), limit, names)?;
+        count += replay(
+            &world,
+            repeats,
+            &mut out,
+            fmm.as_ref(),
+            limit,
+            names,
+            densities,
+        )?;
     }
     if count == 0 {
         return Err("no matched first decisions with a recorded fitted belief".into());
@@ -211,6 +227,7 @@ fn replay(
     fmm: Option<&Fmm>,
     limit: usize,
     names: &[&'static str],
+    densities: &[Density],
 ) -> Result<usize, String> {
     let paths = world.paths();
     let truth = PlanetMap {
@@ -337,16 +354,20 @@ fn replay(
             belief,
         };
         for repeat in 0..repeats {
-            let arms = compare(&case, count + repeat, fmm, names)?;
-            writeln!(out, "{}", json!({
+            for i in 0..densities.len() {
+                let density = densities[(i + count + repeat) % densities.len()];
+                let arms = compare(&case, count + repeat + i, fmm, names, density)?;
+                writeln!(out, "{}", json!({
                 "world": world.id, "bot": decision.bot, "decision_sequence": decision.seq,
                 "spawn_sequence": spawn_sequence, "initial_placement": stream.first().is_some_and(|p| p.seq == *spawn_sequence),
                 "repeat": repeat, "paths_fitted": paths_fitted,
+                "density": density.label, "angles": density.angles, "speeds": density.speeds,
                 "planet_count": case.belief.map.planets.len(), "energy": energy,
                 "spawn_to_snapshot_ms": lead_us / 1000, "dispatch_clock_available": clock.is_some(),
                 "belief_version": decision.data["map_belief_version"],
                 "correction_rebuilt": recorded_correction, "arms": arms,
             })).map_err(|e| e.to_string())?;
+            }
         }
         count += 1;
         per_phase[phase] += 1;
@@ -369,10 +390,11 @@ fn compare(
     rotation: usize,
     fmm: Option<&Fmm>,
     names: &[&'static str],
+    density: Density,
 ) -> Result<Vec<Value>, String> {
     let rotation = rotation % names.len();
     let mut arms: Vec<_> = (0..names.len())
-        .map(|i| run_arm(case, names[(i + rotation) % names.len()], fmm))
+        .map(|i| run_arm(case, names[(i + rotation) % names.len()], fmm, density))
         .collect::<Result<_, _>>()?;
     arms.rotate_right(rotation);
     let direct = &arms[0];
@@ -408,7 +430,12 @@ fn compare(
         .collect())
 }
 
-fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm, String> {
+fn run_arm(
+    case: &Case<'_>,
+    name: &'static str,
+    fmm: Option<&Fmm>,
+    density: Density,
+) -> Result<Arm, String> {
     let backend = match name {
         "quadtree_switch" if case.paths_fitted >= MATURE_PATHS => "quadtree",
         "quadtree_switch" => "direct",
@@ -448,15 +475,21 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
             &case.origin,
             &case.belief,
             world,
+            density,
             if backend == "fmm" { fmm } else { None },
         )?;
         (wave, Some(stats))
     } else if backend == "quadtree" {
         let mut tree = Quadtree::new(&case.belief.map, world);
         quadtree_build_us = Some(started.elapsed().as_micros());
-        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
-            tree.sample(p)
-        });
+        let wave = Wave::build(
+            case.own,
+            case.origin.clone(),
+            &case.belief,
+            world,
+            density,
+            |p| tree.sample(p),
+        );
         quadtree_counts = Some(tree.counts);
         (wave, None)
     } else if matches!(backend, "direct_grid" | "fmm_grid") {
@@ -467,17 +500,27 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         )?;
         grid_build_us = started.elapsed().as_micros();
         grid_nodes = grid.nodes();
-        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
-            grid.sample(p)
-        });
+        let wave = Wave::build(
+            case.own,
+            case.origin.clone(),
+            &case.belief,
+            world,
+            density,
+            |p| grid.sample(p),
+        );
         (wave, None)
     } else {
         if backend != "direct" && cache.is_none() {
             cache = Some(Tiles::new(&case.belief.map, world));
         }
-        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
-            cache.as_mut().and_then(|tiles| tiles.sample(p))
-        });
+        let wave = Wave::build(
+            case.own,
+            case.origin.clone(),
+            &case.belief,
+            world,
+            density,
+            |p| cache.as_mut().and_then(|tiles| tiles.sample(p)),
+        );
         (wave, None)
     };
     let wave_us = started.elapsed().as_micros();
@@ -607,7 +650,8 @@ mod tests {
                 &mut output,
                 None,
                 usize::MAX,
-                &["direct", "cold", "warmed", "quadtree_switch"]
+                &["direct", "cold", "warmed", "quadtree_switch"],
+                &[BASELINE]
             )
             .unwrap(),
             2
@@ -648,7 +692,7 @@ mod tests {
             spawn_map: Some(&map),
             lead_us: u128::MAX,
         };
-        let [direct, cold, warm] = compare(&case, 2, None, &["direct", "cold", "warmed"])
+        let [direct, cold, warm] = compare(&case, 2, None, &["direct", "cold", "warmed"], BASELINE)
             .unwrap()
             .try_into()
             .unwrap();
@@ -661,12 +705,12 @@ mod tests {
         assert!(warm["tiles"]["warmed_used"].as_u64().unwrap() > 0);
 
         case.belief.map.planets[0].mass += 1.0;
-        let warmed = run_arm(&case, "warmed", None).unwrap();
+        let warmed = run_arm(&case, "warmed", None, BASELINE).unwrap();
         assert_eq!(warmed.measurements["warmup_status"], "field_changed");
         assert_eq!(warmed.measurements["tiles"]["warmed_used"], 0);
         assert_eq!(
             warmed.exact_hits,
-            run_arm(&case, "cold", None).unwrap().exact_hits
+            run_arm(&case, "cold", None, BASELINE).unwrap().exact_hits
         );
     }
 }
