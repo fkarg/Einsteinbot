@@ -12,8 +12,8 @@ const ANGLES: usize = 72;
 const ANGLE_STEP: usize = 360 / ANGLES;
 
 pub(super) struct Ray {
-    speed: i32,
-    angle: f64,
+    pub speed: i32,
+    pub angle: f64,
     pub points: Vec<Point>,
     pub termination: Option<Termination>,
 }
@@ -50,6 +50,14 @@ fn between(a: &Point, b: &Point, f: f64) -> Vec2 {
     Vec2::new(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
 }
 
+pub(super) fn launches() -> impl Iterator<Item = (i32, f64)> {
+    SPEEDS.into_iter().flat_map(|speed| {
+        (0..360)
+            .step_by(ANGLE_STEP)
+            .map(move |angle| (speed, ((angle + 180) % 360) as f64 - 180.0))
+    })
+}
+
 impl Wave {
     pub fn build(
         own: u32,
@@ -60,20 +68,12 @@ impl Wave {
     ) -> Self {
         let map = &belief.map;
         let correction = belief.residual_correction.as_ref();
-        let mut wave = Self {
-            origin: origin.clone(),
-            rays: Vec::new(),
-            cells: HashMap::new(),
-            segments: 0,
-            indexed: 0,
-        };
         let world = WorldParameters {
             substeps_per_tick: 2,
             ..world
         };
-        for speed in SPEEDS {
-            for angle in (0..360).step_by(ANGLE_STEP) {
-                let angle = ((angle + 180) % 360) as f64 - 180.0;
+        let rays = launches()
+            .map(|(speed, angle)| {
                 let shot = ShotObservation {
                     player_id: own,
                     velocity: speed.into(),
@@ -91,33 +91,41 @@ impl Wave {
                     Ok(path) => (path.points, Some(path.termination)),
                     Err(_) => (Vec::new(), None),
                 };
-                let ray = wave.rays.len();
-                for (tick, p) in points.windows(2).enumerate() {
-                    let (a, b) = (point(&p[0]), point(&p[1]));
-                    let (x0, x1, y0, y1) = (
-                        tile(a.x.min(b.x)),
-                        tile(a.x.max(b.x)),
-                        tile(a.y.min(b.y)),
-                        tile(a.y.max(b.y)),
-                    );
-                    // Degenerate long segments near singularities have little value as seeds.
-                    if x1 - x0 > 4 || y1 - y0 > 4 {
-                        continue;
-                    }
-                    wave.segments += 1;
-                    for x in x0..=x1 {
-                        for y in y0..=y1 {
-                            wave.cells.entry((x, y)).or_default().push((ray, tick));
-                            wave.indexed += 1;
-                        }
-                    }
-                }
-                wave.rays.push(Ray {
+                Ray {
                     speed,
                     angle,
                     points,
                     termination,
-                });
+                }
+            })
+            .collect();
+        Self::index(origin, rays)
+    }
+
+    pub fn index(origin: Point, rays: Vec<Ray>) -> Self {
+        let mut wave = Self {
+            origin,
+            rays,
+            cells: HashMap::new(),
+            segments: 0,
+            indexed: 0,
+        };
+        for (ray, path) in wave.rays.iter().enumerate() {
+            for (tick, p) in path.points.windows(2).enumerate() {
+                let (a, b) = (point(&p[0]), point(&p[1]));
+                let (x0, x1) = (tile(a.x.min(b.x)), tile(a.x.max(b.x)));
+                let (y0, y1) = (tile(a.y.min(b.y)), tile(a.y.max(b.y)));
+                // Degenerate long segments near singularities have little value as seeds.
+                if x1 - x0 > 4 || y1 - y0 > 4 {
+                    continue;
+                }
+                wave.segments += 1;
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        wave.cells.entry((x, y)).or_default().push((ray, tick));
+                        wave.indexed += 1;
+                    }
+                }
             }
         }
         wave

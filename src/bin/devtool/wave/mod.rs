@@ -5,6 +5,9 @@
 //! Placement receipt and dispatch clocks can come from different client streams.
 //! Exact checks use a frozen roster and the ordinary substep count. Disclosed
 //! planets score the confirmed controls. In-flight races are outside this replay.
+mod batch;
+mod fmm;
+mod grid;
 mod rays;
 mod tiles;
 
@@ -16,6 +19,8 @@ use einsteinbot::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
 use einsteinbot::strategy::{MapBelief, TargetingSettings};
+use fmm::{Field, Fmm};
+use grid::Grid;
 use rays::Wave;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,19 +29,53 @@ use std::io::Write;
 use std::time::Instant;
 use tiles::Tiles;
 
-const USAGE: &str = "Usage: devtool wave-replay [--db PATH] [--repeats N] capture:ID[:MAP]...
+const USAGE: &str =
+    "Usage: devtool wave-replay [--db PATH] [--repeats N] [--limit-per-phase N] capture:ID[:MAP]...
   Compare direct, cold lazy tiles and spawn-warmed tiles on first decisions after placement.
-  Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.";
+  Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.
+  --fmm-library PATH  Compare native FMM3D (lfmm3d_ndiv_) for per-substep batches and eager grids.
+  --fmm-grid-only     Skip the per-substep FMM and matched batch-direct arms.
+  --fmm-leaf N        Maximum sources or targets per FMM box (default 32).
+  --fmm-eps N         Requested FMM precision (default 1e-6).
+  --limit-per-phase N Replay at most N cases per capture on each side of 96 fitted paths.";
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut db = "einsteinbot.sqlite3".to_owned();
     let mut repeats = 1;
     let mut specs = Vec::new();
+    let mut fmm_path = None;
+    let mut leaf_size = 32;
+    let mut epsilon = 1e-6;
+    let mut limit = usize::MAX;
+    let mut grid_only = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
             "--repeats" => {
                 repeats = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or(USAGE)?;
+            }
+            "--fmm-grid-only" => grid_only = true,
+            "--fmm-library" => fmm_path = Some(args.next().ok_or(USAGE)?),
+            "--fmm-leaf" => {
+                leaf_size = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or(USAGE)?;
+            }
+            "--fmm-eps" => {
+                epsilon = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| 0.0 < n && n < 1.0)
+                    .ok_or(USAGE)?;
+            }
+            "--limit-per-phase" => {
+                limit = args
                     .next()
                     .and_then(|v| v.parse().ok())
                     .filter(|&n| n > 0)
@@ -50,14 +89,21 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             _ => return Err(USAGE.into()),
         }
     }
-    if specs.is_empty() {
+    if specs.is_empty() || (grid_only && fmm_path.is_none()) {
         return Err(USAGE.into());
+    }
+    let fmm = fmm_path
+        .as_deref()
+        .map(|path| Fmm::load(path, leaf_size, epsilon))
+        .transpose()?;
+    if let Some(fmm) = &fmm {
+        Field::verify(fmm)?;
     }
     let mut out = std::io::stdout().lock();
     let mut count = 0;
     for spec in specs {
         let world = world::load(&spec, 0, &db)?;
-        count += replay(&world, repeats, &mut out)?;
+        count += replay(&world, repeats, &mut out, fmm.as_ref(), limit, grid_only)?;
     }
     if count == 0 {
         return Err("no matched first decisions with a recorded fitted belief".into());
@@ -119,13 +165,21 @@ struct RecordedRoster {
     clock_ms: Option<i64>,
 }
 
-fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, String> {
+fn replay(
+    world: &World,
+    repeats: usize,
+    out: &mut impl Write,
+    fmm: Option<&Fmm>,
+    limit: usize,
+    grid_only: bool,
+) -> Result<usize, String> {
     let paths = world.paths();
     let truth = PlanetMap {
         planets: world.truth.clone(),
     };
     let mut streams = HashMap::new();
     let mut seen = BTreeSet::new();
+    let mut per_phase = [0; 2];
     let mut count = 0;
     let mut decisions: Vec<_> = world.decisions.iter().collect();
     decisions.sort_by_key(|d| {
@@ -170,6 +224,10 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
             continue;
         };
         if decision.data["map_source"] == "oracle" {
+            continue;
+        }
+        let phase = usize::from(paths_fitted >= 96);
+        if per_phase[phase] >= limit {
             continue;
         }
         let record = BeliefRecord::recorded(&decision.data);
@@ -239,7 +297,7 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
             belief,
         };
         for repeat in 0..repeats {
-            let arms = compare(&case, (count + repeat) % 3);
+            let arms = compare(&case, count + repeat, fmm, grid_only)?;
             writeln!(out, "{}", json!({
                 "world": world.id, "bot": decision.bot, "decision_sequence": decision.seq,
                 "spawn_sequence": spawn_sequence, "initial_placement": stream.first().is_some_and(|p| p.seq == *spawn_sequence),
@@ -251,6 +309,7 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
             })).map_err(|e| e.to_string())?;
         }
         count += 1;
+        per_phase[phase] += 1;
     }
     Ok(count)
 }
@@ -265,14 +324,35 @@ struct Arm {
     measurements: Value,
 }
 
-fn compare(case: &Case<'_>, rotation: usize) -> Vec<Value> {
-    let names = ["direct", "cold", "warmed"];
-    let mut arms: Vec<_> = (0..3)
-        .map(|i| run_arm(case, names[(i + rotation) % 3]))
-        .collect();
+fn compare(
+    case: &Case<'_>,
+    rotation: usize,
+    fmm: Option<&Fmm>,
+    grid_only: bool,
+) -> Result<Vec<Value>, String> {
+    let names: &[&str] = if grid_only {
+        &["direct", "cold", "warmed", "direct_grid", "fmm_grid"]
+    } else if fmm.is_some() {
+        &[
+            "direct",
+            "cold",
+            "warmed",
+            "batch_direct",
+            "fmm",
+            "direct_grid",
+            "fmm_grid",
+        ]
+    } else {
+        &["direct", "cold", "warmed"]
+    };
+    let rotation = rotation % names.len();
+    let mut arms: Vec<_> = (0..names.len())
+        .map(|i| run_arm(case, names[(i + rotation) % names.len()], fmm))
+        .collect::<Result<_, _>>()?;
     arms.rotate_right(rotation);
     let direct = &arms[0];
-    arms.iter()
+    Ok(arms
+        .iter()
         .map(|arm| {
             let mut row = arm.measurements.clone();
             row["arm"] = json!(arm.name);
@@ -300,10 +380,10 @@ fn compare(case: &Case<'_>, rotation: usize) -> Vec<Value> {
             );
             row
         })
-        .collect()
+        .collect())
 }
 
-fn run_arm(case: &Case<'_>, name: &'static str) -> Arm {
+fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm, String> {
     let world = WorldParameters::default();
     let mut warm_us = 0;
     let mut warm_built = 0;
@@ -328,13 +408,38 @@ fn run_arm(case: &Case<'_>, name: &'static str) -> Arm {
         }
     }
 
+    let mut grid_build_us = 0;
+    let mut grid_nodes = 0;
     let started = Instant::now();
-    if name != "direct" && cache.is_none() {
-        cache = Some(Tiles::new(&case.belief.map, world));
-    }
-    let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
-        cache.as_mut().and_then(|tiles| tiles.sample(p))
-    });
+    let (wave, batch_stats) = if matches!(name, "fmm" | "batch_direct") {
+        let (wave, stats) = batch::build(
+            &case.origin,
+            &case.belief,
+            world,
+            if name == "fmm" { fmm } else { None },
+        )?;
+        (wave, Some(stats))
+    } else if matches!(name, "direct_grid" | "fmm_grid") {
+        let grid = Grid::build(
+            &case.belief.map,
+            world,
+            if name == "fmm_grid" { fmm } else { None },
+        )?;
+        grid_build_us = started.elapsed().as_micros();
+        grid_nodes = grid.nodes();
+        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
+            grid.sample(p)
+        });
+        (wave, None)
+    } else {
+        if name != "direct" && cache.is_none() {
+            cache = Some(Tiles::new(&case.belief.map, world));
+        }
+        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
+            cache.as_mut().and_then(|tiles| tiles.sample(p))
+        });
+        (wave, None)
+    };
     let wave_us = started.elapsed().as_micros();
     let started = Instant::now();
     let shortlist = wave.shortlist(case.energy, &case.players, case.own);
@@ -392,17 +497,22 @@ fn run_arm(case: &Case<'_>, name: &'static str) -> Arm {
         "total_work_us": warm_us + wave_us + shortlist_us + confirm_us,
         "warmup_us": warm_us, "warmup_status": warm_state, "warmup_tiles_built": warm_built,
         "tiles": cache.map(|tiles| tiles.counts),
+        "batch": batch_stats,
+        "grid_build_us": grid_build_us, "grid_nodes": grid_nodes,
+        "wave_with_ready_grid_us": (grid_nodes > 0).then(|| wave_us - grid_build_us),
+        "fmm_leaf_size": fmm.filter(|_| matches!(name, "fmm" | "fmm_grid")).map(|fmm| fmm.leaf_size),
+        "fmm_epsilon": fmm.filter(|_| matches!(name, "fmm" | "fmm_grid")).map(|fmm| fmm.epsilon),
         "rays": wave.rays.len(), "segments": wave.segments, "index_entries": wave.indexed,
         "shortlisted": shortlist.len(), "exact_hits": confirmed.len(), "oracle_hits": oracle_hits.len(),
         "choice": choice,
     });
-    Arm {
+    Ok(Arm {
         name,
         wave,
         exact_hits,
         oracle_hits,
         measurements,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -445,7 +555,10 @@ mod tests {
             decisions: vec![decision(3, 250, 150, 100.0), decision(4, 300, 225, 200.0)],
         };
         let mut output = Vec::new();
-        assert_eq!(replay(&world, 1, &mut output).unwrap(), 2);
+        assert_eq!(
+            replay(&world, 1, &mut output, None, usize::MAX, false).unwrap(),
+            2
+        );
         let rows: Vec<Value> = String::from_utf8(output)
             .unwrap()
             .lines()
@@ -477,7 +590,7 @@ mod tests {
             spawn_map: Some(&map),
             lead_us: u128::MAX,
         };
-        let [direct, cold, warm] = compare(&case, 2).try_into().unwrap();
+        let [direct, cold, warm] = compare(&case, 2, None, false).unwrap().try_into().unwrap();
         assert_eq!(direct["arm"], "direct");
         assert_eq!(cold["arm"], "cold");
         assert_eq!(warm["warmup_status"], "reused");
@@ -487,9 +600,12 @@ mod tests {
         assert!(warm["tiles"]["warmed_used"].as_u64().unwrap() > 0);
 
         case.belief.map.planets[0].mass += 1.0;
-        let warmed = run_arm(&case, "warmed");
+        let warmed = run_arm(&case, "warmed", None).unwrap();
         assert_eq!(warmed.measurements["warmup_status"], "field_changed");
         assert_eq!(warmed.measurements["tiles"]["warmed_used"], 0);
-        assert_eq!(warmed.exact_hits, run_arm(&case, "cold").exact_hits);
+        assert_eq!(
+            warmed.exact_hits,
+            run_arm(&case, "cold", None).unwrap().exact_hits
+        );
     }
 }

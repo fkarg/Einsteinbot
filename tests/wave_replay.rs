@@ -8,7 +8,7 @@ fn wave_replay_describes_its_three_comparison_arms() {
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for arm in ["direct", "cold", "warmed"] {
+    for arm in ["direct", "cold", "warmed", "--fmm-library"] {
         assert!(help.contains(arm));
     }
 }
