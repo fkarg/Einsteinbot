@@ -31,11 +31,14 @@ use std::io::Write;
 use std::time::Instant;
 use tiles::Tiles;
 
+const MATURE_PATHS: u64 = 96;
+
 const USAGE: &str =
     "Usage: devtool wave-replay [--db PATH] [--repeats N] [--limit-per-phase N] capture:ID[:MAP]...
   Compare direct, cold lazy tiles and spawn-warmed tiles on first decisions after placement.
   Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.
   --quadtree          Compare the shallow custom quadtree against direct force.
+  --quadtree-switch   Compare direct force with switching to the quadtree at 96 fitted paths.
   --fmm-library PATH  Compare native FMM3D (lfmm3d_ndiv_) for per-substep batches and eager grids.
   --fmm-grid-only     Skip the per-substep FMM and matched batch-direct arms.
   --fmm-leaf N        Maximum sources or targets per FMM box (default 32).
@@ -51,7 +54,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let mut epsilon = 1e-6;
     let mut limit = usize::MAX;
     let mut grid_only = false;
-    let mut quadtree = false;
+    let mut quadtree_arm = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
@@ -62,7 +65,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     .filter(|&n| n > 0)
                     .ok_or(USAGE)?;
             }
-            "--quadtree" => quadtree = true,
+            "--quadtree" | "--quadtree-switch" => {
+                let arm = if arg == "--quadtree" {
+                    "quadtree"
+                } else {
+                    "quadtree_switch"
+                };
+                if quadtree_arm.replace(arm).is_some() {
+                    return Err(USAGE.into());
+                }
+            }
             "--fmm-grid-only" => grid_only = true,
             "--fmm-library" => fmm_path = Some(args.next().ok_or(USAGE)?),
             "--fmm-leaf" => {
@@ -94,7 +106,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             _ => return Err(USAGE.into()),
         }
     }
-    if specs.is_empty() || (grid_only && fmm_path.is_none()) || (quadtree && fmm_path.is_some()) {
+    if specs.is_empty()
+        || (grid_only && fmm_path.is_none())
+        || (quadtree_arm.is_some() && fmm_path.is_some())
+    {
         return Err(USAGE.into());
     }
     let fmm = fmm_path
@@ -104,8 +119,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     if let Some(fmm) = &fmm {
         Field::verify(fmm)?;
     }
-    let names: &[&str] = if quadtree {
-        &["direct", "quadtree"]
+    let quadtree_names = quadtree_arm.map(|arm| ["direct", arm]);
+    let names: &[&str] = if let Some(names) = &quadtree_names {
+        names
     } else if grid_only {
         &["direct", "cold", "warmed", "direct_grid", "fmm_grid"]
     } else if fmm.is_some() {
@@ -166,6 +182,7 @@ fn placements(world: &World, bot: &str, own: u32) -> Vec<Placement> {
 }
 
 struct Case<'a> {
+    paths_fitted: u64,
     origin: Point,
     own: u32,
     players: Vec<(u32, Vec2)>,
@@ -248,7 +265,7 @@ fn replay(
         if decision.data["map_source"] == "oracle" {
             continue;
         }
-        let phase = usize::from(paths_fitted >= 96);
+        let phase = usize::from(paths_fitted >= MATURE_PATHS);
         if per_phase[phase] >= limit {
             continue;
         }
@@ -305,6 +322,7 @@ fn replay(
             )
         };
         let case = Case {
+            paths_fitted,
             origin: origin.clone(),
             own,
             players: state
@@ -391,12 +409,17 @@ fn compare(
 }
 
 fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm, String> {
+    let backend = match name {
+        "quadtree_switch" if case.paths_fitted >= MATURE_PATHS => "quadtree",
+        "quadtree_switch" => "direct",
+        _ => name,
+    };
     let world = WorldParameters::default();
     let mut warm_us = 0;
     let mut warm_built = 0;
     let mut cache = None;
     let mut warm_state = "not_requested";
-    if name == "warmed" {
+    if backend == "warmed" {
         warm_state = "no_prior_field";
         if let Some(map) = case.spawn_map {
             let started = Instant::now();
@@ -420,15 +443,15 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
     let mut quadtree_counts = None;
     let mut quadtree_build_us = None;
     let started = Instant::now();
-    let (wave, batch_stats) = if matches!(name, "fmm" | "batch_direct") {
+    let (wave, batch_stats) = if matches!(backend, "fmm" | "batch_direct") {
         let (wave, stats) = batch::build(
             &case.origin,
             &case.belief,
             world,
-            if name == "fmm" { fmm } else { None },
+            if backend == "fmm" { fmm } else { None },
         )?;
         (wave, Some(stats))
-    } else if name == "quadtree" {
+    } else if backend == "quadtree" {
         let mut tree = Quadtree::new(&case.belief.map, world);
         quadtree_build_us = Some(started.elapsed().as_micros());
         let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
@@ -436,11 +459,11 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         });
         quadtree_counts = Some(tree.counts);
         (wave, None)
-    } else if matches!(name, "direct_grid" | "fmm_grid") {
+    } else if matches!(backend, "direct_grid" | "fmm_grid") {
         let grid = Grid::build(
             &case.belief.map,
             world,
-            if name == "fmm_grid" { fmm } else { None },
+            if backend == "fmm_grid" { fmm } else { None },
         )?;
         grid_build_us = started.elapsed().as_micros();
         grid_nodes = grid.nodes();
@@ -449,7 +472,7 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         });
         (wave, None)
     } else {
-        if name != "direct" && cache.is_none() {
+        if backend != "direct" && cache.is_none() {
             cache = Some(Tiles::new(&case.belief.map, world));
         }
         let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
@@ -509,6 +532,7 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         })
     });
     let measurements = json!({
+        "wave_backend": backend,
         "wave_us": wave_us, "shortlist_us": shortlist_us, "confirm_us": confirm_us,
         "decision_work_us": wave_us + shortlist_us + confirm_us,
         "total_work_us": warm_us + wave_us + shortlist_us + confirm_us,
@@ -518,8 +542,8 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         "quadtree": quadtree_counts, "quadtree_build_us": quadtree_build_us,
         "grid_build_us": grid_build_us, "grid_nodes": grid_nodes,
         "wave_with_ready_grid_us": (grid_nodes > 0).then(|| wave_us - grid_build_us),
-        "fmm_leaf_size": fmm.filter(|_| matches!(name, "fmm" | "fmm_grid")).map(|fmm| fmm.leaf_size),
-        "fmm_epsilon": fmm.filter(|_| matches!(name, "fmm" | "fmm_grid")).map(|fmm| fmm.epsilon),
+        "fmm_leaf_size": fmm.filter(|_| matches!(backend, "fmm" | "fmm_grid")).map(|fmm| fmm.leaf_size),
+        "fmm_epsilon": fmm.filter(|_| matches!(backend, "fmm" | "fmm_grid")).map(|fmm| fmm.epsilon),
         "rays": wave.rays.len(), "segments": wave.segments, "index_entries": wave.indexed,
         "shortlisted": shortlist.len(), "exact_hits": confirmed.len(), "oracle_hits": oracle_hits.len(),
         "choice": choice,
@@ -550,7 +574,7 @@ mod tests {
                 y: 100.0,
             },
         };
-        let decision = |seq, ts, clock, x| world::Decision {
+        let decision = |seq, ts, clock, x, paths_fitted| world::Decision {
             seq,
             ts,
             bot: "Einstein".into(),
@@ -560,7 +584,7 @@ mod tests {
                         "1": {"x": x, "y": 100.0}, "2": {"x": 400.0, "y": 100.0}
                     },
                 },
-                "map_epoch": 1, "energy": 24.0, "map_belief": {"paths_fitted": 0, "planets": []},
+                "map_epoch": 1, "energy": 24.0, "map_belief": {"paths_fitted": paths_fitted, "planets": []},
             }),
         };
         let world = World {
@@ -570,7 +594,10 @@ mod tests {
             end_ts: i64::MAX,
             intended: Vec::new(),
             events: vec![placement(1, 100, 100.0), placement(2, 200, 200.0)],
-            decisions: vec![decision(3, 250, 150, 100.0), decision(4, 300, 225, 200.0)],
+            decisions: vec![
+                decision(3, 250, 150, 100.0, 95),
+                decision(4, 300, 225, 200.0, 96),
+            ],
         };
         let mut output = Vec::new();
         assert_eq!(
@@ -580,7 +607,7 @@ mod tests {
                 &mut output,
                 None,
                 usize::MAX,
-                &["direct", "cold", "warmed"]
+                &["direct", "cold", "warmed", "quadtree_switch"]
             )
             .unwrap(),
             2
@@ -592,6 +619,10 @@ mod tests {
             .collect();
         assert_eq!(rows[0]["spawn_sequence"], 1);
         assert_eq!(rows[1]["spawn_sequence"], 2);
+        for (row, backend) in rows.iter().zip(["direct", "quadtree"]) {
+            assert_eq!(row["arms"][3]["arm"], "quadtree_switch");
+            assert_eq!(row["arms"][3]["wave_backend"], backend);
+        }
         // The first result was still running when the second spawn arrived.
         assert_eq!(rows[1]["arms"][2]["warmup_status"], "no_prior_field");
     }
@@ -607,6 +638,7 @@ mod tests {
             }],
         };
         let mut case = Case {
+            paths_fitted: 96,
             origin: Point { x: 100.0, y: 100.0 },
             own: 1,
             players: vec![(1, Vec2::new(100.0, 100.0)), (2, Vec2::new(280.0, 100.0))],

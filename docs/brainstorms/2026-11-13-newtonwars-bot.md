@@ -1845,3 +1845,17 @@ cargo run --release --bin devtool -- wave-replay --quadtree \
 **Release screen.** Across 57 first recorded decisions on nine distinct layouts, median wave-through-confirmation work was 2.845 ms direct and 2.800 ms with the quadtree. The median paired saving was 38 µs overall. Below 96 fitted paths, the prototype added 44 µs on 21 cases. At 96 or more it saved 69 µs on 36 cases. Early and mature results had the same sign on the first pass with three repeats. Initial tree and empty lattice setup took 5 µs median. The timed wave includes lazily building the target cells. The median number of individual planet terms per wave was 46% of what direct summation would use at the prototype's query points, excluding work to translate accepted groups.
 
 Both arms selected oracle hits on 48 decisions, and the prototype removed no available oracle victim from the exact-confirmed shortlists in this panel. The selected control or its reported outcome changed on 39 decisions. Of 32,832 coarse rays, 29 changed termination. Local interpolation and multipole truncation both affect those trajectories. The result supports keeping the prototype offline and retaining direct force as the baseline. This run measures full cold wave work, with no reuse across waves or live contention. Raw runs `/tmp/einstein-quadtree.sl6Pyy/`.
+
+### Switch to the quadtree on mature fits
+
+`devtool wave-replay --quadtree-switch` compares always-direct wave generation with direct below 96 fitted paths and the custom quadtree from 96 onward. Both arms build on the same recorded belief and roster. All candidates use the same direct final confirmation. The output's `wave_backend` records which implementation each arm selected. This is a fixed threshold based on the earlier screen.
+
+```sh
+cargo run --release --bin devtool -- wave-replay --quadtree-switch --repeats 3 \
+    capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 \
+    capture:185 capture:186 capture:187
+```
+
+**Release replay.** Across nine distinct layouts, 1,403 first recorded decisions ran three times per arm with alternating execution order. Both arms selected direct below 96 fitted paths and produced identical reported shots in all 29 early cases. The other 1,374 cases selected the quadtree in the switch arm. On these mature cases, median wave-through-confirmation work was 2.978 ms direct and 2.889 ms switched. The median paired saving was 97 µs, and p95 fell from 3.529 to 3.403 ms. Eight of nine layouts had a positive median paired saving. Excluding the 36 mature cases from the earlier screen, the median paired saving was 98 µs across the remaining 1,338 cases. The captures use the same layouts as the screen.
+
+On mature fits, the selected shot hit on the disclosed map in 1,140 direct cases and 1,139 switched cases. Four direct hits were lost and three were gained. Both arms found at least one disclosed-map hit in 1,150 decisions, with three cases lost and three gained. Fifteen decisions lost a victim from the exact-confirmed shortlist and seven gained one. The switch is worth keeping as an offline comparison for denser waves. This small latency saving alone does not establish a live benefit. Raw `/tmp/einstein-quad-switch.UyPWCh/replay.jsonl`.
