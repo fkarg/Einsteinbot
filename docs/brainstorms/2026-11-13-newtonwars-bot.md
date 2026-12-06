@@ -1882,3 +1882,47 @@ cargo run --release --bin devtool -- wave-replay --quadtree --density-sweep \
 | 2.5° | 17 | 2,448 | 11.22 ms | 9.95 ms | 1.46 ms | 131 |
 
 With the original eight speeds, 2.5° and 1.25° both selected faster disclosed-map hits in six cases, with no slower selections among the shared hits. Neither added selected hits. The 1.25° shortlist gained one case with an available hit and lost another. With 17 speeds at 5°, direct selected faster shots in 54 of the 130 cases where both that grid and the baseline selected a disclosed-map hit. Each faster choice used more energy, with median differences of three flight ticks and three energy in those 54 cases. The additional selected and available hit was an early case at 43 fitted paths. Combining denser headings and speeds yielded the same total selected-hit count, but its extra hit was on a different case. The denser speed grid offers a wider time/energy tradeoff. This replay ranks confirmed shots by flight time and does not measure whether the added spend or the denser waves improve live match outcomes. Raw `/tmp/einstein-wave-density.QV43qK/replay.jsonl`.
+
+### Flex-mode replay screen
+
+```sh
+cargo run --bin devtool -- flex-replay 239 64
+cargo run --bin devtool -- flex-replay 187 48
+```
+
+Capture 239 is the 701–307 scoreboard map. Capture 238 records the same map from
+the dummy clients. Pairing shot endpoints with victim respawns reproduced all
+967 displayed deaths, including 26 self-kills. Einsteinbot's 642 non-self kills
+included 185 Gravitoast victims, 357 dummies and 100 other Einsteinbots.
+Gravitoast's 274 included 80 Einsteinbots, 152 dummies and 42 other Gravitoasts.
+Deleting overlapping deliberate launches from the original schedule kept
+374/812 launches and 299/633 deliberate kills. This holds the remaining timestamps,
+shot lifetimes and respawns fixed, so it only screens the one-projectile rule.
+
+The replay compares selections at recorded energy and player positions. Flex
+candidates use a 4° proposal grid and a 600-sample horizon. Orbit Only uses
+ordinary aiming until 96 fitted paths, around 11.6 seconds in capture 239.
+Half turns, full turns and double turns require the corresponding signed
+angular excursion around a single estimated centre. The S-curve screen counts
+opposite 90° excursions about distinct centres. Overtakes and finishes after
+respawn use the fixed roster and recorded timeline. The latter is a highlight
+opportunity because it uses the next recorded own position.
+
+In 64 mature decisions from capture 239 the replay found seven full-orbit
+choices and 34 half-orbit choices. The disclosed-map screen on 48 mature
+decisions from capture 187 verified 39 ordinary hits, 27 with the
+one-projectile limit, 41 half orbits and four full orbits. It verified no
+double orbit. The unrestricted expanded search verified 42 hits, so the half-orbit
+constraint retained nearly all of its opportunities on that map. The mature
+median direct/expanded decision times were 54/59 ms in capture 239 and
+129/247 ms in 187 in the normal dev profile.
+These are fixed-roster screening results and do not estimate match kills/min.
+Capture 239 has no disclosed planets, so its replay cannot verify hypothetical
+hits against the true map.
+
+Before and after adding the devtool command, two optimized builds from the
+same archived source path produced byte-identical `einsteinbot` executables.
+Any future live policy should be timed separately with the policy disabled
+and its shot choices checked against the baseline. One-projectile limits can
+be enforced at the send boundary. Loop eligibility belongs in the candidate
+search, with the current rule and the final wire angle checked before firing.
