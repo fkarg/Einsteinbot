@@ -15,10 +15,11 @@ use einsteinbot::protocol::{Point, ServerEvent};
 use einsteinbot::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
-use einsteinbot::strategy::{BotState, MapBelief, TargetingSettings};
+use einsteinbot::strategy::{MapBelief, TargetingSettings};
 use rays::Wave;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::time::Instant;
 use tiles::Tiles;
@@ -111,6 +112,13 @@ fn point(p: &Point) -> Vec2 {
     Vec2::new(f64::from(p.x), f64::from(p.y))
 }
 
+#[derive(serde::Deserialize)]
+struct RecordedRoster {
+    own_id: u32,
+    player_positions: BTreeMap<u32, Point>,
+    clock_ms: Option<i64>,
+}
+
 fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, String> {
     let paths = world.paths();
     let truth = PlanetMap {
@@ -127,13 +135,11 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
         )
     });
     for decision in decisions {
-        let Ok(state) = BotState::from_diagnostic_snapshot(&decision.data["bot_state"]) else {
+        let Ok(state) = RecordedRoster::deserialize(&decision.data["bot_state"]) else {
             continue;
         };
-        let Some(own) = state.own_id() else {
-            continue;
-        };
-        let clock = decision.data["bot_state"]["clock_ms"].as_i64();
+        let own = state.own_id;
+        let clock = state.clock_ms;
         let snapshot_ts = clock.unwrap_or(decision.ts);
         let stream = streams
             .entry((decision.bot.as_str(), own))
@@ -150,7 +156,7 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
             ts: spawn_ts,
             seq: spawn_sequence,
         } = placement;
-        if state.player_positions().get(&own) != Some(origin)
+        if state.player_positions.get(&own) != Some(origin)
             || !seen.insert((decision.bot.as_str(), *spawn_sequence))
         {
             continue;
@@ -222,7 +228,7 @@ fn replay(world: &World, repeats: usize, out: &mut impl Write) -> Result<usize, 
             origin: origin.clone(),
             own,
             players: state
-                .player_positions()
+                .player_positions
                 .iter()
                 .map(|(&id, p)| (id, point(p)))
                 .collect(),
@@ -422,8 +428,7 @@ mod tests {
             bot: "Einstein".into(),
             data: json!({
                 "bot_state": {
-                    "own_id": 1, "clock_ms": clock, "known_shots": [], "covered_cells": [],
-                    "in_flight": [], "player_positions": {
+                    "own_id": 1, "clock_ms": clock, "player_positions": {
                         "1": {"x": x, "y": 100.0}, "2": {"x": 400.0, "y": 100.0}
                     },
                 },
