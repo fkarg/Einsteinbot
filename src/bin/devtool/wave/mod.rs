@@ -8,6 +8,7 @@
 mod batch;
 mod fmm;
 mod grid;
+mod quadtree;
 mod rays;
 mod tiles;
 
@@ -21,6 +22,7 @@ use einsteinbot::simulation::{
 use einsteinbot::strategy::{MapBelief, TargetingSettings};
 use fmm::{Field, Fmm};
 use grid::Grid;
+use quadtree::Quadtree;
 use rays::Wave;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +35,7 @@ const USAGE: &str =
     "Usage: devtool wave-replay [--db PATH] [--repeats N] [--limit-per-phase N] capture:ID[:MAP]...
   Compare direct, cold lazy tiles and spawn-warmed tiles on first decisions after placement.
   Outputs matched JSON lines. Warmup availability is estimated from recorded decision snapshots.
+  --quadtree          Compare the shallow custom quadtree against direct force.
   --fmm-library PATH  Compare native FMM3D (lfmm3d_ndiv_) for per-substep batches and eager grids.
   --fmm-grid-only     Skip the per-substep FMM and matched batch-direct arms.
   --fmm-leaf N        Maximum sources or targets per FMM box (default 32).
@@ -48,6 +51,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let mut epsilon = 1e-6;
     let mut limit = usize::MAX;
     let mut grid_only = false;
+    let mut quadtree = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
@@ -58,6 +62,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     .filter(|&n| n > 0)
                     .ok_or(USAGE)?;
             }
+            "--quadtree" => quadtree = true,
             "--fmm-grid-only" => grid_only = true,
             "--fmm-library" => fmm_path = Some(args.next().ok_or(USAGE)?),
             "--fmm-leaf" => {
@@ -89,7 +94,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             _ => return Err(USAGE.into()),
         }
     }
-    if specs.is_empty() || (grid_only && fmm_path.is_none()) {
+    if specs.is_empty() || (grid_only && fmm_path.is_none()) || (quadtree && fmm_path.is_some()) {
         return Err(USAGE.into());
     }
     let fmm = fmm_path
@@ -99,11 +104,28 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     if let Some(fmm) = &fmm {
         Field::verify(fmm)?;
     }
+    let names: &[&str] = if quadtree {
+        &["direct", "quadtree"]
+    } else if grid_only {
+        &["direct", "cold", "warmed", "direct_grid", "fmm_grid"]
+    } else if fmm.is_some() {
+        &[
+            "direct",
+            "cold",
+            "warmed",
+            "batch_direct",
+            "fmm",
+            "direct_grid",
+            "fmm_grid",
+        ]
+    } else {
+        &["direct", "cold", "warmed"]
+    };
     let mut out = std::io::stdout().lock();
     let mut count = 0;
     for spec in specs {
         let world = world::load(&spec, 0, &db)?;
-        count += replay(&world, repeats, &mut out, fmm.as_ref(), limit, grid_only)?;
+        count += replay(&world, repeats, &mut out, fmm.as_ref(), limit, names)?;
     }
     if count == 0 {
         return Err("no matched first decisions with a recorded fitted belief".into());
@@ -171,7 +193,7 @@ fn replay(
     out: &mut impl Write,
     fmm: Option<&Fmm>,
     limit: usize,
-    grid_only: bool,
+    names: &[&'static str],
 ) -> Result<usize, String> {
     let paths = world.paths();
     let truth = PlanetMap {
@@ -297,7 +319,7 @@ fn replay(
             belief,
         };
         for repeat in 0..repeats {
-            let arms = compare(&case, count + repeat, fmm, grid_only)?;
+            let arms = compare(&case, count + repeat, fmm, names)?;
             writeln!(out, "{}", json!({
                 "world": world.id, "bot": decision.bot, "decision_sequence": decision.seq,
                 "spawn_sequence": spawn_sequence, "initial_placement": stream.first().is_some_and(|p| p.seq == *spawn_sequence),
@@ -328,23 +350,8 @@ fn compare(
     case: &Case<'_>,
     rotation: usize,
     fmm: Option<&Fmm>,
-    grid_only: bool,
+    names: &[&'static str],
 ) -> Result<Vec<Value>, String> {
-    let names: &[&str] = if grid_only {
-        &["direct", "cold", "warmed", "direct_grid", "fmm_grid"]
-    } else if fmm.is_some() {
-        &[
-            "direct",
-            "cold",
-            "warmed",
-            "batch_direct",
-            "fmm",
-            "direct_grid",
-            "fmm_grid",
-        ]
-    } else {
-        &["direct", "cold", "warmed"]
-    };
     let rotation = rotation % names.len();
     let mut arms: Vec<_> = (0..names.len())
         .map(|i| run_arm(case, names[(i + rotation) % names.len()], fmm))
@@ -410,6 +417,8 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
 
     let mut grid_build_us = 0;
     let mut grid_nodes = 0;
+    let mut quadtree_counts = None;
+    let mut quadtree_build_us = None;
     let started = Instant::now();
     let (wave, batch_stats) = if matches!(name, "fmm" | "batch_direct") {
         let (wave, stats) = batch::build(
@@ -419,6 +428,14 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
             if name == "fmm" { fmm } else { None },
         )?;
         (wave, Some(stats))
+    } else if name == "quadtree" {
+        let mut tree = Quadtree::new(&case.belief.map, world);
+        quadtree_build_us = Some(started.elapsed().as_micros());
+        let wave = Wave::build(case.own, case.origin.clone(), &case.belief, world, |p| {
+            tree.sample(p)
+        });
+        quadtree_counts = Some(tree.counts);
+        (wave, None)
     } else if matches!(name, "direct_grid" | "fmm_grid") {
         let grid = Grid::build(
             &case.belief.map,
@@ -498,6 +515,7 @@ fn run_arm(case: &Case<'_>, name: &'static str, fmm: Option<&Fmm>) -> Result<Arm
         "warmup_us": warm_us, "warmup_status": warm_state, "warmup_tiles_built": warm_built,
         "tiles": cache.map(|tiles| tiles.counts),
         "batch": batch_stats,
+        "quadtree": quadtree_counts, "quadtree_build_us": quadtree_build_us,
         "grid_build_us": grid_build_us, "grid_nodes": grid_nodes,
         "wave_with_ready_grid_us": (grid_nodes > 0).then(|| wave_us - grid_build_us),
         "fmm_leaf_size": fmm.filter(|_| matches!(name, "fmm" | "fmm_grid")).map(|fmm| fmm.leaf_size),
@@ -556,7 +574,15 @@ mod tests {
         };
         let mut output = Vec::new();
         assert_eq!(
-            replay(&world, 1, &mut output, None, usize::MAX, false).unwrap(),
+            replay(
+                &world,
+                1,
+                &mut output,
+                None,
+                usize::MAX,
+                &["direct", "cold", "warmed"]
+            )
+            .unwrap(),
             2
         );
         let rows: Vec<Value> = String::from_utf8(output)
@@ -590,7 +616,10 @@ mod tests {
             spawn_map: Some(&map),
             lead_us: u128::MAX,
         };
-        let [direct, cold, warm] = compare(&case, 2, None, false).unwrap().try_into().unwrap();
+        let [direct, cold, warm] = compare(&case, 2, None, &["direct", "cold", "warmed"])
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(direct["arm"], "direct");
         assert_eq!(cold["arm"], "cold");
         assert_eq!(warm["warmup_status"], "reused");

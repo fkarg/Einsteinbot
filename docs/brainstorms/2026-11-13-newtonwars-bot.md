@@ -1830,3 +1830,18 @@ Early and mature FMM wave work took 6.09 s and 5.99 s through confirmation, comp
 A leaf-size-96 check at precision 1e-6 took 2.80 s per wave and 204 ms per grid build on four cases. Loosening precision to 1e-3 at leaf size 96 took 440 ms for the wave and 34.1 ms for the grid build on ten cases. The matched direct workloads took 2.46 and 0.65 ms. The looser batch changed the chosen control in four cases. The disclosed-map hit count was eight in both arms. With near interactions disabled, two first-substep target batches reconstructed from replay launches with 8 and 24 sources retained essentially all their force. Full FMM gradients agreed with direct force to relative RMS errors of 2.6e-7 and 7.2e-7 on those batches. This check omitted the residual contribution to the shared launch acceleration.
 
 Keep FMM as an offline reference for this workload. Moving the build before the wave can hide some grid preparation latency if the field stays valid. Direct summation builds the same reusable grid much more cheaply. These measurements cover an existing FMM3D backend that rebuilds combined trees. They do not measure a specialized solver that persists source multipoles or translates them onto a fixed target hierarchy. Raw runs and the far-field check are under `/tmp/einstein-fmm.03ydTn/`.
+
+### Custom shallow quadtree first-wave screen
+
+`devtool wave-replay --quadtree` compares the custom prototype with direct summation. It groups planets into two source levels and stores the mass, centre of mass and second moments of each occupied group. A 30-unit target cell lazily translates well-separated groups into four corner force values. Rejected groups descend once, then retain their individual exact force terms if still too close. The opening threshold is 0.18 using minimum distance across the whole cell, with a 90-unit minimum to limit interpolation error. Cells within 20 units of any planet disk use the direct simulator. Residual fields, wave indexing, shortlisting and exact confirmation are shared with the direct arm.
+
+```sh
+cargo run --release --bin devtool -- wave-replay --quadtree \
+    --repeats 5 --limit-per-phase 4 \
+    capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 \
+    capture:185 capture:186 capture:187
+```
+
+**Release screen.** Across 57 first recorded decisions on nine distinct layouts, median wave-through-confirmation work was 2.845 ms direct and 2.800 ms with the quadtree. The median paired saving was 38 µs overall. Below 96 fitted paths, the prototype added 44 µs on 21 cases. At 96 or more it saved 69 µs on 36 cases. Early and mature results had the same sign on the first pass with three repeats. Initial tree and empty lattice setup took 5 µs median. The timed wave includes lazily building the target cells. The median number of individual planet terms per wave was 46% of what direct summation would use at the prototype's query points, excluding work to translate accepted groups.
+
+Both arms selected oracle hits on 48 decisions, and the prototype removed no available oracle victim from the exact-confirmed shortlists in this panel. The selected control or its reported outcome changed on 39 decisions. Of 32,832 coarse rays, 29 changed termination. Local interpolation and multipole truncation both affect those trajectories. The result supports keeping the prototype offline and retaining direct force as the baseline. This run measures full cold wave work, with no reuse across waves or live contention. Raw runs `/tmp/einstein-quadtree.sl6Pyy/`.
