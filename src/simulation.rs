@@ -148,11 +148,71 @@ fn simulate_shot_with_players(
     players: &[(u32, Vec2)],
     player_radius: f64,
 ) -> Result<PredictedTrajectory, String> {
+    simulate_with_field(
+        shot,
+        world,
+        max_samples,
+        players,
+        player_radius,
+        |position, check_collision| {
+            if check_collision {
+                field::<true>(map, correction, position)
+            } else {
+                field::<false>(map, correction, position)
+            }
+        },
+    )
+}
+
+/// Offline proposal simulation. An approximation may supply the planet gravity only
+/// where the lookup guarantees the point is outside every planet disk. Returning
+/// `None` uses the ordinary gravity and collision calculation. Residual correction
+/// still runs on every sample.
+pub fn simulate_wave_ray(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    shot: &ShotObservation,
+    world: WorldParameters,
+    max_samples: usize,
+    mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
+) -> Result<PredictedTrajectory, String> {
+    simulate_with_field(
+        shot,
+        world,
+        max_samples,
+        &[],
+        0.0,
+        |position, check_collision| {
+            if let Some(mut gravity) = approximate(position) {
+                if let Some(correction) = correction {
+                    let residual = correction.at(position);
+                    gravity.x += residual.x;
+                    gravity.y += residual.y;
+                }
+                Ok((gravity, None))
+            } else if check_collision {
+                field::<true>(map, correction, position)
+            } else {
+                field::<false>(map, correction, position)
+            }
+        },
+    )
+}
+
+fn simulate_with_field(
+    shot: &ShotObservation,
+    world: WorldParameters,
+    max_samples: usize,
+    players: &[(u32, Vec2)],
+    player_radius: f64,
+    mut sample: impl FnMut(Vec2, bool) -> Result<(Vec2, Option<usize>), String>,
+) -> Result<PredictedTrajectory, String> {
     if world.substeps_per_tick == 0 {
         return Err("substeps per tick must be nonzero".to_owned());
     }
 
-    let (mut position, mut velocity, mut acceleration) = launch_state(map, correction, shot)?;
+    let (mut position, mut velocity) = launch_kinematics(shot)?;
+    let (mut acceleration, _) = sample(position, false)?;
     let mut points = vec![Point {
         x: position.x as f32,
         y: position.y as f32,
@@ -164,13 +224,12 @@ fn simulate_shot_with_players(
         for _ in 0..world.substeps_per_tick {
             #[cfg(test)]
             TARGETING_SUBSTEPS.with(|count| count.set(count.get() + 1));
-            let collision = integrate_substep::<true>(
-                map,
-                correction,
+            let collision = step_with_field(
                 &mut position,
                 &mut velocity,
                 &mut acceleration,
                 world.substeps_per_tick,
+                |position| sample(position, true),
             )?;
 
             if let Some(planet_index) = collision {
@@ -218,6 +277,12 @@ fn launch_state(
     correction: Option<&ResidualCorrection>,
     shot: &ShotObservation,
 ) -> Result<(Vec2, Vec2, Vec2), String> {
+    let (position, velocity) = launch_kinematics(shot)?;
+    let (acceleration, _) = field::<false>(map, correction, position)?;
+    Ok((position, velocity, acceleration))
+}
+
+fn launch_kinematics(shot: &ShotObservation) -> Result<(Vec2, Vec2), String> {
     let start = shot
         .points
         .first()
@@ -225,8 +290,7 @@ fn launch_state(
     let position = Vec2::new(f64::from(start.x), f64::from(start.y));
     let angle = shot.angle_degrees.to_radians();
     let velocity = Vec2::new(shot.velocity * angle.cos(), -shot.velocity * angle.sin());
-    let (acceleration, _) = field::<false>(map, correction, position)?;
-    Ok((position, velocity, acceleration))
+    Ok((position, velocity))
 }
 
 fn player_collision(
@@ -512,12 +576,24 @@ fn integrate_substep<const CHECK_COLLISION: bool>(
     acceleration: &mut Vec2,
     substeps_per_tick: usize,
 ) -> Result<Option<usize>, String> {
+    step_with_field(position, velocity, acceleration, substeps_per_tick, |p| {
+        field::<CHECK_COLLISION>(map, correction, p)
+    })
+}
+
+fn step_with_field(
+    position: &mut Vec2,
+    velocity: &mut Vec2,
+    acceleration: &mut Vec2,
+    substeps_per_tick: usize,
+    sample: impl FnOnce(Vec2) -> Result<(Vec2, Option<usize>), String>,
+) -> Result<Option<usize>, String> {
     let dt = 1.0 / substeps_per_tick as f64;
     let next_position = Vec2::new(
         position.x + velocity.x * dt + acceleration.x * 0.5 * dt * dt,
         position.y + velocity.y * dt + acceleration.y * 0.5 * dt * dt,
     );
-    let (next_acceleration, collision) = field::<CHECK_COLLISION>(map, correction, next_position)?;
+    let (next_acceleration, collision) = sample(next_position)?;
     velocity.x += (acceleration.x + next_acceleration.x) * 0.5 * dt;
     velocity.y += (acceleration.y + next_acceleration.y) * 0.5 * dt;
     *position = next_position;
