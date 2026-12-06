@@ -573,8 +573,7 @@ impl<T> FiringController<T> {
         matches!(self.phase, Phase::Held(_))
     }
 
-    #[cfg(test)]
-    fn armed(&self) -> bool {
+    pub(crate) fn armed(&self) -> bool {
         matches!(self.phase, Phase::Armed(_))
     }
 

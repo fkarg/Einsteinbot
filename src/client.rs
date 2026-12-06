@@ -200,10 +200,12 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     } else {
         None
     };
-    let routes = (config.precompute_targets && estimating)
-        .then(RoutePool::spawn)
-        .transpose()?
-        .map(Arc::new);
+    let routes = (config.precompute_targets
+        && estimating
+        && !config.targeting_settings.flex.needs_full_search())
+    .then(RoutePool::spawn)
+    .transpose()?
+    .map(Arc::new);
     let mut workers = Vec::new();
     for (index, name) in names.into_iter().enumerate() {
         let config = config.clone();
@@ -684,12 +686,14 @@ fn run_session(
                     }
                     if oracle_map_for_policy {
                         if let ServerEvent::Planets { planets } = &event {
-                            oracle_belief = Some(MapBelief::new(
+                            let mut belief = MapBelief::new(
                                 PlanetMap {
                                     planets: planets.clone(),
                                 },
                                 None,
-                            ));
+                            );
+                            belief.disclosed_for_aiming = true;
+                            oracle_belief = Some(belief);
                             bot_state.set_map_belief(oracle_belief.clone());
                         }
                     }
@@ -858,6 +862,7 @@ fn run_session(
                             local_boundary.as_deref(),
                             &bot_state,
                             world_revision,
+                            targeting_settings.flex,
                         ) {
                             record_discard(&event_log, name, now_ms, &result, reason, Some(&plan))?;
                             full_search_next |= result.verified.is_some();
@@ -926,6 +931,7 @@ fn run_session(
                     local_boundary.as_deref(),
                     &bot_state,
                     world_revision,
+                    targeting_settings.flex,
                 );
                 if let Some(reason) = rejection {
                     record_discard(&event_log, name, now_ms, &result, reason, Some(&plan))?;
@@ -973,6 +979,8 @@ fn run_session(
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
                 && bot_state.player_positions().len() > 1;
             if !aim.busy()
+                && (!targeting_settings.flex.single_projectile
+                    || !bot_state.has_deliberate_own_projectile())
                 && !board.active()
                 && !awaiting_own_position
                 && roster_usable
@@ -980,6 +988,9 @@ fn run_session(
                     || map_feed
                         .progress()
                         .matches_boundary(local_boundary.as_deref()))
+                // Replacing an unacknowledged armed shot can race the original launch.
+                && (!(targeting_settings.flex.single_projectile || targeting_settings.flex.overtake)
+                    || !firing.armed())
                 && let Some(request) = firing.search_request(now)
             {
                 let (progress, belief, report) = if oracle_map_for_policy {
@@ -1447,11 +1458,27 @@ fn send_time_rejection(
     local_boundary: Option<&[(u32, f32, f32)]>,
     state: &BotState,
     world_revision: u64,
+    flex: crate::flex::FlexRules,
 ) -> Option<&'static str> {
     if board_active {
         Some("board")
     } else if awaiting_own_position {
         Some("cancelled")
+    } else if flex.single_projectile && state.has_deliberate_own_projectile() {
+        Some("flex_projectile_pending")
+    } else if (flex.overtake || (flex.long_goodbye && result.job.state.flex_geometry_ready()))
+        && result.job.world_revision != world_revision
+    {
+        Some("flex_timing_state_changed")
+    } else if flex.uses_geometry()
+        && !result.job.state.flex_geometry_ready()
+        && map_feed
+            .snapshot_with_progress()
+            .1
+            .as_ref()
+            .is_some_and(MapBelief::flex_geometry_ready)
+    {
+        Some("flex_map_matured")
     } else if result.verified.is_some()
         && prepared_state_changed(&result.job, map_feed, local_boundary)
     {

@@ -7,6 +7,7 @@ use contact_grid::ContactGrid;
 
 use crate::coverage::path_cells;
 use crate::estimator::{ResidualCorrection, ResidualGate, ResidualModel};
+use crate::flex::{self, FlexRules};
 use crate::in_flight::{
     DEFAULT_STEP_RATE, FIRE_LATENCY_MS, InFlightShot, PredictedKill, SHOT_SLOTS, doom_probability,
     predict_kills,
@@ -86,6 +87,7 @@ pub struct MapBelief {
     pub fog_model: Option<crate::estimator::FogModel>,
     /// Paths of the map epoch the estimator had fitted when it published this belief.
     pub paths_fitted: Option<usize>,
+    pub(crate) disclosed_for_aiming: bool,
 }
 
 impl MapBelief {
@@ -111,10 +113,19 @@ impl MapBelief {
             fog: None,
             fog_model: None,
             paths_fitted: None,
+            disclosed_for_aiming: false,
         }
     }
 
     /// Attach the fog of war of the paths the belief had fitted.
+    pub(crate) fn flex_geometry_ready(&self) -> bool {
+        !self.map.planets.is_empty()
+            && (self.disclosed_for_aiming
+                || self
+                    .paths_fitted
+                    .is_some_and(|paths| paths >= flex::MIN_FITTED_PATHS))
+    }
+
     pub fn set_fog(&mut self, fog: crate::estimator::Fog, paths_fitted: usize) {
         self.fog_model = Some(fog.model);
         self.paths_fitted = Some(paths_fitted);
@@ -674,6 +685,23 @@ impl BotState {
         self.own_projectiles().next().is_some()
     }
 
+    pub(crate) fn has_deliberate_own_projectile(&self) -> bool {
+        self.own_projectiles()
+            .any(|shot| !crate::players::is_debris(shot.angle_degrees, shot.velocity))
+    }
+
+    pub(crate) fn flex_geometry_ready(&self) -> bool {
+        self.map_belief
+            .as_ref()
+            .is_some_and(MapBelief::flex_geometry_ready)
+    }
+
+    fn deliberate_own_projectile_count(&self) -> usize {
+        self.own_projectiles()
+            .filter(|shot| !crate::players::is_debris(shot.angle_degrees, shot.velocity))
+            .count()
+    }
+
     fn own_projectiles(&self) -> impl Iterator<Item = &InFlightShot> {
         self.in_flight
             .iter()
@@ -772,6 +800,9 @@ pub struct TargetingSettings {
     /// Disable the live budget fallback for devtool comparisons.
     #[serde(skip)]
     pub disable_budget_angles: bool,
+    /// Voluntary live constraints, configured by the CLI.
+    #[serde(skip)]
+    pub flex: FlexRules,
 }
 
 impl Default for TargetingSettings {
@@ -792,6 +823,7 @@ impl Default for TargetingSettings {
             opponent_forecast: true,
             experiment_short_angles: false,
             disable_budget_angles: false,
+            flex: FlexRules::default(),
         }
     }
 }
@@ -851,6 +883,7 @@ pub enum WaitReason {
     /// An own projectile is predicted to hit each remaining target.
     OwnHitPending,
     NoCandidate,
+    FlexRestriction,
     Cancelled,
 }
 
@@ -1156,7 +1189,30 @@ impl TargetingPolicy {
             return decision.waiting(WaitReason::LowEnergy);
         }
 
+        let rules = self.settings.flex;
+        if rules.single_projectile && state.has_deliberate_own_projectile() {
+            return decision.waiting(WaitReason::FlexRestriction);
+        }
         let max_velocity = energy.floor().min(50.0) as i32;
+        let (min_velocity, max_velocity) = if rules.fixed_speed {
+            (flex::FIXED_SPEED, max_velocity.min(flex::FIXED_SPEED))
+        } else {
+            (2, max_velocity)
+        };
+        if max_velocity < min_velocity {
+            return decision.waiting(WaitReason::LowEnergy);
+        }
+        let geometry = rules.uses_geometry() && state.flex_geometry_ready();
+        let overtake_progress = if rules.overtake {
+            state.deliberate_own_projectile_count()
+        } else {
+            0
+        };
+        if overtake_progress >= 2 {
+            return decision.waiting(WaitReason::FlexRestriction);
+        }
+        let overtake_followup = overtake_progress == 1;
+        let flex_path = geometry || rules.overtake;
         let empty_map = PlanetMap { planets: vec![] };
         let map = state
             .map_belief
@@ -1177,7 +1233,17 @@ impl TargetingPolicy {
                         && covariance.ncols() == belief.map.planets.len() * 3
                 })
         });
-        let angle_step = usize::from(self.settings.angle_step_degrees.max(1));
+        // Long, narrow hit windows benefit from the denser proposal grid used in flex replay.
+        let angle_step = usize::from(if flex_path {
+            self.settings.angle_step_degrees.clamp(1, 4)
+        } else {
+            self.settings.angle_step_degrees.max(1)
+        });
+        let max_samples = if flex_path {
+            self.settings.max_simulation_ticks.max(flex::HORIZON)
+        } else {
+            self.settings.max_simulation_ticks.max(2)
+        };
         let players = state
             .player_positions
             .iter()
@@ -1193,12 +1259,12 @@ impl TargetingPolicy {
                 now_ms,
                 state.step_rate(),
                 self.world,
-                self.settings.max_simulation_ticks,
+                max_samples,
                 self.settings.target_radius,
             ),
             _ => Vec::new(),
         };
-        if self.settings.opponent_forecast
+        if (self.settings.opponent_forecast || (geometry && rules.long_goodbye))
             && let Some(now_ms) = state.clock_ms
         {
             let started = std::time::Instant::now();
@@ -1216,7 +1282,7 @@ impl TargetingPolicy {
                 now_ms,
                 state.step_rate(),
                 self.world,
-                self.settings.max_simulation_ticks,
+                max_samples,
                 self.settings.target_radius,
             );
             kills.extend_from_slice(&predicted);
@@ -1243,7 +1309,6 @@ impl TargetingPolicy {
         if eligible_targets.is_empty() {
             return decision.waiting(WaitReason::OwnHitPending);
         }
-        let max_samples = self.settings.max_simulation_ticks.max(2);
         let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)], samples: usize| {
             let shot = ShotObservation {
                 player_id: own_id,
@@ -1285,7 +1350,55 @@ impl TargetingPolicy {
                     .as_ref()
                     .is_some_and(|belief| belief.contacts.any_before(&trajectory.points, passage))
         };
+        let ms_per_tick = 1000.0 / state.step_rate();
+        let round_time_left_ms = decision.round_time_left_ms;
+        let flex_eligible = |points: &[Point], victim, wait_ticks| {
+            let flight_ticks = points.len() - 1;
+            let launch = state
+                .clock_ms
+                .map(|now| now as f64 + FIRE_LATENCY_MS + wait_ticks as f64 * ms_per_tick);
+            let impact = launch.map(|launch| launch + flight_ticks as f64 * ms_per_tick);
+            if let (Some(impact), Some(now), Some(remaining)) =
+                (impact, state.clock_ms, round_time_left_ms)
+                && impact >= now.saturating_add(remaining) as f64
+            {
+                return false;
+            }
+            if rules.overtake {
+                if overtake_followup {
+                    if !impact.is_some_and(|impact| {
+                        kills.iter().any(|first| {
+                            first.shooter == own_id
+                                && first.victim != victim
+                                && !crate::players::is_debris(first.angle_degrees, first.velocity)
+                                && first.impact_ms > impact
+                        })
+                    }) {
+                        return false;
+                    }
+                } else if flight_ticks as f64 * ms_per_tick < 1000.0 {
+                    return false;
+                }
+            }
+            if geometry
+                && rules.long_goodbye
+                && !launch.zip(impact).is_some_and(|(launch, impact)| {
+                    kills.iter().any(|kill| {
+                        kill.shooter != own_id
+                            && kill.victim == own_id
+                            && kill.impact_ms > launch
+                            && kill.impact_ms < impact
+                    })
+                })
+            {
+                return false;
+            }
+            !geometry || rules.accepts_path(points, &state.player_positions[&victim], &map.planets)
+        };
         let evaluate = |velocity: i32, angle: f64| -> Option<ShotChoice> {
+            if rules.fixed_speed && velocity != flex::FIXED_SPEED {
+                return None;
+            }
             let trajectory = simulate(velocity, angle)?;
             if let Termination::PlayerCollision(victim) = trajectory.termination
                 && victim != own_id
@@ -1301,8 +1414,12 @@ impl TargetingPolicy {
             } else {
                 covered as f64 / cells.len() as f64
             };
-            let predicted_hit =
-                matches!(trajectory.termination, Termination::PlayerCollision(id) if id != own_id);
+            let wait_ticks = state.wait_ticks(velocity);
+            let predicted_hit = matches!(
+                trajectory.termination,
+                Termination::PlayerCollision(victim) if victim != own_id
+                    && (!flex_path || flex_eligible(&trajectory.points, victim, wait_ticks))
+            );
             let miss_distance = match trajectory.termination {
                 Termination::PlayerCollision(id) if id == own_id => 1.0e9,
                 Termination::PlayerCollision(id) => {
@@ -1342,7 +1459,7 @@ impl TargetingPolicy {
                     _ => None,
                 },
                 flight_ticks: trajectory.points.len(),
-                wait_ticks: state.wait_ticks(velocity),
+                wait_ticks,
                 victim_doom: None,
                 doomed_hits_skipped: 0,
                 victim_energy: None,
@@ -1365,7 +1482,6 @@ impl TargetingPolicy {
             }
             .map(|results| results.into_iter().flatten())
         };
-        let ms_per_tick = 1000.0 / state.step_rate();
         let impact_ms = |choice: &ShotChoice, now_ms: i64| {
             now_ms as f64
                 + FIRE_LATENCY_MS
@@ -1485,7 +1601,7 @@ impl TargetingPolicy {
         if angles.last() != Some(&180) {
             angles.push(180);
         }
-        let coarse: Vec<_> = (2..=max_velocity)
+        let coarse: Vec<_> = (min_velocity..=max_velocity)
             .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
             .collect();
         let is_known = |(velocity, angle)| state.is_known_shot(velocity, f64::from(angle));
@@ -1493,7 +1609,8 @@ impl TargetingPolicy {
         // `victim` (near the measured tick for a retry) and the victim is not doomed first.
         let check_refined = |velocity, angle, victim, observed_tick: Option<f64>| {
             let mut refined = evaluate(velocity, angle)?;
-            if refined.predicted_victim != Some(victim)
+            if !refined.predicted_hit
+                || refined.predicted_victim != Some(victim)
                 || observed_tick
                     .is_some_and(|tick| ((refined.flight_ticks - 1) as f64 - tick).abs() > 4.0)
             {
@@ -1601,7 +1718,8 @@ impl TargetingPolicy {
                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
             }
         };
-        if !map.planets.is_empty()
+        if !flex_path
+            && !map.planets.is_empty()
             && state
                 .map_belief
                 .as_ref()
@@ -1721,6 +1839,10 @@ impl TargetingPolicy {
         }
         if decision.wait_reason.is_some() {
             return decision;
+        }
+
+        if flex_path {
+            return decision.waiting(WaitReason::FlexRestriction);
         }
 
         // Score first and only check the candidates that could win. Reverse the input to
@@ -2067,6 +2189,72 @@ mod tests {
             );
         }
         state
+    }
+
+    #[test]
+    fn orbit_waits_on_a_mature_map_but_allows_a_direct_opening() {
+        let mut state = straight_line_state(&[(2, 0.0, 100.0)]);
+        let policy = TargetingPolicy::new(TargetingSettings {
+            flex: FlexRules {
+                orbit: true,
+                ..FlexRules::default()
+            },
+            ..TargetingSettings::default()
+        });
+        let mut belief = MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 25.0,
+                    y: 25.0,
+                    radius: 25.0,
+                    mass: 0.0,
+                }],
+            },
+            None,
+        );
+        belief.paths_fitted = Some(flex::MIN_FITTED_PATHS - 1);
+        state.set_map_belief(Some(belief.clone()));
+        assert!(policy.choose(&state, 10.0).unwrap().predicted_hit);
+        belief.paths_fitted = Some(flex::MIN_FITTED_PATHS);
+        state.set_map_belief(Some(belief));
+        assert_eq!(
+            policy.decide(&state, 10.0).wait_reason,
+            Some(WaitReason::FlexRestriction)
+        );
+    }
+
+    #[test]
+    fn single_projectile_ignores_debris_and_releases_after_finish() {
+        let mut state = straight_line_state(&[(2, 0.0, 100.0)]);
+        let policy = TargetingPolicy::new(TargetingSettings {
+            flex: FlexRules {
+                single_projectile: true,
+                fixed_speed: true,
+                ..FlexRules::default()
+            },
+            ..TargetingSettings::default()
+        });
+        begin(&mut state, 1, 180.5, 3.0, 1);
+        assert!(policy.choose(&state, 9.0).is_none());
+        assert_eq!(
+            policy.choose(&state, 16.0).unwrap().velocity,
+            flex::FIXED_SPEED
+        );
+        begin(&mut state, 1, 180.0, 10.0, 2);
+        assert_eq!(
+            policy.decide(&state, 16.0).wait_reason,
+            Some(WaitReason::FlexRestriction)
+        );
+        state.observe(&ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 180.0,
+            velocity: 10.0,
+            points: vec![Point { x: 100.0, y: 100.0 }, Point { x: 90.0, y: 100.0 }],
+        });
+        assert_eq!(
+            policy.choose(&state, 16.0).unwrap().velocity,
+            flex::FIXED_SPEED
+        );
     }
 
     fn centring_policy(centre_hits: bool) -> TargetingPolicy {

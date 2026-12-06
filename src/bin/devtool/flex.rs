@@ -1,9 +1,12 @@
 //! Fixed-roster policy screen. Disclosed planets score shots only.
 use crate::{targeting::BeliefRecord, world};
 use einsteinbot::event_store::read_target_decision;
+use einsteinbot::flex::{
+    FIXED_SPEED, HORIZON, MIN_FITTED_PATHS as EARLY_PATHS, blocked, s_curve, turns,
+};
 use einsteinbot::in_flight::InFlightShot;
 use einsteinbot::map::{PlanetMap, Vec2};
-use einsteinbot::protocol::{Planet, Point, ServerEvent};
+use einsteinbot::protocol::{Point, ServerEvent};
 use einsteinbot::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
@@ -11,57 +14,18 @@ use einsteinbot::strategy::{BotState, MapBelief, TargetingPolicy, TargetingSetti
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
-const EARLY_PATHS: usize = 96;
-const HORIZON: usize = 600;
-const FIXED_SPEED: i32 = 10;
 const USAGE: &str = "Usage: devtool flex-replay CAPTURE [SAMPLES_PER_PHASE (24)] [DB]\n
   Compare available predicted flex shots and ordinary choices on early/mature recorded decisions.\n
   Reads one capture per map. Disclosed planets, when present, are only used to verify selections.
 
-  The S-curve screen uses opposite 90-degree sweeps about distinct centres.
+  S-curves use opposite 90-degree sweeps about distinct centres and 30-degree bends.
 
   Long Goodbye and Overtake are opportunities on the recorded timeline and fixed roster.
 
   Hit availability and oracle checks do not estimate closed-loop kills per minute.";
-
-fn turns(points: &[Point], planet: &Planet) -> (f64, f64) {
-    let relative = |p: &Point| (f64::from(p.x) - planet.x, f64::from(p.y) - planet.y);
-    let (mut current, mut min, mut max) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut forward, mut backward) = (0.0_f64, 0.0_f64);
-    for pair in points.windows(2) {
-        let ((ax, ay), (bx, by)) = (relative(&pair[0]), relative(&pair[1]));
-        current += (ax * by - ay * bx).atan2(ax * bx + ay * by);
-        forward = forward.max(current - min);
-        backward = backward.max(max - current);
-        min = min.min(current);
-        max = max.max(current);
-    }
-    (forward, backward)
-}
-
-fn s_curve(turns: &[(f64, f64)]) -> bool {
-    turns.iter().enumerate().any(|(i, &(forward, _))| {
-        forward >= FRAC_PI_2
-            && turns
-                .iter()
-                .enumerate()
-                .any(|(j, &(_, backward))| i != j && backward >= FRAC_PI_2)
-    })
-}
-
-fn blocked(start: &Point, target: &Point, planets: &[Planet]) -> bool {
-    let (x, y) = (f64::from(start.x), f64::from(start.y));
-    let (dx, dy) = (f64::from(target.x) - x, f64::from(target.y) - y);
-    let length2 = dx * dx + dy * dy;
-    length2 > 0.0
-        && planets.iter().any(|p| {
-            let t = (((p.x - x) * dx + (p.y - y) * dy) / length2).clamp(0.0, 1.0);
-            (x + t * dx - p.x).hypot(y + t * dy - p.y) <= p.radius
-        })
-}
 
 #[derive(Clone, Copy)]
 struct Hit {
@@ -79,14 +43,13 @@ struct Tally {
     flight_ticks: usize,
 }
 
-const RULES: [&str; 11] = [
+const RULES: [&str; 10] = [
     "ordinary",
     "orbit_only",
     "one_in_flight",
     "orbit_and_one_in_flight",
     "blocked_loop",
     "s_curve",
-    "double_orbit",
     "fixed_speed_10",
     "long_goodbye",
     "half_orbit",
@@ -306,6 +269,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     .map(|p| turns(&path.points, p))
                     .collect();
                 let conditions = qualification(
+                    &path.points,
                     &angles,
                     &belief.map,
                     &launch,
@@ -370,6 +334,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                             || j == 2
                             || (j <= 3 && (phase == "early" || belief.map.planets.is_empty()))
                             || qualification(
+                                &path.points,
                                 &angles,
                                 truth,
                                 &launch,
@@ -408,6 +373,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
 
 #[allow(clippy::too_many_arguments)]
 fn qualification(
+    points: &[Point],
     angles: &[(f64, f64)],
     map: &PlanetMap,
     launch: &Point,
@@ -431,8 +397,7 @@ fn qualification(
         false,
         orbit,
         orbit && blocked(launch, &state.player_positions()[&hit.victim], &map.planets),
-        s_curve(angles),
-        max_turn >= 4.0 * PI,
+        s_curve(points, angles),
         hit.velocity == FIXED_SPEED,
         goodbye,
         max_turn >= PI,
@@ -442,6 +407,7 @@ fn qualification(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use einsteinbot::protocol::Planet;
     use std::f64::consts::TAU;
 
     #[test]
@@ -471,8 +437,21 @@ mod tests {
     }
 
     #[test]
-    fn opposite_bends_must_belong_to_distinct_planets() {
-        assert!(!s_curve(&[(2.0, 2.0)]));
-        assert!(s_curve(&[(2.0, 0.0), (0.0, 2.0)]));
+    fn s_curve_requires_two_planets_and_opposite_heading_changes() {
+        let path = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 2.0, y: 1.0 },
+            Point { x: 3.0, y: 1.0 },
+        ];
+        let bearings = [(2.0, 0.0), (0.0, 2.0)];
+        assert!(!s_curve(&path, &[(2.0, 2.0)]));
+        assert!(s_curve(&path, &bearings));
+        let straight = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 2.0, y: 0.0 },
+        ];
+        assert!(!s_curve(&straight, &bearings));
     }
 }

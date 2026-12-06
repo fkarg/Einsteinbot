@@ -57,6 +57,7 @@ struct CliOptions {
     carry_planets: Option<bool>,
     tui: Option<bool>,
     targeting_settings: Option<PathBuf>,
+    flex: crate::flex::FlexRules,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -215,7 +216,7 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         return Err("planets must be between 1 and 64 (the server's range)".to_owned());
     }
 
-    let targeting_settings = match cli
+    let mut targeting_settings = match cli
         .targeting_settings
         .or(env.targeting_settings)
         .or(file.targeting_settings)
@@ -233,6 +234,11 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         }
         None => TargetingSettings::default(),
     };
+
+    if cli.flex.single_projectile && cli.flex.overtake {
+        return Err("--flex-overtake needs two projectiles in flight and conflicts with --flex-single-projectile or --flex".into());
+    }
+    targeting_settings.flex = cli.flex;
 
     Ok(AppConfig {
         host,
@@ -335,6 +341,18 @@ where
             "--no-oracle-map" => options.oracle_map_for_policy = Some(false),
             "--precompute-targets" => options.precompute_targets = Some(true),
             "--no-precompute-targets" => options.precompute_targets = Some(false),
+            "--flex" => {
+                options.flex.orbit = true;
+                options.flex.single_projectile = true;
+            }
+            "--flex-orbit" => options.flex.orbit = true,
+            "--flex-half-orbit" => options.flex.half_orbit = true,
+            "--flex-single-projectile" => options.flex.single_projectile = true,
+            "--flex-blocked-loop" => options.flex.blocked_loop = true,
+            "--flex-s-curve" => options.flex.s_curve = true,
+            "--flex-fixed-speed" => options.flex.fixed_speed = true,
+            "--flex-overtake" => options.flex.overtake = true,
+            "--flex-long-goodbye" => options.flex.long_goodbye = true,
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
             "--planets" => options.planets = Some(value(&mut args, &arg)?),
             "--learn-planets" => options.learn_planets = Some(true),
@@ -392,7 +410,8 @@ fn print_help() {
 }
 
 fn help_text() -> &'static str {
-    "Usage: einsteinbot [OPTIONS]\n\
+    concat!(
+        "Usage: einsteinbot [OPTIONS]\n\
      \n\
      Options:\n\
        --config PATH      Read TOML configuration\n\
@@ -418,7 +437,28 @@ fn help_text() -> &'static str {
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n"
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n",
+        r#"
+Flex rules (off by default)
+  --flex                   Combine --flex-orbit and --flex-single-projectile.
+  --flex-orbit             Require a predicted hit after a 360° turn around one planet.
+  --flex-half-orbit        Require a predicted hit after a 180° turn around one planet.
+  --flex-single-projectile Wait until the previous deliberate shot ends. Debris is exempt.
+  --flex-blocked-loop      Require a full loop and a planet blocking the direct line to the target.
+  --flex-s-curve           Require opposite 90° sweeps around two planets and at least 30° of
+                           heading change in each direction.
+  --flex-fixed-speed       Use launch speed 10 for the whole match.
+  --flex-overtake          Start with a shot expected to fly at least one second. Then aim
+                           to hit a different opponent before that shot lands. Conflicts
+                           with --flex and --flex-single-projectile.
+  --flex-long-goodbye      Require a full-loop hit predicted to land after an incoming shot
+                           kills us, with our shot already in flight.
+
+  Shape rules allow ordinary aim until 96 fitted paths on each map. An explicit
+  oracle map is ready immediately. Individual flags combine as requirements.
+  Flex rules apply to targeting. Shape, timing and fixed-speed rules use full search.
+"#
+    )
 }
 
 #[cfg(test)]
@@ -459,6 +499,28 @@ mod tests {
                 .any(|name| name.to_ascii_lowercase().contains("newton"))
         );
         assert!(SCIENTIST_NAMES.contains(&random_scientist_name().as_str()));
+    }
+
+    #[test]
+    fn flex_switches_compose_and_help_omits_double_orbits() {
+        let config = load_args(
+            ["--flex", "--flex-fixed-speed", "--flex-s-curve"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        let flex = config.targeting_settings.flex;
+        assert!(flex.orbit && flex.single_projectile && flex.fixed_speed && flex.s_curve);
+        assert!(
+            load_args(
+                ["--flex-single-projectile", "--flex-overtake"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(!help_text().contains("--flex-double"));
     }
 
     #[test]

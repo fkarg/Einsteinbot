@@ -15,6 +15,7 @@ pub mod map_change;
 
 pub mod field_score;
 pub mod firing;
+pub mod flex;
 pub mod game_stats;
 pub mod in_flight;
 pub mod players;

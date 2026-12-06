@@ -118,6 +118,29 @@ For example, `record = false`, `EINSTEINBOT_RECORD=false` or `--no-record` all d
 
 During the first 12 completed paths in each map, a strong exact planet fit can skip its backup fits, and each accepted planet birth ends the current search slice for earlier publication. The estimator uses the existing evidence check and needs no model file. [M4 replay results](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
 
+### Flex mode
+
+`--flex` combines Orbit Only and one deliberate projectile at a time. Try its
+components separately with `--flex-orbit` and `--flex-single-projectile`. Debris
+does not count toward the cap. A full orbit is a signed 360° turn around one
+planet before the predicted player impact.
+
+The other switches are `--flex-half-orbit`, `--flex-blocked-loop`,
+`--flex-s-curve`, `--flex-fixed-speed`, `--flex-overtake`, and
+`--flex-long-goodbye`. Run `einsteinbot --help` for their eligibility rules.
+Individual switches combine as requirements. Overtake needs simultaneous
+projectiles and cannot combine with the cap. The S-curve flag checks opposite
+90° sweeps around distinct planets and at least 30° of heading change in each
+direction. Long Goodbye uses predicted incoming
+hits, with the expected death between launch and impact.
+
+Shape restrictions start after 96 fitted paths on each map, or immediately
+with an explicit disclosed oracle map. Single-projectile and fixed-speed
+limits also apply in the opening. The client uses full targeting search when
+a rule requires shot shape, timing, or fixed speed. The flags are set at
+launch. The [replay results](brainstorms/2026-11-13-newtonwars-bot.md#flex-mode-replay-screen)
+give a first estimate of how restrictive each rule is.
+
 ## Planet count
 
 NewtonWars generates `planets` planets per map (server option, 1-64, default 24) and never sends the number.

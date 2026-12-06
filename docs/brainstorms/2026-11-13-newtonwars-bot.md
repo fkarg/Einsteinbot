@@ -1926,3 +1926,16 @@ Any future live policy should be timed separately with the policy disabled
 and its shot choices checked against the baseline. One-projectile limits can
 be enforced at the send boundary. Loop eligibility belongs in the candidate
 search, with the current rule and the final wire angle checked before firing.
+
+The live flags are available in `einsteinbot --help`. Double Orbit was dropped.
+The live S-curve rule additionally requires a 30° heading change in both
+directions, ruling out straight shots between two centres. A repeat on capture
+187 verified that stronger rule on 31 of 48 mature decisions.
+
+An optimized `devtool aim-pilot` comparison of the shared targeting engine before
+and after live integration used seeds 7001–7003, 12 placements each, a speed cap
+of 30, and two runs per seed with alternating build order. The selected shots
+matched on all 72 decisions with every flex flag off. The paired median change
+in search time was +0.20 ms. The two build medians were 113.92 ms before and
+110.54 ms after. This is a fixed-roster search sample, with no socket or estimator
+CPU in the measured interval.
