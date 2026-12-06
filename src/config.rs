@@ -235,9 +235,6 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
         None => TargetingSettings::default(),
     };
 
-    if cli.flex.single_projectile && cli.flex.overtake {
-        return Err("--flex-overtake needs two projectiles in flight and conflicts with --flex-single-projectile or --flex".into());
-    }
     targeting_settings.flex = cli.flex;
 
     Ok(AppConfig {
@@ -341,10 +338,7 @@ where
             "--no-oracle-map" => options.oracle_map_for_policy = Some(false),
             "--precompute-targets" => options.precompute_targets = Some(true),
             "--no-precompute-targets" => options.precompute_targets = Some(false),
-            "--flex" => {
-                options.flex.orbit = true;
-                options.flex.single_projectile = true;
-            }
+            "--flex" => options.flex = crate::flex::FlexRules::ALL,
             "--flex-orbit" => options.flex.orbit = true,
             "--flex-half-orbit" => options.flex.half_orbit = true,
             "--flex-single-projectile" => options.flex.single_projectile = true,
@@ -440,17 +434,18 @@ fn help_text() -> &'static str {
      Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n",
         r#"
 Flex rules (off by default)
-  --flex                   Combine --flex-orbit and --flex-single-projectile.
+  --flex                   Enable every flex rule listed below.
   --flex-orbit             Require a predicted hit after a 360° turn around one planet.
   --flex-half-orbit        Require a predicted hit after a 180° turn around one planet.
   --flex-single-projectile Wait until the previous deliberate shot ends. Debris is exempt.
+                           With Overtake, allow its qualifying second shot only.
   --flex-blocked-loop      Require a full loop and a planet blocking the direct line to the target.
   --flex-s-curve           Require opposite 90° sweeps around two planets and at least 30° of
                            heading change in each direction.
   --flex-fixed-speed       Use launch speed 10 for the whole match.
   --flex-overtake          Start with a shot expected to fly at least one second. Then aim
-                           to hit a different opponent before that shot lands. Conflicts
-                           with --flex and --flex-single-projectile.
+                           to hit a different opponent before that shot lands. The pair
+                           may have at most two deliberate shots in flight.
   --flex-long-goodbye      Require a full-loop hit predicted to land after an incoming shot
                            kills us, with our shot already in flight.
 
@@ -502,24 +497,38 @@ mod tests {
     }
 
     #[test]
-    fn flex_switches_compose_and_help_omits_double_orbits() {
-        let config = load_args(
-            ["--flex", "--flex-fixed-speed", "--flex-s-curve"]
-                .into_iter()
-                .map(str::to_owned),
-        )
-        .unwrap()
-        .unwrap();
-        let flex = config.targeting_settings.flex;
-        assert!(flex.orbit && flex.single_projectile && flex.fixed_speed && flex.s_curve);
+    fn flex_enables_every_rule_and_individual_flags_still_compose() {
+        let flags = [
+            "--flex-orbit",
+            "--flex-half-orbit",
+            "--flex-single-projectile",
+            "--flex-blocked-loop",
+            "--flex-s-curve",
+            "--flex-fixed-speed",
+            "--flex-overtake",
+            "--flex-long-goodbye",
+        ];
+        let rules = |args: &[&str]| {
+            load_args(args.iter().map(|arg| (*arg).to_owned()))
+                .unwrap()
+                .unwrap()
+                .targeting_settings
+                .flex
+        };
+        let all = rules(&["--flex"]);
         assert!(
-            load_args(
-                ["--flex-single-projectile", "--flex-overtake"]
-                    .into_iter()
-                    .map(str::to_owned)
-            )
-            .is_err()
+            all.orbit
+                && all.half_orbit
+                && all.single_projectile
+                && all.blocked_loop
+                && all.s_curve
+                && all.fixed_speed
+                && all.overtake
+                && all.long_goodbye
         );
+        assert_eq!(all, rules(&flags));
+        let pair = rules(&["--flex-single-projectile", "--flex-overtake"]);
+        assert!(pair.single_projectile && pair.overtake && !pair.orbit);
         assert!(!help_text().contains("--flex-double"));
     }
 

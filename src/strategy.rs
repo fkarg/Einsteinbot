@@ -696,10 +696,15 @@ impl BotState {
             .is_some_and(MapBelief::flex_geometry_ready)
     }
 
-    fn deliberate_own_projectile_count(&self) -> usize {
-        self.own_projectiles()
-            .filter(|shot| !crate::players::is_debris(shot.angle_degrees, shot.velocity))
-            .count()
+    pub(crate) fn flex_projectile_limit_reached(&self, rules: FlexRules) -> bool {
+        if rules.overtake {
+            self.own_projectiles()
+                .filter(|shot| !crate::players::is_debris(shot.angle_degrees, shot.velocity))
+                .nth(1)
+                .is_some()
+        } else {
+            rules.single_projectile && self.has_deliberate_own_projectile()
+        }
     }
 
     fn own_projectiles(&self) -> impl Iterator<Item = &InFlightShot> {
@@ -1190,7 +1195,7 @@ impl TargetingPolicy {
         }
 
         let rules = self.settings.flex;
-        if rules.single_projectile && state.has_deliberate_own_projectile() {
+        if state.flex_projectile_limit_reached(rules) {
             return decision.waiting(WaitReason::FlexRestriction);
         }
         let max_velocity = energy.floor().min(50.0) as i32;
@@ -1203,15 +1208,7 @@ impl TargetingPolicy {
             return decision.waiting(WaitReason::LowEnergy);
         }
         let geometry = rules.uses_geometry() && state.flex_geometry_ready();
-        let overtake_progress = if rules.overtake {
-            state.deliberate_own_projectile_count()
-        } else {
-            0
-        };
-        if overtake_progress >= 2 {
-            return decision.waiting(WaitReason::FlexRestriction);
-        }
-        let overtake_followup = overtake_progress == 1;
+        let overtake_followup = rules.overtake && state.has_deliberate_own_projectile();
         let flex_path = geometry || rules.overtake;
         let empty_map = PlanetMap { planets: vec![] };
         let map = state
@@ -2255,6 +2252,15 @@ mod tests {
             policy.choose(&state, 16.0).unwrap().velocity,
             flex::FIXED_SPEED
         );
+    }
+
+    #[test]
+    fn all_flex_rules_allow_one_followup_but_never_a_third_projectile() {
+        let mut state = straight_line_state(&[(2, 0.0, 100.0)]);
+        begin(&mut state, 1, 180.0, 10.0, 1);
+        assert!(!state.flex_projectile_limit_reached(FlexRules::ALL));
+        begin(&mut state, 1, 170.0, 10.0, 2);
+        assert!(state.flex_projectile_limit_reached(FlexRules::ALL));
     }
 
     fn centring_policy(centre_hits: bool) -> TargetingPolicy {

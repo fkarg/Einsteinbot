@@ -120,16 +120,17 @@ During the first 12 completed paths in each map, a strong exact planet fit can s
 
 ### Flex mode
 
-`--flex` combines Orbit Only and one deliberate projectile at a time. Try its
-components separately with `--flex-orbit` and `--flex-single-projectile`. Debris
-does not count toward the cap. A full orbit is a signed 360° turn around one
-planet before the predicted player impact.
+`--flex` enables every flex rule. Try individual rules with flags such as
+`--flex-orbit` and `--flex-single-projectile`. Debris does not count toward
+the projectile limit. A full orbit is a signed 360° turn around one planet
+before the predicted player impact.
 
 The other switches are `--flex-half-orbit`, `--flex-blocked-loop`,
 `--flex-s-curve`, `--flex-fixed-speed`, `--flex-overtake`, and
 `--flex-long-goodbye`. Run `einsteinbot --help` for their eligibility rules.
-Individual switches combine as requirements. Overtake needs simultaneous
-projectiles and cannot combine with the cap. The S-curve flag checks opposite
+Individual switches combine as requirements. With Overtake enabled, a
+qualifying follow-up may fly alongside the first deliberate projectile.
+The cap then prevents a third shot in flight. The S-curve flag checks opposite
 90° sweeps around distinct planets and at least 30° of heading change in each
 direction. Long Goodbye uses predicted incoming
 hits, with the expected death between launch and impact.

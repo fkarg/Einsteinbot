@@ -979,8 +979,7 @@ fn run_session(
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
                 && bot_state.player_positions().len() > 1;
             if !aim.busy()
-                && (!targeting_settings.flex.single_projectile
-                    || !bot_state.has_deliberate_own_projectile())
+                && !bot_state.flex_projectile_limit_reached(targeting_settings.flex)
                 && !board.active()
                 && !awaiting_own_position
                 && roster_usable
@@ -1464,7 +1463,7 @@ fn send_time_rejection(
         Some("board")
     } else if awaiting_own_position {
         Some("cancelled")
-    } else if flex.single_projectile && state.has_deliberate_own_projectile() {
+    } else if state.flex_projectile_limit_reached(flex) {
         Some("flex_projectile_pending")
     } else if (flex.overtake || (flex.long_goodbye && result.job.state.flex_geometry_ready()))
         && result.job.world_revision != world_revision

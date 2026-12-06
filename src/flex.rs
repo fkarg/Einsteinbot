@@ -19,6 +19,17 @@ pub struct FlexRules {
 }
 
 impl FlexRules {
+    pub const ALL: Self = Self {
+        orbit: true,
+        half_orbit: true,
+        single_projectile: true,
+        blocked_loop: true,
+        s_curve: true,
+        fixed_speed: true,
+        overtake: true,
+        long_goodbye: true,
+    };
+
     pub fn uses_geometry(self) -> bool {
         self.orbit || self.half_orbit || self.blocked_loop || self.s_curve || self.long_goodbye
     }
