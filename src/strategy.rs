@@ -1092,6 +1092,19 @@ struct CandidateCounters {
     thinned_screen: std::sync::atomic::AtomicBool,
 }
 
+impl CandidateCounters {
+    fn measurement(&self) -> CandidateSearchWork {
+        use std::sync::atomic::Ordering::Relaxed;
+        CandidateSearchWork {
+            exact_integrations: self.exact_integrations.load(Relaxed),
+            reused_paths: self.reused_paths.load(Relaxed),
+            screened_controls: self.screened_controls.load(Relaxed),
+            safe_wave_candidates: self.safe_wave_candidates.load(Relaxed),
+            thinned_screen: self.thinned_screen.load(Relaxed),
+        }
+    }
+}
+
 struct CandidateExperiment<'a> {
     routes: &'a [PreparedRoute],
     reuse_paths: bool,
@@ -1161,29 +1174,15 @@ impl TargetingPolicy {
         reuse_paths: bool,
         thin_screen: bool,
     ) -> (Decision, CandidateSearchWork) {
-        use std::sync::atomic::Ordering::Relaxed;
         let experiment = CandidateExperiment {
             routes,
             reuse_paths,
             thin_screen,
             work: CandidateCounters::default(),
         };
-        let choose = || self.choose_candidates(state, energy, None, &|| true, Some(&experiment));
-        let decision = match &self.pool {
-            Some(pool) => pool.install(choose),
-            None => choose(),
-        };
-        let work = experiment.work;
-        (
-            decision,
-            CandidateSearchWork {
-                exact_integrations: work.exact_integrations.load(Relaxed),
-                reused_paths: work.reused_paths.load(Relaxed),
-                screened_controls: work.screened_controls.load(Relaxed),
-                safe_wave_candidates: work.safe_wave_candidates.load(Relaxed),
-                thinned_screen: work.thinned_screen.load(Relaxed),
-            },
-        )
+        let decision =
+            self.choose_with_start(state, energy, None, || true, || {}, Some(&experiment));
+        (decision, experiment.work.measurement())
     }
 
     pub fn decide_while_running(
@@ -1193,6 +1192,32 @@ impl TargetingPolicy {
         running: &std::sync::atomic::AtomicBool,
     ) -> Decision {
         self.decide_on_worker(state, energy, None, running, || {})
+    }
+
+    pub(crate) fn decide_on_worker_with_cached_candidates(
+        &self,
+        state: &BotState,
+        energy: f64,
+        budget: Option<&CommandPlanner>,
+        running: &std::sync::atomic::AtomicBool,
+        on_start: impl FnOnce() + Send,
+        routes: (&[PreparedRoute], bool),
+    ) -> (Decision, CandidateSearchWork) {
+        let experiment = CandidateExperiment {
+            routes: routes.0,
+            reuse_paths: routes.1,
+            thin_screen: false,
+            work: CandidateCounters::default(),
+        };
+        let decision = self.choose_with_start(
+            state,
+            energy,
+            budget,
+            || running.load(std::sync::atomic::Ordering::Relaxed),
+            on_start,
+            Some(&experiment),
+        );
+        (decision, experiment.work.measurement())
     }
 
     pub(crate) fn decide_on_worker(
@@ -1209,6 +1234,7 @@ impl TargetingPolicy {
             budget,
             || running.load(std::sync::atomic::Ordering::Relaxed),
             on_start,
+            None,
         )
     }
 
@@ -1218,7 +1244,7 @@ impl TargetingPolicy {
         energy: f64,
         running: impl Fn() -> bool + Sync,
     ) -> Decision {
-        self.choose_with_start(state, energy, None, running, || {})
+        self.choose_with_start(state, energy, None, running, || {}, None)
     }
 
     fn choose_with_start(
@@ -1228,10 +1254,11 @@ impl TargetingPolicy {
         budget: Option<&CommandPlanner>,
         running: impl Fn() -> bool + Sync,
         on_start: impl FnOnce() + Send,
+        experiment: Option<&CandidateExperiment<'_>>,
     ) -> Decision {
         let choose = || {
             on_start();
-            self.choose_candidates(state, energy, budget, &running, None)
+            self.choose_candidates(state, energy, budget, &running, experiment)
         };
         match &self.pool {
             Some(pool) => pool.install(choose),
@@ -1616,6 +1643,9 @@ impl TargetingPolicy {
                 .filter(|hit| seen.insert((hit.velocity, angle_key(hit.angle_degrees))))
                 .take(12)
             {
+                if !running() {
+                    return decision.waiting(WaitReason::Cancelled);
+                }
                 if let Some(candidate) =
                     evaluate(hint.velocity, hint.angle_degrees).filter(&race_safe)
                 {
@@ -2521,7 +2551,7 @@ mod tests {
         // Seven bytes fit "v NN\n0\n", but cannot carry the original angle.
         assert!(tight.budget().try_spend(505, 0.0, now));
         let choose =
-            |planner| policy.choose_with_start(&state, 16.0, Some(planner), || true, || {});
+            |planner| policy.choose_with_start(&state, 16.0, Some(planner), || true, || {}, None);
         assert_eq!(choose(&full).budget_angles, BudgetAngles::default());
         let decision = choose(&tight);
         assert_eq!(decision.choice, Some(original));
@@ -2570,13 +2600,14 @@ mod tests {
             planner
         };
         let early = with_credit(95);
-        let decision = policy.choose_with_start(&state, 16.0, Some(&early), || true, || {});
+        let decision = policy.choose_with_start(&state, 16.0, Some(&early), || true, || {}, None);
         assert_eq!(decision.budget_angles.tenth.unwrap().angle_degrees, 0.2);
         assert!(decision.budget_angles.whole.is_none());
         assert_eq!(decision.choice_for_budget(&early), Some(original));
 
         let moderate = with_credit(47);
-        let decision = policy.choose_with_start(&state, 16.0, Some(&moderate), || true, || {});
+        let decision =
+            policy.choose_with_start(&state, 16.0, Some(&moderate), || true, || {}, None);
         assert_eq!(
             decision.choice_for_budget(&moderate).unwrap().angle_degrees,
             0.2

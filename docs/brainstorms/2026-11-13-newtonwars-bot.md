@@ -2088,6 +2088,27 @@ Thin preserved the total frozen hit count in each panel. In the stronger lineup 
 
 Claude Sonnet 5.5 added checks for same-physics reuse, unknown outcomes beyond a stored prefix, and the requirement to keep fallback independent of the wave. It also prompted separate reporting of build and foreground latency. OpenCode returned an execution error.
 
+### Paired loopback games with wave candidates
+
+`devtool play-wave` sends the progressive quadtree wave into the ordinary target worker. It keeps the full search, byte-budget angle checks, cancellation, and socket-owner firing checks. An exact route supplies a path only when the launch point and published belief match. Current roster checks still run, and a route on a different belief supplies only a control to simulate again. The ordinary binary is the control. Both release binaries came from `2024787` plus the pilot worker diff, with executable SHA-256 prefixes `36ec920b68f0` and `cd32c49f8dd5e`.
+
+The Jolly pilot runs one 105-second loopback round per game with one ordinary Einsteinbot and two sample opponents. Each rate has eight independent paired seeds, with identical layouts and initial spawns within a pair, a seed-drawn focal seat, and shuffled arm order. Each focal bot has two logical CPUs, and its Einsteinbot opponent has a separate one. Each wave of four pairs uses disjoint CPU blocks. Rate 8 uses seeds 68720–68727 and rate 4 uses seeds 68740–68747. The wave uses the custom shallow quadtree and the 4,896-ray, 144-tick proposal window.
+
+| Energy rate | Kills/min ordinary → supplement | Paired difference (95% t interval) | Deaths/min ordinary → supplement | Points/min ordinary → supplement | Hits/shot ordinary → supplement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 27.4 → 30.3 | +2.86 [−3.68, 9.40] | 4.93 → 6.21 | 28.4 → 33.4 | 0.619 → 0.648 |
+| 8 | 26.1 → 37.1 | +11.1 [3.87, 18.3] | 4.21 → 7.79 | 27.7 → 41.2 | 0.463 → 0.599 |
+
+All 32 games and their focal capture checks completed. The supplement won on kills per minute in five of eight rate-4 pairs and all eight rate-8 pairs. Energy per shot was 8.96 → 9.25 at rate 4 and 11.1 → 11.3 at rate 8. Mean completed flight was 102 → 91.3 ticks and 102 → 87.5, respectively. Phase estimates at rate 8 favored the supplement later, with −1.75, +9.0, and +18.5 kills per minute in the first three 30-second windows. These comparisons are exploratory.
+
+Focal CPU time was 123 → 135 s per game at rate 4 and 133 → 142 s at rate 8. Pooled worker search duration was 90/207 → 94/222 ms at median/p95 at rate 4, and 113/263 → 76/282 ms at rate 8. The match schedule drove Jolly's load to 34 on 32 logical CPUs. Energy-limited shots had similar measured lateness. Median/p95 send-to-observed-launch latency was 21.44/46.65 → 16.59/44.95 ms at rate 4 and 18.64/57.41 → 16.89/56.88 ms at rate 8. Those launch spans cover the period after the command write. The ordinary and supplement arms discarded 183/2,151 and 283/2,244 aims at rate 4, and 299/1,989 and 431/2,149 at rate 8, mostly after victim or roster changes. There were no byte-budget hit deferrals in either panel.
+
+At rate 8, 2,032 of 2,149 recorded aim decisions and discards received nonempty wave batches. The batch supplied at least one safe candidate on 731 aims and avoided at least one exact integration on 284. Of the 1,610 non-discarded aim decisions with a batch, 299 had the same belief. Of the 435 that found a safe wave candidate, 340 used controls from a different belief. Among recorded decisions with a nonempty batch aged 300 ms or more, 203 of 914 still supplied a safe candidate and 16 reused an exact path. Ready batches were 349/1,034 ms old at median/p95. Published checkpoints consumed by aims took 83/156 ms at median/p95 from worker start, and 136 aims received a nonempty partial checkpoint. These are capture rows, including repeated use of a checkpoint. The pilot also ran the legacy flight-path refresh worker, whose results only serve the older prepared-selection path.
+
+For promotion, move the measured quadtree producer into the client library and schedule the wave within the existing worker budget. Drop unused flight-path refresh and keep ordinary aim immediate when the wave is absent or outdated. Store and check exact paths against the life, map and belief publication and recheck controls against the dispatch roster. Keep the existing firing-owner guards. Repeat with fresh seeds and stronger opponents, with the intended live CPU allocation and end-to-end aim timing. Rate 4 still admits a practically meaningful strength regression in this sample. The faster games justify taking the supplement to that confirmation stage.
+
+Claude Sonnet 5.5 added the worker-origin test and the live checks for the control path, telemetry, cache reuse and latency. It flagged several possible problems from the diff alone. The local code checks route origin before either proposing the control or reusing its path, both arms use the ordinary worker, and the supplement counters were present in Jolly captures even with prepared selection disabled. A cold pilot aim is distinguishable by its route-search state. OpenCode model discovery failed. Raw captures, analysis and build hashes are in `jolly:/tmp/einstein-wave-supplement.KDSKrL`.
+
 ### Flex-mode replay screen
 
 ```sh

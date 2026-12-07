@@ -22,9 +22,9 @@ use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChang
 use crate::protocol::{ClientCommand, EventParser, Point, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, HIT_RESERVE, Priority, TIGHT_LEVEL};
 use crate::strategy::{
-    BotState, Decision, EnergyOutlook, HistoryPrefix, MapBelief, PreparedRoute, ShotChoice,
-    ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming, VerifiedRoutes, WaitReason,
-    live_compute_workers,
+    BotState, CandidateSearchWork, Decision, EnergyOutlook, HistoryPrefix, MapBelief,
+    PreparedRoute, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming,
+    VerifiedRoutes, WaitReason, live_compute_workers,
 };
 use crate::tui;
 use std::collections::BTreeSet;
@@ -1042,6 +1042,8 @@ fn run_session(
                     };
                     RouteInput {
                         state,
+                        supplement: route_pool
+                            .is_some_and(|pool| pool.experimental_samples.is_some()),
                         refresh_pending: search.pending(),
                         hints: batch
                             .filter(|_| !full_search_only)
@@ -1227,6 +1229,7 @@ struct TargetJob {
 
 struct RouteInput {
     state: &'static str,
+    supplement: bool,
     refresh_pending: bool,
     hints: Option<Arc<[PreparedRoute]>>,
     flight_paths: Option<Arc<FlightPaths>>,
@@ -1241,6 +1244,7 @@ struct TargetResult {
     job: TargetJob,
     outcome: Decision,
     verified: Option<VerifiedRoutes>,
+    cached_candidates: Option<CandidateSearchWork>,
     route_verification_us: Option<u128>,
     verification_stages: Option<VerificationTiming>,
     energy_to_verification_ready_us: Option<u128>,
@@ -1272,6 +1276,9 @@ impl TargetResult {
         });
         if let Some(rows) = routes.wave_rows {
             diagnostic["wave_rows"] = serde_json::json!(rows);
+        }
+        if let Some(work) = self.cached_candidates {
+            diagnostic["cached_candidates"] = serde_json::json!(work);
         }
         Some(diagnostic)
     }
@@ -1306,6 +1313,7 @@ impl TargetWorker {
                     let mut queue_delay = Duration::ZERO;
                     let mut route_verification_us = None;
                     let mut verification_stages = None;
+                    let mut cached_candidates = None;
                     let flight_paths = job
                         .route_input
                         .as_mut()
@@ -1314,7 +1322,8 @@ impl TargetWorker {
                         .route_input
                         .as_ref()
                         .filter(|routes| {
-                            routes.hints.as_ref().is_some_and(|hints| !hints.is_empty())
+                            !routes.supplement
+                                && routes.hints.as_ref().is_some_and(|hints| !hints.is_empty())
                                 && running.load(Ordering::Relaxed)
                         })
                         .and_then(|routes| {
@@ -1347,18 +1356,43 @@ impl TargetWorker {
                             &policy
                         };
                         let queued_for_pool_at = Instant::now();
-                        policy.decide_on_worker(
-                            &job.state,
-                            job.energy,
-                            job.budget_preview.as_ref(),
-                            &running,
-                            || {
-                                queue_delay = job.dispatched_at.elapsed();
-                                if let Some(boost) = &boost {
-                                    boost.record_aim_queue_delay(queued_for_pool_at.elapsed());
-                                }
-                            },
-                        )
+                        let on_start = || {
+                            queue_delay = job.dispatched_at.elapsed();
+                            if let Some(boost) = &boost {
+                                boost.record_aim_queue_delay(queued_for_pool_at.elapsed());
+                            }
+                        };
+                        let supplement = job
+                            .route_input
+                            .as_ref()
+                            .filter(|routes| routes.supplement)
+                            .and_then(|routes| {
+                                let hints =
+                                    routes.hints.as_deref().filter(|hints| !hints.is_empty())?;
+                                let same_belief = routes.belief_version.is_some()
+                                    && routes.belief_version == job.progress.belief_version;
+                                Some((hints, same_belief))
+                            });
+                        if let Some(routes) = supplement {
+                            let (outcome, work) = policy.decide_on_worker_with_cached_candidates(
+                                &job.state,
+                                job.energy,
+                                job.budget_preview.as_ref(),
+                                &running,
+                                on_start,
+                                routes,
+                            );
+                            cached_candidates = Some(work);
+                            outcome
+                        } else {
+                            policy.decide_on_worker(
+                                &job.state,
+                                job.energy,
+                                job.budget_preview.as_ref(),
+                                &running,
+                                on_start,
+                            )
+                        }
                     };
                     let search_duration_ms = started.elapsed().as_millis();
                     if completed
@@ -1366,6 +1400,7 @@ impl TargetWorker {
                             job,
                             outcome,
                             verified,
+                            cached_candidates,
                             route_verification_us,
                             verification_stages,
                             energy_to_verification_ready_us,
@@ -1967,6 +2002,77 @@ fn read_prompt(reader: &mut impl Read) -> ClientResult<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn wave_batches_supplement_the_worker_and_reuse_only_matching_physics() {
+        let settings = TargetingSettings::default();
+        let policy = TargetingPolicy::new(settings);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let hints: Arc<[PreparedRoute]> = policy.prepare_route_controls(&state, [(2, 8, 0)]).into();
+        assert_eq!(hints.len(), 1);
+        let (_wake, notify) = TargetWake::pair().unwrap();
+        let mut worker = TargetWorker::spawn(policy, settings, None, notify).unwrap();
+        let mut choices = Vec::new();
+        for (belief_version, moved) in [(Some(2), false), (Some(1), false), (Some(1), true)] {
+            let now = Instant::now();
+            if moved {
+                state.set_player_position(1, Point { x: 90.0, y: 100.0 });
+            }
+            worker
+                .start(TargetJob {
+                    budget_preview: None,
+                    state: state.clone(),
+                    history: state.history_prefix(),
+                    dispatched_at: now,
+                    requested_at: now,
+                    world_revision: 0,
+                    route_input: Some(RouteInput {
+                        state: "ready",
+                        supplement: true,
+                        refresh_pending: false,
+                        hints: Some(Arc::clone(&hints)),
+                        flight_paths: None,
+                        belief_version,
+                        age_ms: Some(0),
+                        search_us: None,
+                        wave_rows: Some(4),
+                        ready_before_energy: Some(true),
+                    }),
+                    belief: None,
+                    report: None,
+                    progress: MapProgress {
+                        belief_version: Some(1),
+                        ..MapProgress::default()
+                    },
+                    energy: 8.0,
+                    outlook: None,
+                    trigger: Trigger::Start,
+                    map_source: "online",
+                    capture_id: None,
+                })
+                .unwrap();
+            let result = worker.results.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.active.take();
+            assert!(result.verified.is_none());
+            let work = result.cached_candidates.unwrap();
+            assert_eq!(work.safe_wave_candidates, usize::from(!moved));
+            assert_eq!(work.reused_paths > 0, belief_version == Some(1) && !moved);
+            let choice = result.outcome.choice.unwrap();
+            assert_eq!(choice.predicted_victim, Some(2));
+            if moved {
+                assert_eq!(
+                    Some(choice),
+                    TargetingPolicy::new(settings).decide(&state, 8.0).choice
+                );
+            } else {
+                choices.push(choice);
+            }
+        }
+        assert_eq!(choices[0], choices[1]);
+    }
 
     #[test]
     fn commands_reach_the_socket_while_the_capture_writer_is_blocked() {
