@@ -1,20 +1,11 @@
 use super::fmm::{Field, Fmm};
 use super::grid::Grid;
-use super::point;
-use super::progressive::{CHECKPOINTS, LIVE_DENSITY};
-use super::quadtree::Quadtree;
-use super::rays::{Density, Wave};
-use super::spawn::SpawnCells;
 use einsteinbot::client::RoutePreparation;
 use einsteinbot::map::PlanetMap;
 use einsteinbot::simulation::WorldParameters;
-use einsteinbot::strategy::{
-    BotState, MapBelief, PreparedRoute, TargetingPolicy, TargetingSettings,
-};
-use std::collections::BTreeSet;
+pub(crate) use einsteinbot::wave::prepare_with_samples;
+use einsteinbot::wave::{LIVE_SAMPLES, prepare_with_backend};
 use std::time::Instant;
-
-const LIVE_SAMPLES: usize = 145;
 
 pub(crate) fn play(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut client_args = Vec::new();
@@ -37,7 +28,7 @@ pub(crate) fn play(mut args: impl Iterator<Item = String>) -> Result<(), String>
             return Err("select at most one wave grid backend".into());
         }
     }
-    let Some(mut config) = einsteinbot::config::load_args(client_args.into_iter())? else {
+    let Some(config) = einsteinbot::config::load_args(client_args.into_iter())? else {
         return Ok(());
     };
     if !config.targeting
@@ -50,9 +41,15 @@ pub(crate) fn play(mut args: impl Iterator<Item = String>) -> Result<(), String>
             "wave pilot requires ordinary online targeting with residual correction".into(),
         );
     }
-    config.precompute_targets = true;
-    let producer = RoutePreparation::new(LIVE_SAMPLES, move |settings, state, publish| {
-        prepare_wave(settings, state, LIVE_SAMPLES, &mut backend, publish)
+    let producer = RoutePreparation::new(move |settings, state, publish| {
+        let backend = backend.as_mut();
+        prepare_with_backend(
+            settings,
+            state,
+            LIVE_SAMPLES,
+            move |map, world| backend?.get(map, world).map(|grid| move |p| grid.sample(p)),
+            publish,
+        )
     });
     einsteinbot::client::run_with_route_preparation(&config, Some(producer))
         .map_err(|error| error.to_string())
@@ -98,105 +95,13 @@ impl GridCache {
     }
 }
 
-pub(crate) fn prepare_with_samples(
-    settings: TargetingSettings,
-    state: &BotState,
-    samples: usize,
-    publish: &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
-) -> (Vec<PreparedRoute>, Option<usize>) {
-    prepare_wave(settings, state, samples, &mut None, publish)
-}
-
-fn prepare_wave(
-    settings: TargetingSettings,
-    state: &BotState,
-    samples: usize,
-    backend: &mut Option<GridCache>,
-    publish: &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
-) -> (Vec<PreparedRoute>, Option<usize>) {
-    let Some((own, origin)) = state
-        .own_id()
-        .and_then(|own| Some((own, state.player_positions().get(&own)?)))
-    else {
-        return (Vec::new(), None);
-    };
-    let flat;
-    let belief = if let Some(belief) = state.map_belief() {
-        belief
-    } else {
-        flat = MapBelief::new(
-            PlanetMap {
-                planets: Vec::new(),
-            },
-            None,
-        );
-        &flat
-    };
-    let world = WorldParameters::default();
-    let players: Vec<_> = state
-        .player_positions()
-        .iter()
-        .map(|(&id, p)| (id, point(p)))
-        .collect();
-    let mask = SpawnCells::build(
-        &belief.map,
-        world,
-        point(origin),
-        players.iter().filter(|(id, _)| *id != own).map(|&(_, p)| p),
-    );
-    let mut tree = Quadtree::new(&belief.map, world);
-    let mut wave = Wave::empty(origin.clone(), LIVE_DENSITY.angles);
-    let policy = TargetingPolicy::new(settings).with_prepared_route_samples(samples);
-    let mut checked = BTreeSet::new();
-    let mut routes = Vec::new();
-    let mut start = 0;
-    let mut grid: Option<&Grid> = None;
-    for end in CHECKPOINTS {
-        let density = Density {
-            speeds: &LIVE_DENSITY.speeds[start..end],
-            ..LIVE_DENSITY
-        };
-        let rays = Wave::trace(
-            own,
-            origin,
-            belief,
-            world,
-            density,
-            samples,
-            &mut |p| match grid {
-                Some(grid) => grid.sample(p),
-                None => tree.sample(p),
-            },
-        );
-        wave.append(rays, Some(&mask));
-        // Retain a shortlist at low energy even if faster rays crowd the full-cap list.
-        let controls = [12.0, 24.0, 50.0]
-            .into_iter()
-            .flat_map(|energy| wave.shortlist(energy, &players, own))
-            .filter(|&control| checked.insert(control));
-        routes.extend(policy.prepare_route_controls(state, controls));
-        if end == LIVE_DENSITY.speeds.len() {
-            return (routes, Some(end));
-        }
-        if !publish(routes.clone(), end) {
-            return (Vec::new(), None);
-        }
-        if start == 0 {
-            // Publish early routes before a native grid build can consume a tick.
-            grid = backend
-                .as_mut()
-                .and_then(|cache| cache.get(&belief.map, world));
-        }
-        start = end;
-    }
-    unreachable!("last checkpoint uses the full launch grid")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use einsteinbot::map::Vec2;
     use einsteinbot::protocol::{Planet, Point, ServerEvent};
+    use einsteinbot::strategy::{BotState, TargetingPolicy, TargetingSettings};
+    use std::cell::Cell;
 
     #[test]
     fn first_wave_checkpoint_can_offer_a_long_shot_before_the_first_fit() {
@@ -206,17 +111,12 @@ mod tests {
         state.set_player_position(1, Point { x: 100.0, y: 100.0 });
         state.set_player_position(2, Point { x: 600.0, y: 100.0 });
         let mut first = None;
-        let (_, rows) = prepare_wave(
-            settings,
-            &state,
-            LIVE_SAMPLES,
-            &mut None,
-            &mut |routes, rows| {
+        let (_, rows) =
+            prepare_with_samples(settings, &state, LIVE_SAMPLES, &mut |routes, rows| {
                 assert_eq!(rows, 4);
                 first = Some(routes);
                 false
-            },
-        );
+            });
         assert!(
             rows.is_none(),
             "stop after the first checkpoint was observed"
@@ -246,5 +146,34 @@ mod tests {
         assert!(cache.get(&map, world).unwrap().sample(probe).is_some());
         map.planets[0].radius = 50.0;
         assert!(cache.get(&map, world).unwrap().sample(probe).is_none());
+    }
+
+    #[test]
+    fn alternate_field_starts_after_the_first_checkpoint() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        let checkpoint = Cell::new(0);
+        let sampled = Cell::new(false);
+        let (_, final_rows) = prepare_with_backend(
+            TargetingSettings::default(),
+            &state,
+            LIVE_SAMPLES,
+            |_, _| {
+                assert_eq!(checkpoint.get(), 4);
+                Some(|_| {
+                    sampled.set(true);
+                    Some(Vec2::new(0.0, 0.0))
+                })
+            },
+            &mut |_, rows| {
+                assert_eq!(sampled.get(), rows > 4);
+                checkpoint.set(rows);
+                rows == 4
+            },
+        );
+        assert_eq!(checkpoint.get(), 8);
+        assert_eq!(final_rows, None);
     }
 }

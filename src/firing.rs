@@ -424,6 +424,10 @@ pub struct ShotRecord {
     /// Fire step minus planned first affordable step.
     pub lateness_ticks: Option<i64>,
     pub sent_to_fire_ms: Option<f64>,
+    /// From the search request for this control to the matching ShotBegin receipt.
+    pub aim_request_to_fire_ms: Option<f64>,
+    /// From the most recent energy reply at send time to the matching ShotBegin receipt.
+    pub energy_reply_to_fire_ms: Option<f64>,
     /// The armed shot went stale before it fired (and was not replaced).
     pub stale: bool,
 }
@@ -456,6 +460,8 @@ struct Armed {
     plan: FirePlan,
     angle_degrees: f64,
     sent_at: Instant,
+    aim_requested_at: Instant,
+    energy_received_at: Option<Instant>,
     stale: bool,
 }
 
@@ -786,11 +792,19 @@ impl<T> FiringController<T> {
         Some((held, plan))
     }
 
-    pub fn sent(&mut self, now: Instant, plan: FirePlan, angle_degrees: f64) {
+    pub fn sent(
+        &mut self,
+        now: Instant,
+        plan: FirePlan,
+        angle_degrees: f64,
+        aim_requested_at: Instant,
+    ) {
         self.phase = Phase::Armed(Armed {
             plan,
             angle_degrees,
             sent_at: now,
+            aim_requested_at,
+            energy_received_at: self.last_reply.map(|reply| reply.at),
             stale: false,
         });
         self.rescore = None;
@@ -999,6 +1013,10 @@ impl<T> FiringController<T> {
             plan: armed.map(|armed| armed.plan),
             lateness_ticks: lateness,
             sent_to_fire_ms: armed.map(|armed| signed_ms(now, armed.sent_at)),
+            aim_request_to_fire_ms: armed.map(|armed| signed_ms(now, armed.aim_requested_at)),
+            energy_reply_to_fire_ms: armed
+                .and_then(|armed| armed.energy_received_at)
+                .map(|at| signed_ms(now, at)),
             stale: armed.is_some_and(|armed| armed.stale),
         }
     }
@@ -1446,7 +1464,7 @@ mod tests {
         );
         let sent_at = firing.held_send_at(now).unwrap();
         let (_, plan) = firing.take_due(sent_at).unwrap();
-        firing.sent(sent_at, plan, 10.0);
+        firing.sent(sent_at, plan, 10.0, now);
         firing.roster_changed(sent_at);
         firing.search_started();
         let SearchAction::Replace(_, replacement) = firing.search_finished(
@@ -1460,13 +1478,33 @@ mod tests {
         ) else {
             panic!("an affordable re-aim replaces the stale shot");
         };
-        firing.sent(sent_at, replacement, 20.0);
+        firing.sent(sent_at, replacement, 20.0, sent_at);
         // The original fired before the replacement was read.
         let original = firing.own_shot_begin(at(start, plan.affordable_step), 30.0, 10.0);
         assert!(original.stale);
+        assert_eq!(
+            original.aim_request_to_fire_ms,
+            Some(signed_ms(at(start, plan.affordable_step), now))
+        );
+        assert_eq!(
+            original.energy_reply_to_fire_ms,
+            Some(signed_ms(at(start, plan.affordable_step), at(start, 60)))
+        );
         assert!(firing.armed());
+        firing.energy_reply(at(start, plan.affordable_step + 1), 2.0);
         let later = firing.own_shot_begin(at(start, plan.affordable_step + 460), 30.0, 20.0);
         assert!(!later.stale);
+        assert_eq!(
+            later.aim_request_to_fire_ms,
+            Some(signed_ms(at(start, plan.affordable_step + 460), sent_at))
+        );
+        assert_eq!(
+            later.energy_reply_to_fire_ms,
+            Some(signed_ms(
+                at(start, plan.affordable_step + 460),
+                at(start, 60)
+            ))
+        );
         assert!(!firing.armed());
     }
 
@@ -1518,7 +1556,7 @@ mod tests {
         );
         let sent_at = firing.held_send_at(now).unwrap();
         let (_, plan) = firing.take_due(sent_at).unwrap();
-        firing.sent(sent_at, plan, 10.0);
+        firing.sent(sent_at, plan, 10.0, sent_at);
         firing.roster_changed(sent_at);
         firing.search_started();
         let action = firing.search_finished(
@@ -1630,7 +1668,7 @@ mod tests {
         assert_eq!(plan.affordable_step, affordable);
         assert_eq!(plan.send_step, affordable - 2);
         assert!(plan.energy_limited);
-        firing.sent(send_at, plan, 0.0);
+        firing.sent(send_at, plan, 0.0, send_at);
         // The shot begins on the planned step: lateness 0, and the clock re-anchors there.
         let record =
             firing.own_shot_begin(at(start, affordable) + Duration::from_millis(3), 30.0, 0.0);
@@ -1665,7 +1703,7 @@ mod tests {
         let (_, plan) = firing.take_due(now).unwrap();
         assert!(!plan.energy_limited);
         assert_eq!(plan.affordable_step, 61);
-        firing.sent(now, plan, 0.0);
+        firing.sent(now, plan, 0.0, now);
         let record = firing.own_shot_begin(at(start, 64), 10.0, 0.0);
         assert_eq!(record.lateness_ticks, Some(3));
     }
@@ -1686,7 +1724,7 @@ mod tests {
             },
         );
         let (_, plan) = firing.take_due(firing.held_send_at(now).unwrap()).unwrap();
-        firing.sent(now, plan, 0.0);
+        firing.sent(now, plan, 0.0, now);
         firing.own_death(at(start, 100));
         assert!(!firing.armed());
         assert!(!firing.ledger.exact());
@@ -1813,7 +1851,7 @@ mod tests {
         finish(&mut firing, 2, 30.0);
         let sent_at = firing.held_send_at(now).unwrap();
         let (_, plan) = firing.take_due(sent_at).unwrap();
-        firing.sent(sent_at, plan, 0.0);
+        firing.sent(sent_at, plan, 0.0, sent_at);
         firing.roster_changed(sent_at);
         let request = firing.search_request(sent_at).unwrap();
         assert_eq!(request.trigger, Trigger::Reaim);

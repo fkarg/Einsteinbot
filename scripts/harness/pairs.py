@@ -208,7 +208,7 @@ def run_pair(args, pair, slot):
     rng = random.Random(seed)
     arms = list(args.arm)
     rng.shuffle(arms)  # start order within the pair
-    seat = rng.randrange(4) if args.random_seat else 0  # the focal slot, the same in both games
+    seat = rng.randrange(len(args.opponents) + 1) if args.random_seat else 0  # shared focal slot
     k = args.focal_cores + args.opponent_cores
     results = {}
     threads = []
@@ -249,7 +249,7 @@ def main():
     ap.add_argument("--first-pair", type=int, default=0)
     ap.add_argument("--concurrent", type=int, default=3, help="pairs played at the same time")
     ap.add_argument("--opponents", type=lambda t: t.split(","), default=["sample"] * 3,
-                    help="comma-separated opponent kinds in join order: sample, newton, einstein "
+                    help="three or five comma-separated opponents in join order: sample, newton, einstein "
                          "(default sample,sample,sample)")
     ap.add_argument("--opponent", default="old", help="binary under ROOT/bin for einstein opponents")
     ap.add_argument("--random-seat", action="store_true",
@@ -282,8 +282,10 @@ def main():
         if a not in args.env or not key:
             sys.exit(f"bad --arm-env {spec}")
         args.env[a][key] = value
-    if len(args.opponents) != 3 or not set(args.opponents) <= set(NAMES):
-        sys.exit(f"--opponents needs three of {sorted(NAMES)}")
+    if len(args.opponents) not in (3, 5) or not set(args.opponents) <= set(NAMES):
+        sys.exit(f"--opponents needs three or five from {sorted(NAMES)}")
+    if any(args.opponents.count(kind) > len(names) for kind, names in NAMES.items()):
+        sys.exit("--opponents supports up to three opponents of each kind")
     if 2 * args.concurrent * (args.focal_cores + args.opponent_cores) > len(args.cores):
         sys.exit("not enough --cores for --concurrent pairs")
     if args.opponent_cores == 0 and set(args.opponents) - {"sample"}:

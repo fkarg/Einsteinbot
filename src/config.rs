@@ -18,7 +18,8 @@ pub struct AppConfig {
     pub dummy: bool,
     pub targeting: bool,
     pub oracle_map_for_policy: bool,
-    pub precompute_targets: bool,
+    /// An explicit opt-in to legacy Newton preparation or an opt-out of target precompute.
+    pub precompute_targets: Option<bool>,
     pub clients: usize,
     pub db_path: PathBuf,
     /// The known total planet count of the server's maps (its `planets` setting, 1-64), used as
@@ -270,11 +271,11 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
             file.oracle_map_for_policy.unwrap_or(false)
         },
         precompute_targets: if let Some(value) = cli.precompute_targets {
-            value
+            Some(value)
         } else if let Some(value) = env.precompute_targets {
-            parse_bool(&value, "EINSTEINBOT_PRECOMPUTE_TARGETS")?
+            Some(parse_bool(&value, "EINSTEINBOT_PRECOMPUTE_TARGETS")?)
         } else {
-            file.precompute_targets.unwrap_or(false)
+            file.precompute_targets
         },
         clients,
         db_path: cli
@@ -419,7 +420,7 @@ fn help_text() -> &'static str {
        --no-target         Disable targeting (observe only)\n\
        --oracle-map        Allow local Planets events to drive targeting\n\
        --no-oracle-map     Ignore Planets events for targeting (default)\n\
-       --precompute-targets  Prepare experimental Newton routes before energy arrives (default off)\n\
+       --precompute-targets  Use legacy Newton preparation instead of the default wave\n\
        --no-precompute-targets  Use only ordinary trajectory search\n\
        --clients N         Run N local bot connections (default: 1, max: 16)\n\
        --db-path PATH      SQLite file (default: einsteinbot.sqlite3)\n\
@@ -474,6 +475,24 @@ Flex rules (off by default)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_precomputation_at_default_differs_from_disabling_it() {
+        let config = |value| {
+            resolve(
+                CliOptions {
+                    precompute_targets: value,
+                    ..CliOptions::default()
+                },
+                EnvOptions::default(),
+                FileOptions::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(config(None).precompute_targets, None);
+        assert_eq!(config(Some(false)).precompute_targets, Some(false));
+        assert_eq!(config(Some(true)).precompute_targets, Some(true));
+    }
 
     #[test]
     fn command_line_values_override_environment_and_config() {

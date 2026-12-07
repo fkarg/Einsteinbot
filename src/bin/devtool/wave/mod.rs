@@ -10,9 +10,6 @@ mod fmm;
 mod grid;
 mod live;
 mod progressive;
-mod quadtree;
-mod rays;
-mod spawn;
 mod tiles;
 
 use crate::targeting::BeliefRecord;
@@ -23,6 +20,7 @@ use einsteinbot::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
 use einsteinbot::strategy::{MapBelief, TargetingSettings};
+use einsteinbot::wave::{quadtree, rays, spawn};
 use fmm::{Field, Fmm};
 use grid::Grid;
 use quadtree::Quadtree;

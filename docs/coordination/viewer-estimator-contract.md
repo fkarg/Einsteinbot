@@ -70,6 +70,8 @@ Terms (from the user's decomposition; they stay separate diagnostics first, and 
 
 For the wave candidate pilot, `route_search.cached_candidates` reports per-aim counts of exact candidate integrations, reused path checks returning a hit, screened controls, and safe wave candidates passed to ordinary targeting. `thinned_screen` is false in the live pilot. The object is absent when no batch is offered to ordinary targeting. `route_search.selection` stays `full_search` when the cache supplies candidates.
 
+`shot_fired.record` adds `aim_request_to_fire_ms` and `energy_reply_to_fire_ms`. Both end when the bot receives the `ShotBegin` matching its sent control. The first starts at the matching search request, and the second at the latest energy reply known when that control was sent. The energy reply may predate the aim or placement. The fields are null when no sent control matches, and the second is also null when there has been no energy reply. Older rows lack both fields.
+
 ### Requested by the viewer (estimator to decide and answer)
 
 | ID | Quantity | Granularity | Viewer use | Status |

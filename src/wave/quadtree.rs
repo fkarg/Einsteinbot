@@ -1,9 +1,9 @@
 //! A two-level source quadtree for the planar inverse-square force. Translate
 //! accepted source quadrupoles to four coefficients per visited target cell.
 //! Planets in rejected leaves keep their individual force terms.
-use einsteinbot::map::{PlanetMap, Vec2};
-use einsteinbot::protocol::Planet;
-use einsteinbot::simulation::WorldParameters;
+use crate::map::{PlanetMap, Vec2};
+use crate::protocol::Planet;
+use crate::simulation::WorldParameters;
 
 const SIDE: f64 = 30.0;
 const GUARD: f64 = 20.0;
@@ -141,7 +141,7 @@ enum Cell {
 }
 
 #[derive(Default, serde::Serialize)]
-pub(super) struct Counts {
+pub struct Counts {
     cells: usize,
     guarded_cells: usize,
     translated_groups: usize,
@@ -151,7 +151,7 @@ pub(super) struct Counts {
     individual_terms: usize,
 }
 
-pub(super) struct Quadtree<'a> {
+pub struct Quadtree<'a> {
     map: &'a PlanetMap,
     branches: Vec<Branch>,
     base: f64,

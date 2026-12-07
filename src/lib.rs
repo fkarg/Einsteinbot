@@ -21,3 +21,4 @@ pub mod in_flight;
 pub mod players;
 pub mod round_clock;
 mod tui;
+pub mod wave;

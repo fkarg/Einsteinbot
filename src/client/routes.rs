@@ -16,13 +16,11 @@ type Prepare = dyn FnMut(
     + Send;
 
 pub struct RoutePreparation {
-    samples: usize,
     prepare: Box<Prepare>,
 }
 
 impl RoutePreparation {
     pub fn new(
-        samples: usize,
         prepare: impl FnMut(
             TargetingSettings,
             &BotState,
@@ -32,7 +30,6 @@ impl RoutePreparation {
         + 'static,
     ) -> Self {
         Self {
-            samples,
             prepare: Box::new(prepare),
         }
     }
@@ -69,10 +66,10 @@ struct Work {
     reply: mpsc::Sender<RouteBatch>,
 }
 
-/// One worker for prepared routes and one lower-duty worker for projectile paths.
-/// Each admits only one job at a time.
+/// One route worker. Legacy prepared selection also uses a lower-duty projectile worker.
+/// Each worker admits one job at a time.
 pub(super) struct RoutePool {
-    pub experimental_samples: Option<usize>,
+    pub wave: bool,
     tasks: Option<mpsc::SyncSender<Work>>,
     idle: Arc<AtomicBool>,
     flights: Arc<Mutex<Option<FlightBatch>>>,
@@ -89,7 +86,7 @@ impl RoutePool {
     }
 
     pub fn spawn_with(mut prepare: Option<RoutePreparation>) -> io::Result<Self> {
-        let experimental_samples = prepare.as_ref().map(|p| p.samples);
+        let wave = prepare.is_some();
         let (tasks, jobs) = mpsc::sync_channel::<Work>(1);
         let idle = Arc::new(AtomicBool::new(true));
         let slot = Arc::clone(&idle);
@@ -98,26 +95,30 @@ impl RoutePool {
         let (flight_tasks, requests) = mpsc::sync_channel::<FlightWork>(1);
         let flight_idle = Arc::new(AtomicBool::new(true));
         let flight_slot = Arc::clone(&flight_idle);
-        let flight_worker =
-            thread::Builder::new()
-                .name("flight-paths".into())
-                .spawn(move || {
-                    while let Ok(work) = requests.recv() {
-                        let started = Instant::now();
-                        let mut paths = cached_flights(&published, work.epoch, Some(work.version))
-                            .unwrap_or_default();
-                        TargetingPolicy::new(work.settings)
-                            .refresh_projectiles(&work.state, Arc::make_mut(&mut paths));
-                        let old = published.lock().unwrap().replace(FlightBatch {
-                            epoch: work.epoch,
-                            version: work.version,
-                            paths,
-                        });
-                        drop(old);
-                        thread::park_timeout(started.elapsed() * 19);
-                        flight_slot.store(true, Ordering::Release);
-                    }
-                })?;
+        let flight_worker = (!wave)
+            .then(|| {
+                thread::Builder::new()
+                    .name("flight-paths".into())
+                    .spawn(move || {
+                        while let Ok(work) = requests.recv() {
+                            let started = Instant::now();
+                            let mut paths =
+                                cached_flights(&published, work.epoch, Some(work.version))
+                                    .unwrap_or_default();
+                            TargetingPolicy::new(work.settings)
+                                .refresh_projectiles(&work.state, Arc::make_mut(&mut paths));
+                            let old = published.lock().unwrap().replace(FlightBatch {
+                                epoch: work.epoch,
+                                version: work.version,
+                                paths,
+                            });
+                            drop(old);
+                            thread::park_timeout(started.elapsed() * 19);
+                            flight_slot.store(true, Ordering::Release);
+                        }
+                    })
+            })
+            .transpose()?;
         let worker = thread::Builder::new()
             .name("target-routes".into())
             .spawn(move || {
@@ -154,13 +155,13 @@ impl RoutePool {
                 }
             })?;
         Ok(Self {
-            experimental_samples,
+            wave,
             tasks: Some(tasks),
             idle,
             flights,
-            flight_tasks: Some(flight_tasks),
+            flight_tasks: (!wave).then_some(flight_tasks),
             flight_idle,
-            flight_worker: Some(flight_worker),
+            flight_worker,
             worker: Some(worker),
         })
     }
@@ -275,6 +276,9 @@ impl<'a> RouteSearch<'a> {
         settings: TargetingSettings,
         snapshot: impl FnOnce() -> Option<(u64, Option<u64>, BotState)>,
     ) {
+        let Some(tasks) = &self.pool.flight_tasks else {
+            return;
+        };
         let periodic = self
             .last_flight_submit
             .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
@@ -290,10 +294,7 @@ impl<'a> RouteSearch<'a> {
         }
         let queued = snapshot().is_some_and(|(epoch, version, state)| {
             version.is_some_and(|version| {
-                self.pool
-                    .flight_tasks
-                    .as_ref()
-                    .unwrap()
+                tasks
                     .try_send(FlightWork {
                         epoch,
                         version,
@@ -330,7 +331,7 @@ impl<'a> RouteSearch<'a> {
     /// Our life or the map ended: drop the batch and ignore replies to earlier submissions.
     /// Spawns are random, so routes from an old placement never apply again.
     pub fn reset(&mut self) {
-        if self.pool.experimental_samples.is_some()
+        if self.pool.wave
             && let Some(worker) = &self.pool.worker
         {
             // Let a new placement bypass the previous job's refresh cooldown.
@@ -350,7 +351,7 @@ mod tests {
 
     #[test]
     fn wave_can_start_a_new_life_during_the_refresh_cooldown() {
-        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(145, |settings, state, _| {
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(|settings, state, _| {
             thread::sleep(Duration::from_millis(150));
             (
                 TargetingPolicy::new(settings).prepare_routes(state),
@@ -390,7 +391,6 @@ mod tests {
     fn partial_routes_are_ready_while_the_producer_is_still_running() {
         let (finish, allow_finish) = mpsc::channel();
         let pool = RoutePool::spawn_with(Some(RoutePreparation::new(
-            145,
             move |settings, state, publish| {
                 let routes = TargetingPolicy::new(settings).prepare_routes(state);
                 assert!(publish(routes.clone(), 4));

@@ -54,10 +54,28 @@ type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const STOP_SETTLE: Duration = Duration::from_secs(1);
 
 pub fn run(config: &AppConfig) -> ClientResult<()> {
-    run_with_route_preparation(config, None)
+    let wave = config.targeting
+        && !config.dummy
+        && !config.oracle_map_for_policy
+        && config.precompute_targets.is_none()
+        && config.targeting_settings.residual_correction
+        && !config.targeting_settings.flex.needs_full_search();
+    run_with_route_preparation(
+        config,
+        wave.then(|| {
+            RoutePreparation::new(|settings, state, publish| {
+                crate::wave::prepare_with_samples(
+                    settings,
+                    state,
+                    crate::wave::LIVE_SAMPLES,
+                    publish,
+                )
+            })
+        }),
+    )
 }
 
-/// Use a different producer for the existing prepared-route experiment.
+/// Run a client with a supplied wave producer. Devtool also uses this for backend comparisons.
 pub fn run_with_route_preparation(
     config: &AppConfig,
     prepare: Option<RoutePreparation>,
@@ -209,7 +227,7 @@ pub fn run_with_route_preparation(
     } else {
         None
     };
-    let routes = (config.precompute_targets
+    let routes = ((config.precompute_targets == Some(true) || prepare.is_some())
         && estimating
         && !config.targeting_settings.flex.needs_full_search())
     .then(|| RoutePool::spawn_with(prepare))
@@ -434,9 +452,6 @@ fn run_session(
         let (wake, notify) = TargetWake::pair()?;
         target_wake = Some(wake);
         let mut policy = TargetingPolicy::new(targeting_settings);
-        if let Some(samples) = route_pool.and_then(|pool| pool.experimental_samples) {
-            policy = policy.with_prepared_route_samples(samples);
-        }
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
         }
@@ -896,7 +911,9 @@ fn run_session(
                             &mut planner,
                             console,
                         )? {
-                            Commit::Sent => firing.sent(now, plan, angle),
+                            Commit::Sent(requested_at) => {
+                                firing.sent(now, plan, angle, requested_at)
+                            }
                             Commit::Deferred | Commit::NotSent => {}
                         }
                     }
@@ -966,8 +983,8 @@ fn run_session(
                         &mut planner,
                         console,
                     )? {
-                        Commit::Sent => {
-                            firing.sent(now, plan, shot.angle_degrees);
+                        Commit::Sent(requested_at) => {
+                            firing.sent(now, plan, shot.angle_degrees, requested_at);
                             if shot.angle_degrees != full_angle {
                                 recording::print(console, || {
                                     format!(
@@ -1042,8 +1059,7 @@ fn run_session(
                     };
                     RouteInput {
                         state,
-                        supplement: route_pool
-                            .is_some_and(|pool| pool.experimental_samples.is_some()),
+                        supplement: route_pool.is_some_and(|pool| pool.wave),
                         refresh_pending: search.pending(),
                         hints: batch
                             .filter(|_| !full_search_only)
@@ -1104,9 +1120,9 @@ fn run_session(
                 state.set_clock_ms(now_ms);
                 Some((progress.epoch, progress.belief_version, state))
             };
-            let early = route_pool.is_some_and(|pool| pool.experimental_samples.is_some());
+            let early = route_pool.is_some_and(|pool| pool.wave);
             routes.start(targeting_settings, || snapshot(early));
-            if canonical {
+            if canonical && !early {
                 routes.start_flights(targeting_settings, || snapshot(false));
             }
         }
@@ -1641,7 +1657,7 @@ fn poll_energy(
 }
 
 enum Commit {
-    Sent,
+    Sent(Instant),
     /// The byte budget deferred the shot.
     Deferred,
     /// No shot (a wait), or the result no longer applies (map, capture, age).
@@ -1761,7 +1777,11 @@ fn commit_target_result(
                 shot.information_score
             )
         });
-        Ok(if sent { Commit::Sent } else { Commit::Deferred })
+        Ok(if sent {
+            Commit::Sent(requested_at)
+        } else {
+            Commit::Deferred
+        })
     }
 }
 
@@ -3092,7 +3112,7 @@ mod tests {
     #[test]
     fn local_client_names_are_unique_for_parameter_variants() {
         let config = AppConfig {
-            precompute_targets: false,
+            precompute_targets: Some(false),
             host: "127.0.0.1".to_owned(),
             port: 3490,
             name: "Einstein".to_owned(),

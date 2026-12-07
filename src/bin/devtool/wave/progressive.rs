@@ -4,22 +4,14 @@ use super::rays::{self, BASELINE, Density, Wave};
 use super::spawn::SpawnCells;
 use super::*;
 
-const SPEEDS: &[i32] = &[
-    4, 8, 12, 18, 24, 30, 40, 50, 5, 6, 7, 10, 15, 21, 27, 35, 45,
-];
-pub(super) const LIVE_DENSITY: Density = Density {
-    label: "progressive_1_25deg",
-    angles: 288,
-    speeds: SPEEDS,
-};
-pub(super) const CHECKPOINTS: [usize; 3] = [4, 8, 17];
+use einsteinbot::wave::{CHECKPOINTS, LIVE_DENSITY};
 pub(super) const DENSITIES: &[Density] = &[
     BASELINE,
     LIVE_DENSITY,
     Density {
         label: "progressive_0_625deg",
         angles: 576,
-        speeds: SPEEDS,
+        speeds: LIVE_DENSITY.speeds,
     },
 ];
 

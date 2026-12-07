@@ -1,14 +1,14 @@
 use super::rays::{ACROSS, CELL, tile};
-use einsteinbot::map::{PlanetMap, Vec2};
-use einsteinbot::simulation::WorldParameters;
+use crate::map::{PlanetMap, Vec2};
+use crate::simulation::WorldParameters;
 
 // NewtonWars simulation.c (potentialEvaluation and placement) and config.c defaults. The wider band allows some fitted-map error, and
 // ACROSS keeps the approach rays needed for local heading refinement.
 const PLAYER_SIZE: f64 = 4.0;
-pub(super) const SPAWN_SPACING: f64 = 200.0 + 2.0 * PLAYER_SIZE;
+pub const SPAWN_SPACING: f64 = 200.0 + 2.0 * PLAYER_SIZE;
 const POTENTIAL_PAD: f64 = 20.0;
 
-pub(super) struct SpawnCells {
+pub struct SpawnCells {
     columns: usize,
     rows: usize,
     cells: Vec<u8>,
@@ -166,8 +166,8 @@ fn cell_bounds(x: i32, y: i32) -> Rect {
 mod tests {
     use super::super::rays::{Ray, Wave};
     use super::*;
-    use einsteinbot::protocol::{Planet, Point};
-    use einsteinbot::simulation::Termination;
+    use crate::protocol::{Planet, Point};
+    use crate::simulation::Termination;
 
     #[test]
     fn planet_hit_near_launch_is_dropped_unless_its_path_can_seed_a_target() {

@@ -1,30 +1,30 @@
-use einsteinbot::map::Vec2;
-use einsteinbot::protocol::Point;
-use einsteinbot::simulation::{ShotObservation, Termination, WorldParameters, simulate_wave_ray};
-use einsteinbot::strategy::MapBelief;
+use crate::map::Vec2;
+use crate::protocol::Point;
+use crate::simulation::{ShotObservation, Termination, WorldParameters, simulate_wave_ray};
+use crate::strategy::MapBelief;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub(super) const CELL: f64 = 48.0;
-pub(super) const ACROSS: f64 = CELL * 1.2;
+pub const CELL: f64 = 48.0;
+pub const ACROSS: f64 = CELL * 1.2;
 const SPEEDS: &[i32] = &[4, 8, 12, 18, 24, 30, 40, 50];
 const DENSE_SPEEDS: &[i32] = &[
     4, 5, 6, 7, 8, 10, 12, 15, 18, 21, 24, 27, 30, 35, 40, 45, 50,
 ];
-pub(super) const HORIZON: usize = 48;
+pub const HORIZON: usize = 48;
 
 #[derive(Clone, Copy)]
-pub(super) struct Density {
+pub struct Density {
     pub label: &'static str,
     pub angles: usize,
     pub speeds: &'static [i32],
 }
 
-pub(super) const BASELINE: Density = Density {
+pub const BASELINE: Density = Density {
     label: "baseline",
     angles: 72,
     speeds: SPEEDS,
 };
-pub(super) const DENSITIES: &[Density] = &[
+pub const DENSITIES: &[Density] = &[
     BASELINE,
     Density {
         label: "angles_2x",
@@ -48,14 +48,14 @@ pub(super) const DENSITIES: &[Density] = &[
     },
 ];
 
-pub(super) struct Ray {
+pub struct Ray {
     pub speed: i32,
     pub angle: f64,
     pub points: Vec<Point>,
     pub termination: Option<Termination>,
 }
 
-pub(super) struct Wave {
+pub struct Wave {
     angles: usize,
     origin: Point,
     pub rays: Vec<Ray>,
@@ -76,7 +76,7 @@ struct Seed {
     slope: f64,
 }
 
-pub(super) fn tile(x: f64) -> i32 {
+pub fn tile(x: f64) -> i32 {
     (x / CELL).floor() as i32
 }
 
@@ -90,7 +90,7 @@ fn between(a: &Point, b: &Point, f: f64) -> Vec2 {
     Vec2::new(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
 }
 
-pub(super) fn launches(density: Density) -> impl Iterator<Item = (i32, f64)> {
+pub fn launches(density: Density) -> impl Iterator<Item = (i32, f64)> {
     let step = 360.0 / density.angles as f64;
     density.speeds.iter().flat_map(move |&speed| {
         (0..density.angles).map(move |angle| {

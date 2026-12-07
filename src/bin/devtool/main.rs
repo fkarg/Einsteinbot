@@ -78,7 +78,7 @@ fn play_angle_experiment(
     let Some(mut config) = einsteinbot::config::load_args(args)? else {
         return Ok(());
     };
-    if config.precompute_targets {
+    if config.precompute_targets == Some(true) {
         return Err("angle experiments require ordinary targeting; disable --precompute-targets in both arms".into());
     }
     if !config.targeting || config.dummy {
@@ -86,5 +86,6 @@ fn play_angle_experiment(
     }
     config.targeting_settings.experiment_short_angles = always_shorten;
     config.targeting_settings.disable_budget_angles = true;
-    einsteinbot::client::run(&config).map_err(|error| error.to_string())
+    einsteinbot::client::run_with_route_preparation(&config, None)
+        .map_err(|error| error.to_string())
 }
