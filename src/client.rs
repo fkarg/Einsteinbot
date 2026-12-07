@@ -434,6 +434,9 @@ fn run_session(
         let (wake, notify) = TargetWake::pair()?;
         target_wake = Some(wake);
         let mut policy = TargetingPolicy::new(targeting_settings);
+        if let Some(samples) = route_pool.and_then(|pool| pool.experimental_samples) {
+            policy = policy.with_prepared_route_samples(samples);
+        }
         if let Some(pool) = target_pool {
             policy = policy.with_pool(pool);
         }
@@ -1088,10 +1091,10 @@ fn run_session(
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
             && bot_state.player_positions().len() > 1
         {
-            let snapshot = || {
+            let snapshot = |early| {
                 let (_, (progress, belief, _)) = map_feed.snapshot_when(|progress, belief| {
                     (progress.matches_boundary(local_boundary.as_deref())
-                        && belief.and_then(|b| b.paths_fitted).is_some_and(|n| n >= 96))
+                        && (early || belief.and_then(|b| b.paths_fitted).is_some_and(|n| n >= 96)))
                     .then_some(())
                 })?;
                 let mut state = bot_state.snapshot_for_aim();
@@ -1099,9 +1102,10 @@ fn run_session(
                 state.set_clock_ms(now_ms);
                 Some((progress.epoch, progress.belief_version, state))
             };
-            routes.start(targeting_settings, snapshot);
+            let early = route_pool.is_some_and(|pool| pool.experimental_samples.is_some());
+            routes.start(targeting_settings, || snapshot(early));
             if canonical {
-                routes.start_flights(targeting_settings, snapshot);
+                routes.start_flights(targeting_settings, || snapshot(false));
             }
         }
 

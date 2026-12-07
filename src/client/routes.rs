@@ -8,14 +8,35 @@ use std::time::{Duration, Instant};
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 
-pub type RoutePreparation = Box<
-    dyn Fn(
+type Prepare = dyn FnMut(
+        TargetingSettings,
+        &BotState,
+        &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
+    ) -> (Vec<PreparedRoute>, Option<usize>)
+    + Send;
+
+pub struct RoutePreparation {
+    samples: usize,
+    prepare: Box<Prepare>,
+}
+
+impl RoutePreparation {
+    pub fn new(
+        samples: usize,
+        prepare: impl FnMut(
             TargetingSettings,
             &BotState,
             &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
         ) -> (Vec<PreparedRoute>, Option<usize>)
-        + Send,
->;
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            samples,
+            prepare: Box::new(prepare),
+        }
+    }
+}
 
 pub(super) struct RouteBatch {
     epoch: u64,
@@ -51,6 +72,7 @@ struct Work {
 /// One worker for prepared routes and one lower-duty worker for projectile paths.
 /// Each admits only one job at a time.
 pub(super) struct RoutePool {
+    pub experimental_samples: Option<usize>,
     tasks: Option<mpsc::SyncSender<Work>>,
     idle: Arc<AtomicBool>,
     flights: Arc<Mutex<Option<FlightBatch>>>,
@@ -66,7 +88,8 @@ impl RoutePool {
         Self::spawn_with(None)
     }
 
-    pub fn spawn_with(prepare: Option<RoutePreparation>) -> io::Result<Self> {
+    pub fn spawn_with(mut prepare: Option<RoutePreparation>) -> io::Result<Self> {
+        let experimental_samples = prepare.as_ref().map(|p| p.samples);
         let (tasks, jobs) = mpsc::sync_channel::<Work>(1);
         let idle = Arc::new(AtomicBool::new(true));
         let slot = Arc::clone(&idle);
@@ -113,8 +136,8 @@ impl RoutePool {
                             })
                             .is_ok()
                     };
-                    let (routes, rows) = if let Some(prepare) = &prepare {
-                        prepare(work.settings, &work.state, &mut |routes, rows| {
+                    let (routes, rows) = if let Some(prepare) = &mut prepare {
+                        (prepare.prepare)(work.settings, &work.state, &mut |routes, rows| {
                             publish(routes, Some(rows), false)
                         })
                     } else {
@@ -131,6 +154,7 @@ impl RoutePool {
                 }
             })?;
         Ok(Self {
+            experimental_samples,
             tasks: Some(tasks),
             idle,
             flights,
@@ -306,6 +330,12 @@ impl<'a> RouteSearch<'a> {
     /// Our life or the map ended: drop the batch and ignore replies to earlier submissions.
     /// Spawns are random, so routes from an old placement never apply again.
     pub fn reset(&mut self) {
+        if self.pool.experimental_samples.is_some()
+            && let Some(worker) = &self.pool.worker
+        {
+            // Let a new placement bypass the previous job's refresh cooldown.
+            worker.thread().unpark();
+        }
         (self.reply, self.replies) = mpsc::channel();
         self.batch = None;
         self.pending = false;
@@ -319,14 +349,55 @@ mod tests {
     use crate::protocol::{Point, ServerEvent};
 
     #[test]
+    fn wave_can_start_a_new_life_during_the_refresh_cooldown() {
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(145, |settings, state, _| {
+            thread::sleep(Duration::from_millis(150));
+            (
+                TargetingPolicy::new(settings).prepare_routes(state),
+                Some(4),
+            )
+        })))
+        .unwrap();
+        let mut search = RouteSearch::new(&pool);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 300.0, y: 100.0 });
+        search.start(TargetingSettings::default(), || {
+            Some((1, Some(1), state.clone()))
+        });
+        search.batch = Some(search.replies.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(search.usable(1).is_some());
+        search.reset();
+        assert!(search.usable(1).is_none());
+        state.set_player_position(1, Point { x: 90.0, y: 100.0 });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !search.pending() {
+            search.start(TargetingSettings::default(), || {
+                Some((1, Some(1), state.clone()))
+            });
+            assert!(
+                Instant::now() < deadline,
+                "new life waited for the old refresh cooldown"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let fresh = search.replies.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!fresh.routes.is_empty());
+    }
+
+    #[test]
     fn partial_routes_are_ready_while_the_producer_is_still_running() {
         let (finish, allow_finish) = mpsc::channel();
-        let pool = RoutePool::spawn_with(Some(Box::new(move |settings, state, publish| {
-            let routes = TargetingPolicy::new(settings).prepare_routes(state);
-            assert!(publish(routes.clone(), 4));
-            let _ = allow_finish.recv_timeout(Duration::from_secs(2));
-            (routes, Some(17))
-        })))
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(
+            145,
+            move |settings, state, publish| {
+                let routes = TargetingPolicy::new(settings).prepare_routes(state);
+                assert!(publish(routes.clone(), 4));
+                let _ = allow_finish.recv_timeout(Duration::from_secs(2));
+                (routes, Some(17))
+            },
+        )))
         .unwrap();
         let mut search = RouteSearch::new(&pool);
         let mut state = BotState::default();

@@ -39,6 +39,10 @@ pub(super) struct Fmm {
     pub epsilon: f64,
 }
 
+// SAFETY: the owned loader handle may be moved between threads. Fmm remains
+// !Sync, and the live experiment moves it into one worker for all native calls.
+unsafe impl Send for Fmm {}
+
 impl Fmm {
     pub fn load(path: &str, leaf_size: i64, epsilon: f64) -> Result<Self, String> {
         let path = CString::new(path).map_err(|e| e.to_string())?;

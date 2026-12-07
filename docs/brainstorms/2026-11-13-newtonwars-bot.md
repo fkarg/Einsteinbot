@@ -1981,6 +1981,36 @@ All 1,676 Newton and 48-tick result rows matched the previous replay on selected
 
 Claude Sonnet 5.5 challenged interpreting isolated p95 as deadline yield and treating the pilot snapshots as independent games. The review added a deadline sweep with ordinary fallback and a same-snapshot dev-profile timing run. The two panels stay separate. Both panels target on their captured fitted maps. The fallback selects the prepared choice when available, so it can also replace a true ordinary hit with a miss. OpenCode returned an execution error.
 
+### Respawn-started wave and native FMM live pilot
+
+`devtool play-wave` now starts the 144-tick, 4,896-ray experiment with a valid own placement, current map epoch, and at least one opponent. The producer uses the flat field before the first fit. It publishes exact routes after four, eight, and 17 speed rows and refreshes the cache from new snapshots. The usual refresh work retains its duty limit. A new placement clears the previous life and wakes a worker in its refresh cooldown. During verification the consumer uses the same long sample window and resimulates stale-belief routes on the current fit. An aim can fall back to ordinary targeting while the worker is busy.
+
+The native arm starts with the same quadtree checkpoint as the direct-grid control, then fills the same guarded 20-unit field grid with FMM3D v2.1.0 at leaf 96 and precision `1e-3`. Both reuse the grid for exactly equal fitted planet geometry and apply residual correction from the snapshot separately. The whole-grid native call is serialized on the route worker behind the first checkpoint and counts toward its duty limit. Failure uses the quadtree. Old-life replies are dropped even if an in-progress native call completes later. The ordinary client and Newton prepared-route experiment use their existing entry points.
+
+```sh
+cargo run --bin devtool -- play-wave
+cargo run --bin devtool -- play-wave --direct-grid
+OMP_NUM_THREADS=1 cargo run --bin devtool -- play-wave --fmm-library /path/to/libfmm3d.so
+EINSTEINBOT_WAVE_FMM_LIBRARY=/path/to/libfmm3d.so bash scripts/harness/waves.sh \
+    --pairs 3 --concurrent 2 --random-seat --rounds 1 --roundtime 105 \
+    --seed-base 14170 --out /tmp/respawn-fmm
+```
+
+**Input check.** Startup validation exercised actual far interactions and measured relative RMS force error of `9.94e-7`. In an eight-case release replay from capture 97, median eager-grid build time was 0.44 ms for direct summation and 32.38 ms for FMM. Both used the same grid and included exact confirmation. [FMM3D interface and tree construction](https://fmm3d.readthedocs.io/en/latest/fortran-c.html)
+
+**Live results.** Two local pilots reused the headless referee and sample-bot harness from the earlier wave trial. Each comparison played three seed pairs (14170–14172), one 105-second round per arm, at rate 4 against three sample bots. Every pair matched planets, starting spawns, and seat. Both comparisons ran together on shared cores, with one-minute load from 3.9 to 34.1. All 12 games finished.
+
+| Comparison | Control kills/min | Wave kills/min | Paired difference and 95% t interval |
+| --- | ---: | ---: | ---: |
+| 144-tick quadtree wave vs ordinary targeting | 26.3 | 38.1 | +11.8 [−10.8, +34.4] |
+| Native FMM grid vs same direct-built grid | 33.7 | 34.9 | +1.14 [−8.79, +11.1] |
+
+The quadtree wave gained 5.7, 7.4, and 22.3 kills/min on the three seeds. Shots/min rose from 36.2 to 48.0 and average energy per shot fell from 8.92 to 7.58. It provided 90 of 670 recorded selections, including 30 of 129 selections before 96 fitted paths. Six used a partial checkpoint. The first recorded decision at each of the four observed placements used ordinary targeting. The three seeds produced a single focal death per arm, so this is thin evidence about repeated respawn latency.
+
+FMM built 185 grids and reused six. Direct built 437 and reused 57. Median/p95 grid build time was 70.2/200.8 ms with FMM and 0.88/2.15 ms with direct. Among observed ready batches, full-wave preparation was 211/403 ms with FMM and 64/179 ms with direct. The first four-row checkpoints took 20.5/41.1 ms with FMM and 18.1/31.2 ms with direct. The observed gameplay difference is within pilot variation. The quadtree result merits a larger paired trial. The native solver's build cost provides no basis to prefer it for this workload. Raw captures, metrics and summaries are under `/tmp/einstein-live-fmm.F1D6AV`.
+
+Claude Sonnet 5.5 proposed a separate grid worker based on the earlier 600 ms cold configuration. The repeat at the looser, verified native configuration measured a much smaller cost. This pilot instead builds after the first checkpoint on the existing worker, counts all native work against the existing duty budget, and compares against direct summation on the same grid. The review added checks of current-geometry reuse and the dead-life cooldown path. OpenCode returned an execution error.
+
 ### Flex-mode replay screen
 
 ```sh

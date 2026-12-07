@@ -27,7 +27,8 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
-  play-wave        use progressive 4,896-ray prepared routes in a paired game
+  play-wave        start a progressive 144-tick wave on respawn in a paired game
+                   [--direct-grid | --fmm-library PATH] uses a grid after the first checkpoint
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
   degrade         D1-D6 degradation ladders: the truth map degraded, chosen shots flown on the truth
   prepared-verify replay prepared-route verification on recorded decisions: stage cost, choice (JSON lines)
