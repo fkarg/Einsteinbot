@@ -2011,6 +2011,35 @@ FMM built 185 grids and reused six. Direct built 437 and reused 57. Median/p95 g
 
 Claude Sonnet 5.5 proposed a separate grid worker based on the earlier 600 ms cold configuration. The repeat at the looser, verified native configuration measured a much smaller cost. This pilot instead builds after the first checkpoint on the existing worker, counts all native work against the existing duty budget, and compares against direct summation on the same grid. The review added checks of current-geometry reuse and the dead-life cooldown path. OpenCode returned an execution error.
 
+### Faster games and projectile slot losses
+
+The rate-4 sample-bot pilot found average launch energy 8.92 versus 7.58 and almost identical mean completed flight time with the respawn wave. This established cheaper launches on those layouts. The comparison changes candidate generation and firing opportunities together, so it leaves the cause of the kills/min gain open.
+
+The local rate-8 screen ran three pairs against sample bots and three against ordinary Einsteinbots. The latter was heavily contended, with 1-minute load reaching 89.6, and serves as a projectile-loss stress case. It fired at lower energy per shot with the wave (14.1 to 13.0) but increased completed flight duration from 61.8 to 71.4 ticks. Against sample bots, energy/shot increased from 10.7 to 11.2. The controlled comparison below holds the opponent lineup fixed across energy rates.
+
+The server's default 16-slot ring advances for every launch, including the ten debris launches from each death. The six newest launch slots survive the burst. Completed flights leave holes. Advancing the ring by one deliberate launch makes the still-live shot six ordinals behind it newly vulnerable to the next burst. The audit uses this ordinal rather than an active count and independently checks the cutoff against slot writes. Every erased deliberate shot is counted, which gives an upper bound on lost hits. [NewtonWars defaults](https://github.com/Draradech/NewtonWars/blob/master/config.c) · [Referee slot rotation](https://github.com/Draradech/NewtonWars/blob/master/simulation.c)
+
+In the local three-Einsteinbot stress runs, own deaths erased 132 deliberate shots. All 132 had survived an earlier own death. Of 748 deliberate launches, only one advanced a live deliberate shot across the next-death cutoff. A hard six-active-shot limit would have deferred zero launches. The sample-bot runs saw eight own deaths and zero debris evictions. These are replayed observations of the realized schedule. The mechanism behind repeat-death loss is different from launching a seventh active shot.
+
+**Jolly paired games.** The same ordinary and quadtree-wave builds from `fe78955` played eight fresh seeds at each of rates 4 and 8. Faster here means twice the energy replenishment per tick. Both rates used the same lineup of one ordinary Einsteinbot and two sample bots, a fixed 105-second round, two pinned focal cores, and one pinned opponent core per game. Four pairs ran together on disjoint core blocks. All 32 games finished. Each seed matched planets, starting spawns, and seat across both arms and both rates.
+
+| Energy rate | Kills/min ordinary → wave | Mean energy/shot ordinary → wave | Mean completed flight ticks ordinary → wave |
+| --- | ---: | ---: | ---: |
+| 4 | 21.7 → 18.1 | 9.59 → 8.20 | 107 → 111 |
+| 8 | 24.6 → 22.2 | 10.8 → 11.0 | 112 → 119 |
+
+The paired kills/min differences were −3.57 [−15.52, +8.38] at rate 4 and −2.36 [−10.79, +6.08] at rate 8, using 95% t intervals. The energy savings weakened by 1.62 energy/shot at the higher rate [0.32, 2.92]. The observed mean completed flight differences were +4.15 and +7.31 ticks, with wide intervals. At both rates the median and p95 lateness of energy-limited launches were zero and one tick in both arms. Average focal CPU use was similar. The wave's strongest phase was the first 30 seconds, with exploratory gains of +3.25 and +5.50 kills/min. Both later 30-second phases had lower point estimates with the wave at both rates. The phase result is a hypothesis for an opening-only comparison. These games do not support promoting the full-round wave to the default.
+
+**Slot audit.** Jolly's wave games lost 20 deliberate shots to debris across both rates. Eighteen had survived an earlier own death. Across 1,379 wave launches, the prospective ordinal boundary was crossed 30 times, and there were zero cases where withholding the last launch before the death would have preserved its marginal shot on the recorded schedule. The six-active-shot limit would have deferred zero wave launches even before applying an incoming-threat condition. The ordinary arm had two such marginal losses and a six-active threshold would have deferred one launch. Any prospective rule belongs behind a credible forecast of an incoming kill and should compare the endangered shot's remaining opportunity with the new shot. The audit gives little reason to add that gate for this wave.
+
+```sh
+python3 scripts/harness/projectile_slots.py /path/to/rate4 /path/to/rate8
+```
+
+Jolly captures and paired summaries are under `jolly:/tmp/einstein-wave-rate.fe78955.0ECo90`. The local stress audit is under `/tmp/einstein-wave-fast.poGiJK`.
+
+Claude Sonnet 5.5 proposed checking observed evictions and launch-ordinal exposure before changing firing behavior. That added the slot audit and the distinction between ordinary and debris overwrites. Replaying a captured schedule establishes the first-order exposure. A live risk-sensitive preference would still require paired games because launch changes can affect subsequent races and respawns. OpenCode returned an execution error.
+
 ### Flex-mode replay screen
 
 ```sh
