@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] [--wave | --wave-horizons | --wave-diagnose] [--limit N] capture:ID[:MAP]...
+const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] [--wave | --wave-horizons | --wave-diagnose | --wave-candidates] [--limit N] capture:ID[:MAP]...
   JSON lines on stdout: one per mature recorded decision and arm (same, changed).
   --wave compares Newton with the three wave checkpoints on the same captured dispatch state.
   --wave-horizons also runs the longer sample windows and the ordinary targeting control.
   --wave-diagnose compares recorded prepared choices with ordinary targeting and ablations.
+  --wave-candidates runs ordinary search with cached wave candidates and a separate thin-screen arm.
   --limit N samples at most N wave cases per layout, spread across the capture.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ enum WaveReplay {
     SpeedRows,
     Horizons,
     Diagnose,
+    Candidates,
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -43,6 +45,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             "--wave" => wave_replay = Some(WaveReplay::SpeedRows),
             "--wave-horizons" => wave_replay = Some(WaveReplay::Horizons),
             "--wave-diagnose" => wave_replay = Some(WaveReplay::Diagnose),
+            "--wave-candidates" => wave_replay = Some(WaveReplay::Candidates),
             "--limit" => {
                 limit = args
                     .next()
@@ -225,7 +228,7 @@ fn replay_wave(
             )
         };
         belief.paths_fitted = Some(paths_fitted as usize);
-        if replay == WaveReplay::Diagnose {
+        if matches!(replay, WaveReplay::Diagnose | WaveReplay::Candidates) {
             belief.residual_model = model;
             if let Ok(contacts) =
                 serde_json::from_value(data["map_belief"]["contact_points"].clone())
@@ -243,6 +246,14 @@ fn replay_wave(
                     "paths_fitted": paths_fitted, "energy": energy, "comparison": result,
                 }));
             }
+            continue;
+        }
+        if replay == WaveReplay::Candidates {
+            lines.push(json!({
+                "world": world.id, "decision_sequence": decision.seq,
+                "paths_fitted": paths_fitted, "energy": energy,
+                "comparison": compare_candidates(&data, &state, &truth, settings, energy, index)?,
+            }));
             continue;
         }
         let wave_samples: &[usize] = if replay == WaveReplay::Horizons {
@@ -406,5 +417,60 @@ fn diagnose_choice(
         "ordinary_no_forecast": score(&no_forecast),
         "ordinary_heuristic_uncentred": score(&heuristic),
         "fresh_wave": score(&fresh),
+    }))
+}
+
+fn compare_candidates(
+    data: &Value,
+    state: &BotState,
+    truth: &PlanetMap,
+    mut settings: TargetingSettings,
+    energy: f64,
+    rotation: usize,
+) -> Result<Value, String> {
+    if let Some(step) = data["angle_step_degrees"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        settings.angle_step_degrees = step;
+    }
+    let started = Instant::now();
+    let (routes, _) = wave::prepare_with_samples(settings, state, 145, &mut |_, _| true);
+    let wave_build_us = started.elapsed().as_micros();
+    let policy = TargetingPolicy::new(settings);
+    let mut arms = Vec::new();
+    let configured = [
+        ("ordinary", &[][..], false, false),
+        ("seeds", routes.as_slice(), false, false),
+        ("reuse", routes.as_slice(), true, false),
+        ("thin", routes.as_slice(), true, true),
+    ];
+    for offset in 0..configured.len() {
+        let (name, hints, reuse, thin) = configured[(offset + rotation) % configured.len()];
+        let started = Instant::now();
+        let (decision, work) =
+            policy.decide_with_cached_candidates(state, energy, hints, reuse, thin);
+        let search_us = started.elapsed().as_micros();
+        arms.push((name, decision, work, search_us));
+    }
+    arms.rotate_right(rotation % configured.len());
+    if arms[1].1.choice != arms[2].1.choice || arms[1].1.wait_reason != arms[2].1.wait_reason {
+        return Err("path reuse changed the supplemented targeting choice".into());
+    }
+    Ok(json!({
+        "wave_build_us": wave_build_us, "cached_routes": routes.len(),
+        "arms": arms.into_iter().map(|(name, decision, work, search_us)| {
+            let ticks = oracle_flight_ticks(truth, state, decision.choice);
+            json!({
+                "arm": name, "search_us": search_us, "work": work,
+                "choice": decision.choice.map(|choice| json!({
+                    "angle": choice.angle_degrees, "speed": choice.velocity,
+                    "victim": choice.predicted_victim, "wait_ticks": choice.wait_ticks,
+                    "flight_ticks": choice.flight_ticks,
+                })),
+                "oracle_hit": ticks.is_some(), "oracle_flight_ticks": ticks,
+                "wait_reason": decision.wait_reason,
+            })
+        }).collect::<Vec<_>>(),
     }))
 }

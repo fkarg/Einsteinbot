@@ -1074,6 +1074,31 @@ pub enum Ranker {
     Model,
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct CandidateSearchWork {
+    pub exact_integrations: usize,
+    pub reused_paths: usize,
+    pub screened_controls: usize,
+    pub safe_wave_candidates: usize,
+    pub thinned_screen: bool,
+}
+
+#[derive(Default)]
+struct CandidateCounters {
+    exact_integrations: std::sync::atomic::AtomicUsize,
+    reused_paths: std::sync::atomic::AtomicUsize,
+    screened_controls: std::sync::atomic::AtomicUsize,
+    safe_wave_candidates: std::sync::atomic::AtomicUsize,
+    thinned_screen: std::sync::atomic::AtomicBool,
+}
+
+struct CandidateExperiment<'a> {
+    routes: &'a [PreparedRoute],
+    reuse_paths: bool,
+    thin_screen: bool,
+    work: CandidateCounters,
+}
+
 pub struct TargetingPolicy {
     settings: TargetingSettings,
     world: WorldParameters,
@@ -1126,6 +1151,41 @@ impl TargetingPolicy {
         self.choose_with_check(state, energy, || true)
     }
 
+    /// Offline targeting experiment. Reuse paths only when the caller can establish that
+    /// preparation used the same field, residual correction and simulation settings.
+    pub fn decide_with_cached_candidates(
+        &self,
+        state: &BotState,
+        energy: f64,
+        routes: &[PreparedRoute],
+        reuse_paths: bool,
+        thin_screen: bool,
+    ) -> (Decision, CandidateSearchWork) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let experiment = CandidateExperiment {
+            routes,
+            reuse_paths,
+            thin_screen,
+            work: CandidateCounters::default(),
+        };
+        let choose = || self.choose_candidates(state, energy, None, &|| true, Some(&experiment));
+        let decision = match &self.pool {
+            Some(pool) => pool.install(choose),
+            None => choose(),
+        };
+        let work = experiment.work;
+        (
+            decision,
+            CandidateSearchWork {
+                exact_integrations: work.exact_integrations.load(Relaxed),
+                reused_paths: work.reused_paths.load(Relaxed),
+                screened_controls: work.screened_controls.load(Relaxed),
+                safe_wave_candidates: work.safe_wave_candidates.load(Relaxed),
+                thinned_screen: work.thinned_screen.load(Relaxed),
+            },
+        )
+    }
+
     pub fn decide_while_running(
         &self,
         state: &BotState,
@@ -1171,7 +1231,7 @@ impl TargetingPolicy {
     ) -> Decision {
         let choose = || {
             on_start();
-            self.choose_candidates(state, energy, budget, &running)
+            self.choose_candidates(state, energy, budget, &running, None)
         };
         match &self.pool {
             Some(pool) => pool.install(choose),
@@ -1185,7 +1245,9 @@ impl TargetingPolicy {
         energy: f64,
         budget: Option<&CommandPlanner>,
         running: &(impl Fn() -> bool + Sync),
+        experiment: Option<&CandidateExperiment<'_>>,
     ) -> Decision {
+        use std::sync::atomic::Ordering::Relaxed;
         let mut decision = Decision::default();
         let (Some(own_id), Some(start)) = (
             state.own_id,
@@ -1312,7 +1374,42 @@ impl TargetingPolicy {
         if eligible_targets.is_empty() {
             return decision.waiting(WaitReason::OwnHitPending);
         }
+        let cached = experiment
+            .filter(|experiment| experiment.reuse_paths)
+            .map(|experiment| {
+                experiment
+                    .routes
+                    .iter()
+                    .filter(|route| route.origin == *start)
+                    .map(|route| {
+                        (
+                            (route.hit.velocity, angle_key(route.hit.angle_degrees)),
+                            &route.path,
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            });
         let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)], samples: usize| {
+            let samples = samples.min(max_samples);
+            if let Some(path) = cached
+                .as_ref()
+                .and_then(|paths| paths.get(&(velocity, angle_key(angle))))
+                && let Some(trajectory) = path.hit_trajectory(
+                    start.clone(),
+                    own_id,
+                    roster,
+                    self.settings.target_radius,
+                    samples,
+                )
+            {
+                if let Some(experiment) = experiment {
+                    experiment.work.reused_paths.fetch_add(1, Relaxed);
+                }
+                return Some(trajectory);
+            }
+            if let Some(experiment) = experiment {
+                experiment.work.exact_integrations.fetch_add(1, Relaxed);
+            }
             let shot = ShotObservation {
                 player_id: own_id,
                 angle_degrees: angle,
@@ -1324,7 +1421,7 @@ impl TargetingPolicy {
                 correction,
                 &shot,
                 self.world,
-                samples.min(max_samples),
+                samples,
                 roster,
                 self.settings.target_radius,
             )
@@ -1489,6 +1586,58 @@ impl TargetingPolicy {
             now_ms as f64
                 + FIRE_LATENCY_MS
                 + (choice.wait_ticks + choice.flight_ticks) as f64 * ms_per_tick
+        };
+        let race_safe = |choice: &ShotChoice| {
+            choice.predicted_hit
+                && state.clock_ms.is_none_or(|now| {
+                    doom_probability(
+                        &kills,
+                        choice.predicted_victim.unwrap(),
+                        impact_ms(choice, now),
+                    ) < self.settings.doom_threshold
+                })
+        };
+        let mut extra = Vec::new();
+        if let Some(experiment) = experiment {
+            let mut hints = experiment
+                .routes
+                .iter()
+                .filter(|route| route.origin == *start)
+                .map(|route| route.hit)
+                .filter(|hit| {
+                    (min_velocity..=max_velocity).contains(&hit.velocity)
+                        && !state.is_known_shot(hit.velocity, hit.angle_degrees)
+                })
+                .collect::<Vec<_>>();
+            hints.sort_by_key(|hit| hit.flight_ticks + state.wait_ticks(hit.velocity));
+            let mut seen = BTreeSet::new();
+            for hint in hints
+                .into_iter()
+                .filter(|hit| seen.insert((hit.velocity, angle_key(hit.angle_degrees))))
+                .take(12)
+            {
+                if let Some(candidate) =
+                    evaluate(hint.velocity, hint.angle_degrees).filter(&race_safe)
+                {
+                    extra.push(candidate);
+                }
+            }
+            experiment
+                .work
+                .safe_wave_candidates
+                .store(extra.len(), Relaxed);
+        }
+        let add_extra = |ordinary: &[ShotChoice]| {
+            let mut pool = ordinary.to_vec();
+            for &candidate in &extra {
+                if !ordinary.iter().any(|shot| {
+                    shot.velocity == candidate.velocity
+                        && angle_key(shot.angle_degrees) == angle_key(candidate.angle_degrees)
+                }) {
+                    pool.push(candidate);
+                }
+            }
+            pool
         };
         let rerank_context = state.map_belief.as_ref().and_then(|belief| {
             Some(hit_model::Context {
@@ -1748,7 +1897,32 @@ impl TargetingPolicy {
                 target_radius: self.settings.target_radius,
                 horizon: max_samples - 1,
             };
+            let thin =
+                !extra.is_empty() && experiment.is_some_and(|experiment| experiment.thin_screen);
+            let half;
+            let (screen_coarse, screen_step) = if thin {
+                // Thin only the approximate mature screen. The exact fallback keeps its grid.
+                if let Some(experiment) = experiment {
+                    experiment.work.thinned_screen.store(true, Relaxed);
+                }
+                half = coarse
+                    .iter()
+                    .copied()
+                    .filter(|&(_, angle)| {
+                        angle == 180 || (angle + 180) % (2 * angle_step as i32) == 0
+                    })
+                    .collect::<Vec<_>>();
+                (half.as_slice(), 2 * angle_step as i32)
+            } else {
+                (coarse.as_slice(), angle_step as i32)
+            };
             let screen_batch = |shots: &[ShotControl]| {
+                if let Some(experiment) = experiment {
+                    experiment
+                        .work
+                        .screened_controls
+                        .fetch_add(shots.len(), Relaxed);
+                }
                 let assess = |&shot| (shot, screen.passage(shot, running));
                 if self.pool.is_some() {
                     shots.par_iter().map(assess).collect::<Vec<_>>()
@@ -1756,14 +1930,14 @@ impl TargetingPolicy {
                     shots.iter().map(assess).collect()
                 }
             };
-            let mut screened = screen_batch(&coarse);
+            let mut screened = screen_batch(screen_coarse);
             if !running() {
                 return decision.waiting(WaitReason::Cancelled);
             }
             let neighbors = refinement_controls(
                 screened.iter().map(|(shot, passage)| (*shot, passage.miss)),
                 is_known,
-                angle_step as i32,
+                screen_step,
             );
             screened.extend(screen_batch(&neighbors));
             if !running() {
@@ -1789,7 +1963,17 @@ impl TargetingPolicy {
                 };
                 checked.extend(results);
                 let mut shortlisted = decision.clone();
-                if let Some(mut hit) = rank_hits(&checked, &mut shortlisted) {
+                let combined;
+                let pool = if extra.is_empty() {
+                    checked.as_slice()
+                } else {
+                    if !checked.iter().any(&race_safe) {
+                        continue;
+                    }
+                    combined = add_extra(&checked);
+                    combined.as_slice()
+                };
+                if let Some(mut hit) = rank_hits(pool, &mut shortlisted) {
                     hit.contact_before_target = contact_for(&hit);
                     if !running() {
                         return decision.waiting(WaitReason::Cancelled);
@@ -1818,6 +2002,9 @@ impl TargetingPolicy {
             return decision.waiting(WaitReason::Cancelled);
         };
         candidates.extend(refinement);
+        if !extra.is_empty() {
+            candidates = add_extra(&candidates);
+        }
         if candidates.is_empty() {
             return decision.waiting(WaitReason::NoCandidate);
         }
@@ -3381,6 +3568,38 @@ mod tests {
             0,
         );
         state
+    }
+
+    #[test]
+    fn cached_candidate_competes_under_the_ordinary_opponent_forecast() {
+        let policy = TargetingPolicy::default().with_prepared_route_samples(145);
+        let mut state = two_target_state();
+        state.set_player_position(2, Point { x: 100.0, y: 700.0 });
+        let routes = policy.prepare_route_controls(&state, [(3, 8, -90_000)]);
+        assert_eq!(routes.len(), 1);
+        let (seeded, _) = policy.decide_with_cached_candidates(&state, 8.0, &routes, false, false);
+        let (reused, work) =
+            policy.decide_with_cached_candidates(&state, 8.0, &routes, true, false);
+        assert_eq!(seeded.choice, reused.choice);
+        assert_eq!(reused.choice.unwrap().predicted_victim, Some(3));
+        assert!(work.reused_paths > 0);
+
+        begin(&mut state, 2, 90.0, 30.0, 0);
+        state.set_clock_ms(10);
+        let ordinary = policy.decide(&state, 8.0);
+        let (reused, work) =
+            policy.decide_with_cached_candidates(&state, 8.0, &routes, true, false);
+        assert_eq!(work.safe_wave_candidates, 0);
+        assert_eq!(ordinary.choice, reused.choice);
+        assert_eq!(ordinary.wait_reason, reused.wait_reason);
+        assert!(
+            reused
+                .opponent_forecast
+                .unwrap()
+                .kills
+                .iter()
+                .any(|kill| kill.victim == 3)
+        );
     }
 
     #[test]

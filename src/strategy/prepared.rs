@@ -19,10 +19,10 @@ pub struct PreparedRoute {
     /// The victim's position at preparation; the route only applies while it holds.
     position: Point,
     /// Our launch position at preparation.
-    origin: Point,
+    pub(super) origin: Point,
     /// The exact result on the preparation belief, without diagnostics.
-    hit: ShotChoice,
-    path: Arc<ProjectilePath>,
+    pub(super) hit: ShotChoice,
+    pub(super) path: Arc<ProjectilePath>,
 }
 
 impl PreparedRoute {

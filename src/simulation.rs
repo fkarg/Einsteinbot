@@ -412,6 +412,42 @@ impl ProjectilePath {
         radius: f64,
         samples: usize,
     ) -> Option<(u32, usize)> {
+        let (victim, index) = self.first_hit_substep(source, players, radius, samples)?;
+        Some((victim, index / self.substeps_per_tick + 1))
+    }
+
+    /// Reconstruct the ordinary trajectory through the first hit on this roster.
+    /// No hit in a cached prefix leaves the rest of the trajectory unknown.
+    pub(crate) fn hit_trajectory(
+        &self,
+        launch: Point,
+        source: u32,
+        players: &[(u32, Vec2)],
+        radius: f64,
+        samples: usize,
+    ) -> Option<PredictedTrajectory> {
+        let (victim, index) = self.first_hit_substep(source, players, radius, samples)?;
+        let points = std::iter::once(launch)
+            .chain(
+                self.positions[..index]
+                    .chunks_exact(self.substeps_per_tick)
+                    .map(|tick| to_point(tick[self.substeps_per_tick - 1])),
+            )
+            .chain(std::iter::once(to_point(self.positions[index])))
+            .collect();
+        Some(PredictedTrajectory {
+            points,
+            termination: Termination::PlayerCollision(victim),
+        })
+    }
+
+    fn first_hit_substep(
+        &self,
+        source: u32,
+        players: &[(u32, Vec2)],
+        radius: f64,
+        samples: usize,
+    ) -> Option<(u32, usize)> {
         let mut left_source = false;
         self.positions
             .iter()
@@ -419,7 +455,7 @@ impl ProjectilePath {
             .enumerate()
             .find_map(|(index, &position)| {
                 let victim = player_collision(position, players, source, radius, &mut left_source)?;
-                Some((victim, index / self.substeps_per_tick + 1))
+                Some((victim, index))
             })
     }
 }
@@ -604,6 +640,39 @@ fn step_with_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_prefix_reports_the_first_current_hit_and_cannot_certify_a_miss() {
+        let map = PlanetMap {
+            planets: Vec::new(),
+        };
+        let world = WorldParameters::default();
+        let launch = Point { x: 100.0, y: 100.0 };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.0,
+            velocity: 10.0,
+            points: vec![launch.clone()],
+        };
+        let old = [(1, Vec2::new(100.0, 100.0)), (2, Vec2::new(300.0, 100.0))];
+        let cached = ProjectilePath::integrate(&map, None, &shot, world, 60, &old, 4.0).unwrap();
+        let mut current = old.to_vec();
+        current.push((3, Vec2::new(184.0, 100.0)));
+        let direct =
+            simulate_corrected_targeting_shot(&map, None, &shot, world, 60, &current, 4.0).unwrap();
+        assert_eq!(direct.termination, Termination::PlayerCollision(3));
+        assert_eq!(
+            cached.hit_trajectory(launch.clone(), 1, &current, 4.0, 60),
+            Some(direct)
+        );
+        assert_eq!(
+            cached.hit_trajectory(launch.clone(), 1, &current, 4.0, 5),
+            None
+        );
+        current[1].1 = Vec2::new(400.0, 100.0);
+        current.pop();
+        assert_eq!(cached.hit_trajectory(launch, 1, &current, 4.0, 60), None);
+    }
 
     #[test]
     fn cached_substeps_keep_player_at_world_exit_but_hide_player_at_planet() {

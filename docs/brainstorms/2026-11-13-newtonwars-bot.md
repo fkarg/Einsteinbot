@@ -2068,6 +2068,26 @@ The reviewer Claude Sonnet 5.5 added the launch-provenance split and the target-
 
 The death-slot check belongs at the incoming projectile's predicted impact tick. Project which shots are still live, and which launches have advanced our ring cursor, at that point. With seven recent launch slots, the burst overwrites the oldest one. If the oldest finishes a tick earlier, its slot is empty and the other shots survive. If the newest finishes first, the burst still overwrites the oldest, even with six live shots. A finish on the impact tick depends on the server's player and slot iteration order. [NewtonWars tick and slot order](https://github.com/Draradech/NewtonWars/blob/master/simulation.c#L208-L371)
 
+### Wave candidates in ordinary targeting
+
+`devtool prepared-verify --wave-candidates --limit 48 capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 capture:185 capture:186 capture:187` replays the ordinary policy on captured dispatch states. For each state it builds the 4,896-ray wave to 144 ticks, then rotates the order of four timed decisions. Ordinary provides the baseline. Seeds adds up to twelve verified wave controls to its finalists. Reuse adds the same controls and reuses exact paths from the same launch point and field. Thin also halves the coarse angles in the approximate screen on mature fits when a wave candidate verifies. Both full and thin screens require a race-safe ordinary hit to take their early exit. Otherwise the policy runs the full exact fallback.
+
+The policy checks current player collisions along a reused path and integrates again when its stored prefix cannot establish a hit. It compares all finalists under ordinary race, ranking, and centering rules. The replay requires the seeds and reuse arms to agree on the choice and wait reason at every dispatch. The disclosed map only scores the selected shot against the frozen roster.
+
+The faster panel uses `--min-paths 0 --limit 32 --db COPY capture:ID` on twelve archived rate-8 captures across three seeds and two opponent lineups. Each lineup contributes captures from the ordinary and quadtree experiment builds. The copied databases include referee planets for scoring. The optimized replay ran locally after two SSH timeouts to Jolly. Wave construction is timed separately. The ready-cache timings exclude worker contention, cache delivery delay, and rebuilding after a fit or spawn change.
+
+| Replay panel | Decisions | Frozen hits, ordinary / reuse / thin | Median foreground change, reuse / thin | Median wave build |
+| --- | ---: | ---: | ---: | ---: |
+| Older captures, mature fits | 419 | 319 / 329 / 329 | −0.09 / −0.93 ms | 33.65 ms |
+| Rate 8, Einsteinbot opponents | 171 | 62 / 79 / 79 | +0.03 / −0.56 ms | 31.37 ms |
+| Rate 8, sample-bot opponents | 169 | 62 / 78 / 78 | +0.08 / −0.12 ms | 31.72 ms |
+
+Foreground changes are medians of paired per-decision differences from ordinary. Full reuse gained 55 frozen hits and lost 12 across the 759 decisions. It replaced 6,712 exact integrations compared with seeds. Reuse and seeds agreed on all 759 choices and wait reasons. The median time saved against seeds ranged from 0.49 to 0.77 ms by panel. Candidate integration counts exclude internal simulations of the opponent forecast and hit model. Where both ordinary and full reuse hit, the reused arm's selected shots arrived 11.0, 5.1, and 14.2 ticks earlier on average in the three panels, respectively. Their speeds differed by +3.5, +1.8, and −0.1 units.
+
+Thin preserved the total frozen hit count in each panel. In the stronger lineup it traded one hit for another and increased exact integrations from 51,105 to 53,731. Ordinary versus thin foreground p95 was 70.0 versus 71.0 ms in the older panel, 129.7 versus 134.1 ms in the faster strong panel, and 118.8 versus 120.1 ms in the faster sample panel. A narrower screen pays off when it reaches the usual early exit and can add exact work when it misses that exit. The primary evidence favors full search with reusable candidates for shot selection. A paired live experiment would need to measure kills per minute and how long a published cache stays useful. This experiment runs through `devtool`. Raw replay and timing output from this run are in `/tmp/einstein-wave-cache.wAFamN/strict`.
+
+Claude Sonnet 5.5 added checks for same-physics reuse, unknown outcomes beyond a stored prefix, and the requirement to keep fallback independent of the wave. It also prompted separate reporting of build and foreground latency. OpenCode returned an execution error.
+
 ### Flex-mode replay screen
 
 ```sh
