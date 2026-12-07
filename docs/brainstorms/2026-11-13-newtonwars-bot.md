@@ -2134,6 +2134,22 @@ Promotion uses ordinary targeting with the progressive background wave as the de
 
 The final binary ran two 35-second six-player smoke games on seed 69790. The default supplied cached candidates to ordinary search, with 62 recorded aims. With `EINSTEINBOT_PRECOMPUTE_TARGETS=false`, none of the 83 recorded aims used a route batch. Both games completed.
 
+### Aim latency for affordable and nearly affordable shots
+
+A timing-only release of `2c3dae7` on Jolly played two fresh six-player rate-8 layouts (69810 and 69811), each repeated with the same build and opponent lineup. Rounds lasted 65 seconds. All 381 observed timed launches joined to their sent controls. The instrumentation uses the monotonic request, dispatch, worker entry/exit, send and observed launch clocks. The archive comparison uses the 16 earlier six-player wave games without the extra stage timers. Eligibility uses the energy ledger recorded at dispatch. At 60 ticks/s, the wider band of 12 ticks spans about 200 ms. The search policy already considers 60 ticks of replenishment and did not change.
+
+| Workload | Expected wait at dispatch | Launches | Request-to-launch median / p95 |
+| --- | --- | ---: | ---: |
+| Timing run | Affordable | 174 | 74 / 300 ms |
+| Timing run | 1–12 ticks | 106 | 117 / 238 ms |
+| Timing run | 0–12 ticks | 280 | 83 / 266 ms |
+| Rate-4 archive | 0–12 ticks | 812 | 100 / 313 ms |
+| Rate-8 archive | 0–12 ticks | 704 | 115 / 387 ms |
+
+Two launches on repeats of the same layout carried a map-reset request about 5.6 s before dispatch. Excluding those, dispatch-to-launch p95 was 199 ms for affordable shots and 208 ms for the 0–12-tick band. Of the 17 already-affordable active launches over 200 ms, the largest stage was request-to-dispatch in nine, worker execution in seven and result-to-send in one. Worker queue time was negligible. On the worker-dominated shots the median was 1,065 exact integrations among rows carrying the wave work counter, versus 26 below 200 ms. This points to expensive exact fallback and time lost before dispatch as the first targets. In the 1–12-tick cohort, result-to-send was the largest stage in 12 of 15 slow launches. That span includes the planned wait for energy.
+
+Distant targets were more common among slow launches across all archived shots. In the short run's active 0–12-tick band, shots at targets under 500 units missed 200 ms on 17 of 145 launches, and those at 500 units or more missed on 15 of 133. The distance split gives little evidence for prioritizing nearer targets as a latency fix. For the near-affordable cohort, also measure delay from first affordable tick so scheduled energy waits remain visible alongside avoidable delay. Raw captures, analysis and timing-build hash are in `jolly:/tmp/einstein-aim-timing.Qzoj4C`.
+
 ### Flex-mode replay screen
 
 ```sh
