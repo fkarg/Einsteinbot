@@ -2040,6 +2040,34 @@ Jolly captures and paired summaries are under `jolly:/tmp/einstein-wave-rate.fe7
 
 Claude Sonnet 5.5 proposed checking observed evictions and launch-ordinal exposure before changing firing behavior. That added the slot audit and the distinction between ordinary and debris overwrites. Replaying a captured schedule establishes the first-order exposure. A live risk-sensitive preference would still require paired games because launch changes can affect subsequent races and respawns. OpenCode returned an execution error.
 
+### Why ordinary and prepared wave targeting play differently
+
+The live client uses a verified prepared choice in place of running ordinary search. The exact verifier checks the current fitted field, roster, launch controls, energy and our own projectile races. When the source belief version has changed it simulates again on the current belief. Its ready batch still offers the controls generated from the earlier snapshot. Ordinary targeting searches a different candidate menu, forecasts other players' in-flight shots and their effect on victim energy, reranks the best predicted hits with the frozen hit model, and tries to center the chosen shot. Prepared routes use geometric ranking and verify a limited prefix. That makes the live comparison a test of the whole prepared path, including the choices it bypasses.
+
+**Launch attribution in the 32 Jolly games.** Match a decision to its outgoing control and the acknowledged launch. Match each referee kill to the finished projectile by time and the victim's position before respawn. Both rates together matched all 1,213 focal non-self kills and linked 2,737 of 2,747 deliberate launches to a decision. Two kills came from debris. These are counts of recorded launches. The groups represent different states chosen by each policy.
+
+| Rate | Stock ordinary kills / launches | Ordinary fallback within wave games | Prepared selection within wave games |
+| --- | ---: | ---: | ---: |
+| 4 | 302 / 543 | 162 / 348 | 91 / 251 |
+| 8 | 340 / 820 | 178 / 396 | 133 / 379 |
+
+The wave supplied 42% and 49% of deliberate launches in its games. Those shares are higher than its shares of all recorded targeting decisions. At rate 8, fallback within the wave games converted about 45% of launches versus 41% in the stock arm. Prepared converted 35%. At rate 4, those figures were 47%, 56%, and 36%. Fallback and stock see different states, so their difference also captures how earlier shots alter the match.
+
+Among non-killing launched shots with an intended victim, a different player killed that victim before the estimated arrival on 24 of 160 prepared and 27 of 184 fallback shots at rate 4. At rate 8 the counts were 22 of 246 and 40 of 205. The observed preemption rate gives little support for missing opponent forecasts as the whole explanation. Prepared shots that killed flew 74.9 versus 71.5 ticks for fallback kills at rate 4, and 60.4 versus 53.3 at rate 8. Among ready prepared launches at rate 8, groups below and above 200 ms batch age converted 47/105 and 86/274 respectively. At rate 4 they converted 26/70 and 65/181. Age can be correlated with which routes are available and the state of the map.
+
+**Same-state replay.** `devtool prepared-verify --wave-diagnose --min-paths 0 --limit 24 --db COPY capture:ID` restores the recorded dispatch state, fit, residual model, energy outlook and angle grid. It compares the recorded prepared control with a regenerated wave and three ordinary policy variants. Copied captures carry the referee planets rounded to three decimal places for scoring only. The table keeps 284 sampled decisions linked to a real prepared launch. It scores frozen rosters. Both ordinary model arms had their model active throughout this sample.
+
+| Rate and linked snapshots | Recorded wave | Fresh wave | Ordinary | Ordinary without opponent forecasts | Ordinary with heuristic ranking and centering disabled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4, 136 | 63 | 62 | 54 | 62 | 51 |
+| 8, 148 | 68 | 73 | 71 | 76 | 64 |
+
+Frozen scoring gives opponent forecasts no benefit for waiting on a real race. On these snapshots, the ordinary forecast would have vetoed the prepared target 30 times. Nineteen of those targets died first to someone else in the actual game, and two of the vetoed prepared launches scored a kill. The forecast finds a real subset of wasted shots. It leaves much of the live conversion gap unexplained. Fresh waves gained four net frozen hits across both rates, so regenerating proposals alone gave a small change on this sample. Ordinary's hit model and centering together gained ten frozen hits against its heuristic, uncentred variant. The wave candidates remain useful on the states where they fired. The next comparison can feed those candidates through the ordinary selection rules and test which gains survive a match.
+
+The reviewer Claude Sonnet 5.5 added the launch-provenance split and the target-preemption check. Its hypothesis that prepared shots were too small a share to explain the gap used decisions as a proxy for launches. The actual launch share was larger. The stale-field hypothesis also needed correction because stale-belief routes are exactly re-simulated. Cache age can still change the candidate menu. OpenCode returned an execution error. Raw attribution, copied captures and replay results are under `jolly:/tmp/einstein-wave-rate.fe78955.0ECo90`.
+
+The death-slot check belongs at the incoming projectile's predicted impact tick. Project which shots are still live, and which launches have advanced our ring cursor, at that point. With seven recent launch slots, the burst overwrites the oldest one. If the oldest finishes a tick earlier, its slot is empty and the other shots survive. If the newest finishes first, the burst still overwrites the oldest, even with six live shots. A finish on the impact tick depends on the server's player and slot iteration order. [NewtonWars tick and slot order](https://github.com/Draradech/NewtonWars/blob/master/simulation.c#L208-L371)
+
 ### Flex-mode replay screen
 
 ```sh

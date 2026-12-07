@@ -6,35 +6,43 @@ use crate::targeting::{BeliefRecord, REPLAY_SAMPLES, fly};
 use crate::wave;
 use crate::world::{self, World};
 use einsteinbot::event_store::read_target_decision;
+use einsteinbot::in_flight::{FIRE_LATENCY_MS, doom_probability};
 use einsteinbot::map::PlanetMap;
 use einsteinbot::protocol::ServerEvent;
 use einsteinbot::simulation::{ShotObservation, Termination};
-use einsteinbot::strategy::{BotState, MapBelief, ShotChoice, TargetingPolicy, TargetingSettings};
+use einsteinbot::strategy::{
+    BotState, Decision, MapBelief, Ranker, ShotChoice, TargetingPolicy, TargetingSettings,
+};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] [--wave | --wave-horizons] [--limit N] capture:ID[:MAP]...
+const USAGE: &str = "Usage: devtool prepared-verify [--db PATH] [--min-paths N] [--wave | --wave-horizons | --wave-diagnose] [--limit N] capture:ID[:MAP]...
   JSON lines on stdout: one per mature recorded decision and arm (same, changed).
   --wave compares Newton with the three wave checkpoints on the same captured dispatch state.
   --wave-horizons also runs the longer sample windows and the ordinary targeting control.
+  --wave-diagnose compares recorded prepared choices with ordinary targeting and ablations.
   --limit N samples at most N wave cases per layout, spread across the capture.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaveReplay {
+    SpeedRows,
+    Horizons,
+    Diagnose,
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut db = "einsteinbot.sqlite3".to_owned();
     let mut min_paths = 96;
     let mut specs = Vec::new();
-    let mut compare_wave = false;
-    let mut sweep_horizons = false;
+    let mut wave_replay = None;
     let mut limit = usize::MAX;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().ok_or(USAGE)?,
-            "--wave" => compare_wave = true,
-            "--wave-horizons" => {
-                compare_wave = true;
-                sweep_horizons = true;
-            }
+            "--wave" => wave_replay = Some(WaveReplay::SpeedRows),
+            "--wave-horizons" => wave_replay = Some(WaveReplay::Horizons),
+            "--wave-diagnose" => wave_replay = Some(WaveReplay::Diagnose),
             "--limit" => {
                 limit = args
                     .next()
@@ -50,14 +58,14 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             _ => specs.push(arg),
         }
     }
-    if specs.is_empty() || (!compare_wave && limit != usize::MAX) {
+    if specs.is_empty() || (wave_replay.is_none() && limit != usize::MAX) {
         return Err(USAGE.into());
     }
     let mut out = std::io::stdout().lock();
     for spec in specs {
         let world = world::load(&spec, 0, &db)?;
-        let lines = if compare_wave {
-            replay_wave(&world, min_paths, limit, &db, sweep_horizons)?
+        let lines = if let Some(replay) = wave_replay {
+            replay_wave(&world, min_paths, limit, &db, replay)?
         } else {
             replay(&world, min_paths)
         };
@@ -148,7 +156,7 @@ fn replay_wave(
     min_paths: u64,
     limit: usize,
     db: &str,
-    sweep_horizons: bool,
+    replay: WaveReplay,
 ) -> Result<Vec<Value>, String> {
     let capture = world
         .id
@@ -163,6 +171,10 @@ fn replay_wave(
         .filter(|d| {
             d.data["map_source"] == "online"
                 && d.data["map_belief"]["paths_fitted"].as_u64().unwrap_or(0) >= min_paths
+                && (replay != WaveReplay::Diagnose
+                    || (d.data["route_search"]["selection"] == "prepared"
+                        && d.data["choice"].is_object()
+                        && d.data["firing"]["plan"].is_object()))
         })
         .collect();
     let paths = world.paths();
@@ -189,6 +201,7 @@ fn replay_wave(
             .as_i64()
             .unwrap_or(decision.ts);
         let record = BeliefRecord::recorded(&data);
+        let model = record.model;
         let mut belief = if data["map_belief"]["residual_correction"].is_object() {
             let prefix: Vec<_> = paths
                 .iter()
@@ -212,10 +225,27 @@ fn replay_wave(
             )
         };
         belief.paths_fitted = Some(paths_fitted as usize);
+        if replay == WaveReplay::Diagnose {
+            belief.residual_model = model;
+            if let Ok(contacts) =
+                serde_json::from_value(data["map_belief"]["contact_points"].clone())
+            {
+                belief.set_contact_points(contacts);
+            }
+        }
         state.set_map_belief(Some(belief));
         state.set_clock_ms(clock);
         state.set_energy_outlook(serde_json::from_value(data["firing"]["outlook"].clone()).ok());
-        let wave_samples: &[usize] = if sweep_horizons {
+        if replay == WaveReplay::Diagnose {
+            if let Some(result) = diagnose_choice(&data, &state, &truth, settings, clock, energy) {
+                lines.push(json!({
+                    "world": world.id, "decision_sequence": decision.seq,
+                    "paths_fitted": paths_fitted, "energy": energy, "comparison": result,
+                }));
+            }
+            continue;
+        }
+        let wave_samples: &[usize] = if replay == WaveReplay::Horizons {
             &[49, 97, 121, 145, settings.max_simulation_ticks]
         } else {
             &[49]
@@ -263,7 +293,7 @@ fn replay_wave(
         }
         arm_lines.rotate_right(index % arm_count);
         lines.extend(arm_lines.into_iter().flatten());
-        if sweep_horizons {
+        if replay == WaveReplay::Horizons {
             let started = Instant::now();
             let choice = policy.decide(&state, energy).choice;
             let search_us = started.elapsed().as_micros();
@@ -303,4 +333,78 @@ fn oracle_flight_ticks(
     )?;
     matches!(path.termination, Termination::PlayerCollision(victim) if victim != own)
         .then_some(path.points.len() - 1)
+}
+
+fn diagnose_choice(
+    data: &Value,
+    state: &BotState,
+    truth: &PlanetMap,
+    mut settings: TargetingSettings,
+    clock: i64,
+    energy: f64,
+) -> Option<Value> {
+    let own = state.own_id()?;
+    let emitted = &data["choice"];
+    let speed = i32::try_from(emitted["velocity"].as_i64()?).ok()?;
+    let angle = emitted["angle_degrees"].as_f64()?;
+    let target = u32::try_from(emitted["predicted_victim"].as_u64()?).ok()?;
+    let ticks = emitted["flight_ticks"].as_u64()?;
+    let wait = emitted["wait_ticks"].as_u64()?;
+    let deadline =
+        clock as f64 + FIRE_LATENCY_MS + (ticks + wait) as f64 * 1000.0 / state.step_rate();
+    let recorded = fly(truth, state, own, speed, angle, REPLAY_SAMPLES);
+    if let Some(step) = data["angle_step_degrees"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        settings.angle_step_degrees = step;
+    }
+    let ordinary = TargetingPolicy::new(settings).decide(state, energy);
+    let no_forecast = TargetingPolicy::new(TargetingSettings {
+        opponent_forecast: false,
+        ..settings
+    })
+    .decide(state, energy);
+    let heuristic = TargetingPolicy::new(TargetingSettings {
+        centre_hits: false,
+        ..settings
+    })
+    .with_ranker(Ranker::Heuristic)
+    .decide(state, energy);
+    let forecast_doom = ordinary
+        .opponent_forecast
+        .as_ref()
+        .map(|forecast| doom_probability(&forecast.kills, target, deadline));
+    let samples = 145;
+    let (fresh, _) = wave::prepare_with_samples(settings, state, samples, &mut |_, _| true);
+    let (fresh, _) = TargetingPolicy::new(settings)
+        .with_prepared_route_samples(samples)
+        .verify_routes(state, energy, &fresh, true, None);
+    let fresh = fresh
+        .map(|routes| routes.choose(state, energy, clock))
+        .unwrap_or_default();
+    let score = |decision: &Decision| {
+        json!({
+            "choice": decision.choice.map(|choice| json!({
+                "victim": choice.predicted_victim, "speed": choice.velocity, "angle": choice.angle_degrees,
+                "flight_ticks": choice.flight_ticks, "wait_ticks": choice.wait_ticks,
+            })),
+            "oracle_hit": oracle_flight_ticks(truth, state, decision.choice).is_some(),
+            "wait_reason": decision.wait_reason,
+            "model_applied": decision.rerank.is_some_and(|ranker| ranker.applied),
+        })
+    };
+    Some(json!({
+        "recorded": {
+            "victim": target, "speed": speed, "angle": angle, "flight_ticks": ticks, "wait_ticks": wait,
+            "oracle_hit": recorded.is_some_and(|(path, _)| matches!(path.termination,
+                Termination::PlayerCollision(victim) if victim != own)),
+            "forecast_doom": forecast_doom,
+            "would_veto": forecast_doom.is_some_and(|p| p >= settings.doom_threshold),
+        },
+        "ordinary": score(&ordinary),
+        "ordinary_no_forecast": score(&no_forecast),
+        "ordinary_heuristic_uncentred": score(&heuristic),
+        "fresh_wave": score(&fresh),
+    }))
 }
