@@ -1952,6 +1952,35 @@ The full wave gained 39 replay hits and lost four. Below 10 searched energy, New
 
 The design review by Claude Sonnet 5.5 added checks for partial checkpoint availability, fallback use, and seed-level outcomes. The pilot tracks ready batches and prepared decisions by checkpoint. OpenCode returned an execution error.
 
+### Prepared wave flight horizons
+
+`devtool prepared-verify --wave-horizons --limit 48` compares the same 4,896 rays and 4/8/17-speed-row checkpoints at 49, 97, 121, 145, and 180 samples including the launch. The long window runs through 179 flight ticks at the ordinary simulator's cap. The replay uses the same sample limit for coarse traces, exact confirmation, and prepared-route re-verification. Each horizon starts from scratch. Timings are cumulative by speed-row checkpoint and exclude foreground verification and truth scoring. The verifier uses captured in-flight state and the recorded search budget. On 50 of the 187 pilot snapshots it also has the recorded energy outlook. All other snapshots rank using their supplied search budget. Truth scoring holds the roster fixed.
+
+```sh
+cargo build --release --bin devtool
+target/release/devtool prepared-verify --wave-horizons --limit 48 \
+    capture:90 capture:94 capture:97 capture:98 capture:179 capture:183 \
+    capture:185 capture:186 capture:187
+```
+
+**Release sweep.** The first panel uses the same 419 mature decisions from nine layouts as the earlier matched Newton comparison. The second uses up to 24 mature snapshots per game from the eight previous pilot games, yielding 187 decisions on four paired seeds. Each pilot database was copied and annotated with the referee's planet positions rounded to three decimal places. The planets are used only for scoring. The live recordings were left untouched. Re-run the same command with `--limit 24 --db COPY capture:ID` on each annotated copy.
+
+| Flight ticks | Older panel hits | Pilot panel hits | Pilot hits below 10 searched energy | Pilot hits by 33.3 ms of prep | Pilot full wave median / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 48 | 257 | 10 | 0 | 10 | 18.5 / 21.7 ms |
+| 96 | 311 | 49 | 8 | 49 | 26.0 / 31.2 ms |
+| 120 | 315 | 55 | 11 | 54 | 28.5 / 33.7 ms |
+| 144 | 317 | 70 | 13 | 70 | 30.5 / 36.3 ms |
+| 179 | 317 | 74 | 15 | 66 | 33.0 / 39.5 ms |
+
+The deadline column uses each configuration's latest speed-row checkpoint available at the cutoff. At 50 ms all 187 pilot cases had their full 17 rows at every horizon. In the older panel, 117 cases had less than 10 searched energy. Their hit counts were 5, 25, 28, 28, and 28. Likewise the ordinary policy selected 312 disclosed-map hits in the older panel and 62 on the pilot snapshots.
+
+The bigger pilot gain from 120 to 144 ticks was spread across three of the four paired seeds. Fourteen of the 15 newly selected hits were predicted to arrive beyond the shorter window, so the extra time was the source of nearly all of the gain. Per-seed pilot hits across the five horizons were 3/13/17/21/21, 4/22/22/22/23, 2/11/11/15/18, and 1/3/5/12/12. At 144 ticks the prepared choice with ordinary fallback selected 89 hits on the pilot panel, gaining 28 and losing one against ordinary targeting. Extending to the cap adds one net hit with that fallback. At the 33.3 ms cutoff the fallback totals are 62, 73, 78, 89, and 88. The 144-tick fallback gains on every paired seed at that deadline. For shared hits, the median wait-plus-flight change against ordinary targeting was zero. In the below-10 group the fallback combinations selected 17 hits at both 144 and 179 ticks, compared with 11 for ordinary.
+
+All 1,676 Newton and 48-tick result rows matched the previous replay on selected victims, speeds, timing, and hit labels. These are coverage and preparation measurements. A same-snapshot dev-profile run reproduced all 3,179 release choices and hit outputs. It took 36.1 ms median and 42.3 ms p95 at 144 ticks, and 38.4 ms median and 45.0 ms p95 at the cap. The 33.3 ms cutoff yielded 59 prepared hits and 81 with ordinary fallback at both longer windows. The 50 ms cutoff yielded all 70 and 74 prepared hits and the same 89 and 90 fallback hits as release. The two-tick deadline is applied to isolated release timings. The previous contended live pilot already observed a 97 ms p95 on the shorter wave. Gameplay effects still depend on background contention, later respawns, affordability, and races. Raw results are under `/tmp/einstein-wave-horizons.AMo0cg`.
+
+Claude Sonnet 5.5 challenged interpreting isolated p95 as deadline yield and treating the pilot snapshots as independent games. The review added a deadline sweep with ordinary fallback and a same-snapshot dev-profile timing run. The two panels stay separate. Both panels target on their captured fitted maps. The fallback selects the prepared choice when available, so it can also replace a true ordinary hit with a miss. OpenCode returned an execution error.
+
 ### Flex-mode replay screen
 
 ```sh

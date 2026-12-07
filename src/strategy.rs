@@ -1081,6 +1081,7 @@ pub struct TargetingPolicy {
     /// Hits kept in `Decision::top_hits` (offline exports record every hit).
     recorded_hits: usize,
     ranker: Ranker,
+    prepared_route_samples: usize,
 }
 
 impl Default for TargetingPolicy {
@@ -1097,6 +1098,7 @@ impl TargetingPolicy {
             pool: None,
             recorded_hits: RECORDED_HITS,
             ranker: Ranker::default(),
+            prepared_route_samples: prepared::MAX_TICKS + 1,
         }
     }
 

@@ -109,7 +109,15 @@ impl Wave {
         density: Density,
         mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
     ) -> Self {
-        let rays = Self::trace(own, &origin, belief, world, density, &mut approximate);
+        let rays = Self::trace(
+            own,
+            &origin,
+            belief,
+            world,
+            density,
+            HORIZON + 1,
+            &mut approximate,
+        );
         Self::index(origin, rays, density)
     }
 
@@ -119,6 +127,7 @@ impl Wave {
         belief: &MapBelief,
         world: WorldParameters,
         density: Density,
+        samples: usize,
         approximate: &mut impl FnMut(Vec2) -> Option<Vec2>,
     ) -> Vec<Ray> {
         let world = WorldParameters {
@@ -138,7 +147,7 @@ impl Wave {
                     belief.residual_correction.as_ref(),
                     &shot,
                     world,
-                    HORIZON + 1,
+                    samples,
                     &mut *approximate,
                 ) {
                     Ok(path) => (path.points, Some(path.termination)),

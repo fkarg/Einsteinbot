@@ -104,6 +104,7 @@ fn run(
                 speeds: &density.speeds[rows..end],
                 ..density
             },
+            rays::HORIZON + 1,
             &mut |p| tree.as_mut().and_then(|tree| tree.sample(p)),
         );
         let traced = started.elapsed().as_micros();

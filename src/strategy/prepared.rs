@@ -5,7 +5,7 @@ use crate::in_flight::{FlightPaths, InFlightShot, PredictedKill, predict_kills_w
 use crate::simulation::ProjectilePath;
 use std::time::{Duration, Instant};
 
-const MAX_TICKS: usize = 48;
+pub(super) const MAX_TICKS: usize = 48;
 const ENERGY_CAPS: [i32; 3] = [12, 24, 50];
 const RESIDUAL_AGREEMENT_QUALITY_WINDOW_TICKS: f64 = 4.0;
 const RESIDUAL_AGREEMENT_CHECKS: usize = 3;
@@ -257,6 +257,13 @@ fn roster(state: &BotState) -> Vec<(u32, Vec2)> {
 }
 
 impl TargetingPolicy {
+    /// Set the prepared-route simulation window, including the launch sample.
+    /// The ordinary targeting limit still bounds the window.
+    pub fn with_prepared_route_samples(mut self, samples: usize) -> Self {
+        self.prepared_route_samples = samples.max(2);
+        self
+    }
+
     pub(crate) fn refresh_projectiles(&self, state: &BotState, paths: &mut FlightPaths) {
         let Some(belief) = state.map_belief.as_ref() else {
             return;
@@ -656,7 +663,8 @@ impl TargetingPolicy {
     }
 
     fn route_samples(&self) -> usize {
-        (MAX_TICKS + 1).min(self.settings.max_simulation_ticks)
+        self.prepared_route_samples
+            .min(self.settings.max_simulation_ticks)
     }
 
     /// Simulate one control from our position on `state`'s belief, through its first player
@@ -965,6 +973,27 @@ fn corrected_velocity(
 mod tests {
     use super::*;
     use crate::protocol::ServerEvent;
+
+    #[test]
+    fn longer_prepared_route_can_be_verified_after_the_belief_changes() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 400.0, y: 100.0 });
+        let controls = [(2, 5, 0)];
+        let ordinary = TargetingPolicy::default();
+        assert!(ordinary.prepare_route_controls(&state, controls).is_empty());
+
+        let longer = TargetingPolicy::default().with_prepared_route_samples(97);
+        let routes = longer.prepare_route_controls(&state, controls);
+        for same_belief in [true, false] {
+            let (verified, _) = longer.verify_routes(&state, 5.0, &routes, same_belief, None);
+            let hit = verified.unwrap().choose(&state, 5.0, 0).choice.unwrap();
+            assert_eq!(hit.predicted_victim, Some(2));
+            assert_eq!(hit.velocity, 5);
+            assert!(hit.flight_ticks > 49 && hit.flight_ticks <= 97);
+        }
+    }
 
     #[test]
     fn launch_energy_weight_trades_flight_ticks_for_a_cheaper_verified_hit() {

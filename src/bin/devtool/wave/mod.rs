@@ -34,7 +34,7 @@ use std::io::Write;
 use std::time::Instant;
 use tiles::Tiles;
 
-pub(super) use live::{play, prepare};
+pub(super) use live::{play, prepare_with_samples};
 
 const MATURE_PATHS: u64 = 96;
 

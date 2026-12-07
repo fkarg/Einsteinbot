@@ -19,7 +19,7 @@ pub const PLAYER_RADIUS: f64 = 4.0;
 const ENERGY_RATE: f64 = 2.55;
 /// Energy at which a waiting bot stops waiting (the replays' cap, P20).
 const ENERGY_FULL: f64 = 52.0;
-const REPLAY_SAMPLES: usize = 2000;
+pub(super) const REPLAY_SAMPLES: usize = 2000;
 
 /// One chosen shot flown on the truth.
 #[derive(Clone, Debug, Default)]
