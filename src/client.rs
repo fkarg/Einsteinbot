@@ -597,6 +597,11 @@ fn run_session(
                         | ServerEvent::PlayerLeave { player_id } => {
                             if let Some(aim) = &mut aim {
                                 aim.player_changed(player_id);
+                                // An invalidated prepared result can trigger the ordinary
+                                // fallback. Let that path finish and apply its usual checks.
+                                if roster_changed && route_pool.is_none_or(|pool| pool.wave) {
+                                    aim.cancel();
+                                }
                             }
                             own_placement_changed = Some(player_id) == bot_state.own_id();
                             if own_placement_changed
@@ -2538,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_events_during_aim_and_discards_a_hit_after_the_victim_left() {
+    fn cancels_an_active_aim_when_the_victim_leaves() {
         assert_aim_invalidated_during_worker_search(false);
     }
 
@@ -2668,6 +2673,29 @@ mod tests {
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
+        let path = std::env::temp_dir().join(format!(
+            "einsteinbot-aim-invalidation-{own_launch}-{}-{}.sqlite",
+            std::process::id(),
+            now_unix_ms().unwrap()
+        ));
+        let log = Arc::new(Mutex::new(
+            Recording::spawn(
+                EventLog::create(
+                    &path,
+                    &CaptureMetadata {
+                        started_at_unix_ms: 1,
+                        process_id: std::process::id(),
+                        host: "localhost".into(),
+                        port: address.port(),
+                        client_name: "Einstein".into(),
+                        protocol_version: PROTOCOL_VERSION,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let worker_log = Arc::clone(&log);
         let tally = Arc::new(Mutex::new(SessionTally::new("Einstein")));
         let client_tally = Arc::clone(&tally);
         let client = std::thread::spawn(move || {
@@ -2682,7 +2710,7 @@ mod tests {
                 true,
                 TargetingSettings::default(),
                 &AtomicBool::new(true),
-                None,
+                Some(worker_log),
                 &feed,
                 &client_tally,
                 Some(pool),
@@ -2773,8 +2801,30 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, "u\n", "an invalidated aim sent a command");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reason: String = loop {
+            match db.query_row(
+                "SELECT json_extract(data_json, '$.reason') FROM diagnostics
+                 WHERE kind = 'target_discarded' ORDER BY sequence LIMIT 1",
+                [],
+                |row| row.get(0),
+            ) {
+                Ok(reason) => break reason,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    assert!(Instant::now() < deadline, "the search was not discarded");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
         socket.shutdown(Shutdown::Both).unwrap();
         client.join().unwrap().unwrap();
+        drop(db);
+        log.lock().unwrap().drain().unwrap();
+        drop(log);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reason, "cancelled");
     }
 
     #[test]

@@ -2150,6 +2150,31 @@ Two launches on repeats of the same layout carried a map-reset request about 5.6
 
 Distant targets were more common among slow launches across all archived shots. In the short run's active 0–12-tick band, shots at targets under 500 units missed 200 ms on 17 of 145 launches, and those at 500 units or more missed on 15 of 133. The distance split gives little evidence for prioritizing nearer targets as a latency fix. For the near-affordable cohort, also measure delay from first affordable tick so scheduled energy waits remain visible alongside avoidable delay. Raw captures, analysis and timing-build hash are in `jolly:/tmp/einstein-aim-timing.Qzoj4C`.
 
+### Cancelling obsolete aims and searching nearly affordable controls first
+
+Two independent changes were tested against the timed release of `c9bb255`. The cancellation build tells the aim worker to stop when an opponent moves, joins or leaves. The near-term build runs the first 12 ticks of affordable controls before the rest of the exact fallback. A race-safe hit can end that pass early. Otherwise it reuses the work and still searches the ordinary 60-tick window. The near-term pass runs after the mature-map screen when that screen does not yield a verified hit.
+
+The Jolly pilots used four paired six-player rate-8 layouts (69850–69853) per comparison, with 75-second rounds, randomized focal seats and matched maps and spawns. Each opponent lineup contained three ordinary Einsteinbots and two sample bots. Two pairs ran at once, with two logical CPUs for each focal bot and two for its Einsteinbot opponents. The two comparisons reused the same layouts, so their baseline games are repeats on the same seeds. All 1,612 timed launches matched their sent controls.
+
+| Pilot change | Kills/min | Points/min | Affordable request-to-launch p95 | Affordable launches taking at least 200 ms | 1–12 ticks estimated lateness p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cancel on roster changes | 41.0 → 52.6 | 45.2 → 55.4 | 233 → 233 ms | 10/168 → 9/166 | 83 → 161 ms |
+| Near-term exact pass | 42.0 → 40.2 | 44.0 → 44.6 | 283 → 231 ms | 18/145 → 12/165 | 194 → 49 ms |
+
+Estimated lateness subtracts the dispatch snapshot's predicted energy wait from dispatch-to-observed-launch time, floored at zero. It includes receipt time and can be affected by changes to energy after dispatch. The firing controller's own recorded lateness instead measures against the plan at send time. For the 1–12-tick cohort its p95 was 1 → 2 ticks with cancellation and 2 → 1 with the near-term pass.
+
+Cancellation reduced the affordable request-to-dispatch p95 from 85 to 13 ms, while dispatch-to-launch p95 rose from 97 to 137 ms. The total discard count rose from 244 to 360, with approximately 98 seconds of focal CPU per game in both arms. The near-term pass raised shots/min from 72.4 to 84.4, and hits per shot fell from 0.576 to 0.478. Four pairs leave room for large changes in either direction for kills/min.
+
+On 179 matched dispatch states from eight archived games, the near-term pass used fewer exact integrations four times and changed one choice. Both choices hit in disclosed-map replay. For that state, the predicted arrival moved from tick 16 to tick 21 while exact integrations fell from 2,145 to 1,704. Search p95 was effectively flat at both rates.
+
+The independent code review confirmed that a completed ordinary shot was already rejected after a roster change, including when a result was queued or positions returned to the original coordinates. It found two differences outside that path. An ordinary search with no shot can switch from a wait to a retry. The legacy prepared-route path can repeat verification where a roster rejection previously forced one ordinary search. This limits what the default-policy game comparison establishes about other modes. Claude returned a gateway rate-limit error and OpenCode model discovery failed. A fresh Codex reviewer found these differences and caught a regression test that could close its recorder before the diagnostic arrived. The test now leaves the recorder running until the diagnostic is visible.
+
+The cancellation confirmation used eight new paired layouts (69870–69877) with the same lineup, duration, and CPU allocation. All 1,601 timed launches matched. Already-affordable request-to-dispatch p95 fell from 188 to 16 ms and request-to-launch p95 fell from 334 to 200 ms. Launches taking at least 200 ms fell from 56/359 to 14/287, with a decline on all eight layouts. The mean paired change was −11.5 percentage points (95% t interval −15.9 to −7.1). For shots affordable in 1–12 ticks, estimated lateness p95 improved from 250 to 89 ms and launch p95 improved from 372 to 225 ms. Lateness against the send-time plan had a p95 of two ticks in both arms. Focal CPU was 99 → 98 s per game.
+
+Kills/min rose from 44.8 to 47.4 (+2.6, 95% paired t interval −7.9 to +13.1), and points/min rose from 48.1 to 51.0 (+2.9, −7.2 to +13.0). The latency result supports earlier cancellation in ordinary targeting. The implementation uses it with or without wave candidates and preserves the legacy prepared-route path, including its ordinary fallback. The game strength estimate still allows a loss. Raw data and analysis are under `jolly:/tmp/einstein-aim-opt.4qtW1W`. The timing, cancellation and near-term release binaries have hash prefixes `f7ada757ed8c`, `bd8a457d4143` and `b326e347540d`.
+
+The near-term confirmation used eight new paired layouts (69890–69897), with all 1,636 timed launches matched. For already-affordable shots worker p95 improved from 185 to 96 ms and request-to-launch p95 from 267 to 243 ms. Launches taking at least 200 ms were 26/343 and 28/351, with a paired change of +0.1 percentage points (95% t interval −5.3 to +5.6). For shots affordable in 1–12 ticks, request-to-launch p95 worsened from 299 to 380 ms and estimated lateness p95 from 112 to 191 ms. Kills/min changed from 47.3 to 43.8 (−3.5, 95% paired t interval −19.7 to +12.7), and points/min from 49.5 to 47.3. Keep the 60-tick search as the production policy. The 12-tick pass remains an experiment.
+
 ### Flex-mode replay screen
 
 ```sh
