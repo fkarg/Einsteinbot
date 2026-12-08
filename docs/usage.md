@@ -56,6 +56,8 @@ Defaults:
 
 **Several clients.** By default one invocation starts one session. `--clients N` starts a local manager with N concurrent loopback connections (maximum 16). Multiple clients are rejected for non-loopback hosts, because NewtonWars blocks same-IP remote duplicates. The clients use the same targeting policy with 8°, 10° and 12° angle-step variants.
 
+**macOS connection failures.** If the initial TCP connection fails, the bot prints a startup network report to stderr with the OS version, bot PID, and code-signing details. For a numeric destination, it shows the route, the IPv4 address on the route's interface when available, and two TCP probes with `/usr/bin/nc`. One uses Apple's `connectx` default and the other uses `connect` via `-O`, the same socket call as the bot. Each probe has a three-second timeout and sends no game commands. The bot still reports its original connection error.
+
 **Rate limit and byte budget** ([`src/rate_limit.rs`](../src/rate_limit.rs)).
 
 - **The server's limit.** NewtonWars gives every remote connection a 512-byte allowance and adds one byte every three loop steps, up to 512. Every byte it receives counts, newlines included. When a read takes the allowance below zero, the server does not queue or drop the excess: it closes the connection, and the address cannot reconnect for about 10 s. `127.0.0.1` and `::1` are exempt; every other address is limited.

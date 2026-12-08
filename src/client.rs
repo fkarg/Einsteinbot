@@ -1,3 +1,4 @@
+mod connect;
 mod recording;
 mod routes;
 mod wake;
@@ -318,6 +319,10 @@ pub fn run_with_route_preparation(
     }
     capture_result?;
     if let Some(error) = worker_error {
+        #[cfg(target_os = "macos")]
+        if let Some(failure) = error.downcast_ref::<connect::Failure>() {
+            failure.print_diagnostics();
+        }
         return Err(error);
     }
     Ok(())
@@ -368,8 +373,7 @@ fn run_worker(
     route_pool: Option<&RoutePool>,
     console: &mpsc::SyncSender<String>,
 ) -> ClientResult<()> {
-    let mut stream = TcpStream::connect((config.host.as_str(), config.port))
-        .map_err(|error| tcp_connect_error(&config.host, config.port, error))?;
+    let mut stream = connect::open(&config.host, config.port)?;
     run_session(
         &mut stream,
         name,
@@ -386,20 +390,6 @@ fn run_worker(
         route_pool,
         Some(console),
     )
-}
-
-fn tcp_connect_error(host: &str, port: u16, error: io::Error) -> io::Error {
-    let endpoint = host
-        .parse::<std::net::Ipv6Addr>()
-        .map_or_else(|_| format!("{host}:{port}"), |ip| format!("[{ip}]:{port}"));
-    let mut message = format!("cannot establish a TCP connection to {endpoint}: {error}");
-    if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::HostUnreachable {
-        message.push_str(
-            "\nmacOS can return this error when network policy blocks a process. \
-             If nc reaches the same endpoint, try running the bot directly from Apple Terminal.",
-        );
-    }
-    io::Error::new(error.kind(), message)
 }
 
 fn run_session(
@@ -2042,22 +2032,6 @@ fn read_prompt(reader: &mut impl Read) -> ClientResult<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_host_unreachable_explains_why_nc_can_still_work() {
-        let error = tcp_connect_error(
-            "192.168.8.8",
-            3490,
-            io::Error::from_raw_os_error(libc::EHOSTUNREACH),
-        );
-
-        assert_eq!(error.kind(), io::ErrorKind::HostUnreachable);
-        let message = error.to_string();
-        assert!(message.contains("cannot establish a TCP connection to 192.168.8.8:3490"));
-        assert!(message.contains("network policy blocks a process"));
-        assert!(message.contains("If nc reaches the same endpoint"));
-    }
 
     #[test]
     fn wave_batches_supplement_the_worker_and_reuse_only_matching_physics() {
