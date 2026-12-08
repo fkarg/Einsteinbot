@@ -54,13 +54,13 @@ Defaults:
 - It picks a random name from a curated list of well-known scientists (excluding Newton). Custom names must be printable ASCII and at most 15 bytes, matching the NewtonWars server limit.
 - It records parsed events to `einsteinbot.sqlite3` (see [Recording](#recording)).
 
-**Several clients.** By default one invocation starts one session. `--clients N` starts a local manager with N concurrent loopback connections (maximum 16). Multiple clients are rejected for non-loopback hosts, because NewtonWars blocks same-IP remote duplicates. The clients use the same targeting policy with 8°, 10° and 12° angle-step variants.
+**Several clients.** By default one invocation starts one session. `--clients N` requests up to 16 sessions. Loopback sessions start concurrently. For remote hosts, the first session starts immediately and the manager waits 22 seconds after each confirmed join before trying the next. This allows for NewtonWars' 600-step connection cooldown at both 60 and roughly 30 steps per second. A server that still restricts active connections to one per IP will refuse the next bot. The manager then stops trying to add bots and keeps the sessions already admitted. The clients use the same targeting policy with 8°, 10° and 12° angle-step variants.
 
 **macOS connection failures.** If the initial TCP connection fails, the bot prints a startup network report to stderr with the OS version, bot PID, and code-signing details. For a numeric destination, it shows the route, the IPv4 address on the route's interface when available, and two TCP probes with `/usr/bin/nc`. One uses Apple's `connectx` default and the other uses `connect` via `-O`, the same socket call as the bot. Each probe has a three-second timeout and sends no game commands. The bot still reports its original connection error.
 
 **Rate limit and byte budget** ([`src/rate_limit.rs`](../src/rate_limit.rs)).
 
-- **The server's limit.** NewtonWars gives every remote connection a 512-byte allowance and adds one byte every three loop steps, up to 512. Every byte it receives counts, newlines included. When a read takes the allowance below zero, the server does not queue or drop the excess: it closes the connection, and the address cannot reconnect for about 10 s. `127.0.0.1` and `::1` are exempt; every other address is limited.
+- **The server's limit.** NewtonWars gives every remote connection a 512-byte allowance and adds one byte every three loop steps, up to 512. Every byte it receives counts, newlines included. When a read takes the allowance below zero, the server closes the connection. `127.0.0.1` and `::1` are exempt. The upstream server separately starts a 600-step same-IP cooldown on each remote connection attempt.
 - **Its real rate.** The refill is the server's step rate divided by three. Measured on jolly from a LAN address (P28): 19.9 bytes per second with `throttle 16` (59.7 steps per second), more than 187 bytes per second for an unthrottled server under Xvfb. A Mac server measured at 30.5 steps per second refills only about 10 bytes per second.
 - **The client's mirror.** Each connection keeps its own copy of the allowance: it starts at 512 bytes and refills at 90% of the step rate measured on this connection divided by three (30.5 steps per second until measured), at most 16 bytes per second. It applies the same budget on loopback, where the server would not enforce it.
 - **What a command costs.** A shot is the angle line, for example `-45\n` (2-5 bytes), plus `v 5\n` (4-5 bytes) only when the velocity differs from what the server holds. The server resets the velocity to 10 on join and on a new map, both of which move the player, so the client sends the velocity again after any update of its own position. An energy request `u\n` is 2 bytes. Setup is `n NAME\n` and `b 8\n`, once.
@@ -245,7 +245,7 @@ The first Ctrl+C stops every session and prints a report for each recent map (th
 Then the client exits.
 
 - A second Ctrl+C exits at once, printing the in-memory part first if it is not out yet. The SQLite capture is then left without its end time.
-- A game that goes away (the server closes or drops a connection, for example `Broken pipe`) counts as the first Ctrl+C: the run stops with the same report and exits normally. A Ctrl+C after that exits at once.
+- An established connection that goes away (for example `Broken pipe`) counts as the first Ctrl+C. The run stops with the same report and exits normally. A refused remote extra stops further joins while the admitted clients keep playing.
 
 ## Recording
 

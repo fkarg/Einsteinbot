@@ -1,11 +1,13 @@
 mod connect;
 mod recording;
 mod routes;
+mod startup;
 mod wake;
 
 use self::recording::{Console, Recording};
 pub use self::routes::RoutePreparation;
 use self::routes::{RoutePool, RouteSearch};
+use self::startup::{Admission, RemoteRound, SessionStartup, wait_for_remote_client};
 use self::wake::TargetWake;
 use crate::config::AppConfig;
 use crate::dummy::commands_for_energy;
@@ -31,7 +33,7 @@ use crate::tui;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::{self, IsTerminal, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -53,6 +55,9 @@ type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// How long each recent map's estimate may settle before the stop-time statistics.
 const STOP_SETTLE: Duration = Duration::from_secs(1);
+// NewtonWars uses 600 server steps. Allow for both 60 Hz and older servers near 30 Hz.
+const REMOTE_CLIENT_SPACING: Duration = Duration::from_secs(22);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn run(config: &AppConfig) -> ClientResult<()> {
     let wave = config.targeting
@@ -80,6 +85,16 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
 pub fn run_with_route_preparation(
     config: &AppConfig,
     prepare: Option<RoutePreparation>,
+) -> ClientResult<()> {
+    let remote_spacing = (config.clients > 1 && !crate::config::is_loopback_host(&config.host))
+        .then_some(REMOTE_CLIENT_SPACING);
+    run_with_startup(config, prepare, remote_spacing)
+}
+
+fn run_with_startup(
+    config: &AppConfig,
+    prepare: Option<RoutePreparation>,
+    remote_spacing: Option<Duration>,
 ) -> ClientResult<()> {
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -235,7 +250,22 @@ pub fn run_with_route_preparation(
     .transpose()?
     .map(Arc::new);
     let mut workers = Vec::new();
+    let mut previous_admission = None;
+    let remote_round = remote_spacing.map(|_| Arc::new(Mutex::new(RemoteRound::default())));
     for (index, name) in names.into_iter().enumerate() {
+        let peer = if let Some((admission, spacing)) = previous_admission.take() {
+            let Some(peer) = wait_for_remote_client(&admission, &running, spacing, &name) else {
+                break;
+            };
+            Some(peer)
+        } else {
+            None
+        };
+        let ready = remote_spacing.map(|spacing| {
+            let (ready, admission) = mpsc::sync_channel(1);
+            previous_admission = Some((admission, spacing));
+            ready
+        });
         let config = config.clone();
         let target_pool = target_pool.clone();
         let routes = routes.clone();
@@ -245,7 +275,13 @@ pub fn run_with_route_preparation(
         let tally = Arc::clone(&tallies[index]);
         let stops = Arc::clone(&stops);
         let console = console.sender();
+        let remote_round = remote_round.clone();
         workers.push(std::thread::spawn(move || {
+            let mut startup = SessionStartup {
+                remote_round,
+                ready,
+                admitted: false,
+            };
             let result = run_worker(
                 &config,
                 index,
@@ -257,14 +293,26 @@ pub fn run_with_route_preparation(
                 target_pool,
                 routes.as_deref(),
                 &console,
+                peer,
+                &mut startup,
             );
+            tally.lock().unwrap().activity = Activity::Stopped;
+            if peer.is_some() && !startup.admitted {
+                if running.load(Ordering::SeqCst)
+                    && let Err(error) = &result
+                {
+                    tui::note(format!(
+                        "{name}: could not join ({error}); continuing with {index} client(s)"
+                    ));
+                }
+                return Ok(());
+            }
             // A game that goes away (the server closed or dropped the connection while the run
             // was going) ends the run like a first Ctrl+C: statistics, settle, exit.
             let lost = match &result {
                 Ok(()) => running.load(Ordering::SeqCst),
                 Err(error) => connection_lost(error.as_ref()),
             };
-            tally.lock().unwrap().activity = Activity::Stopped;
             if lost {
                 tui::restore();
                 if let Err(error) = &result {
@@ -279,6 +327,9 @@ pub fn run_with_route_preparation(
             }
             if lost { Ok(()) } else { result }
         }));
+    }
+    for tally in &tallies[workers.len()..] {
+        tally.lock().unwrap().activity = Activity::Stopped;
     }
     let mut worker_error = None;
     for worker in workers {
@@ -372,8 +423,16 @@ fn run_worker(
     target_pool: Option<Arc<rayon::ThreadPool>>,
     route_pool: Option<&RoutePool>,
     console: &mpsc::SyncSender<String>,
+    peer: Option<SocketAddr>,
+    startup: &mut SessionStartup,
 ) -> ClientResult<()> {
-    let mut stream = connect::open(&config.host, config.port)?;
+    if peer.is_some() && !running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut stream = match peer {
+        Some(peer) => TcpStream::connect_timeout(&peer, STARTUP_TIMEOUT)?,
+        None => connect::open(&config.host, config.port)?,
+    };
     run_session(
         &mut stream,
         name,
@@ -389,6 +448,7 @@ fn run_worker(
         target_pool,
         route_pool,
         Some(console),
+        startup,
     )
 }
 
@@ -407,13 +467,17 @@ fn run_session(
     target_pool: Option<Arc<rayon::ThreadPool>>,
     route_pool: Option<&RoutePool>,
     console: Option<&mpsc::SyncSender<String>>,
+    startup: &mut SessionStartup,
 ) -> ClientResult<()> {
     let mut planner = CommandPlanner::new(Instant::now());
     stream.set_write_timeout(Some(SOCKET_POLL_INTERVAL))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
     let welcome = read_prompt(stream)?;
     print!("{}", String::from_utf8_lossy(&welcome));
     io::stdout().flush()?;
+    if !running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     send_command(
         stream,
@@ -426,9 +490,13 @@ fn run_session(
             Instant::now(),
         )?,
     )?;
+
     // While still in text mode the server emits a fresh prompt after each command.
     // Consume the prompt following the name before switching to binary bot events.
     let _ = read_prompt(stream)?;
+    if !running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     send_command(
         stream,
         &event_log,
@@ -440,6 +508,11 @@ fn run_session(
             Instant::now(),
         )?,
     )?;
+    let admission_deadline = startup
+        .ready
+        .as_ref()
+        .map(|_| Instant::now() + STARTUP_TIMEOUT);
+    startup.admitted = admission_deadline.is_none();
 
     let aiming = targeting && !dummy;
     stream.set_read_timeout(Some(if aiming {
@@ -478,7 +551,9 @@ fn run_session(
         },
         MAX_ARM_LEAD_TICKS,
     );
-    poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
+    if running.load(Ordering::SeqCst) {
+        poll_energy(&mut firing, &mut planner, stream, &event_log, name)?;
+    }
     let mut buffer = [0u8; 4096];
     let mut full_search_next = false;
     // The latest finished shot (shooter, end): a reposition at its end was its kill.
@@ -494,9 +569,17 @@ fn run_session(
     // every session detects boundaries itself for its own targeting state and firing pause.
     let canonical = bot_index == 0;
     let feeds_map = targeting && !dummy && !oracle_map_for_policy && canonical;
+    let mut waiting_for_round = !canonical && startup.remote_round.is_some();
     'session: loop {
         if !running.load(Ordering::SeqCst) {
             break;
+        }
+        if !startup.admitted && admission_deadline.is_some_and(|until| Instant::now() >= until) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "server did not acknowledge bot protocol",
+            )
+            .into());
         }
         let read = if let Some(wake) = &mut target_wake {
             // Wake for the firing controller's next deadline, at most every 20 ms (a fixed 20 ms
@@ -520,6 +603,13 @@ fn run_session(
         };
         let received_at = Instant::now();
         match read {
+            Ok(0) if !startup.admitted => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed before acknowledging bot protocol",
+                )
+                .into());
+            }
             Ok(0) => {
                 tui::note(format!("{name}: server closed the connection"));
                 break;
@@ -535,6 +625,15 @@ fn run_session(
                 for event in parser.feed(chunk)? {
                     if !running.load(Ordering::SeqCst) {
                         break 'session;
+                    }
+                    if matches!(event, ServerEvent::OwnId { .. })
+                        && let Some(ready) = startup.ready.take()
+                    {
+                        let _ = ready.send(Admission {
+                            peer: stream.peer_addr()?,
+                            at: Instant::now(),
+                        });
+                        startup.admitted = true;
                     }
                     let now_ms = now_unix_ms()?;
                     let boundary = map_change.observe(&event);
@@ -721,6 +820,21 @@ fn run_session(
                         // A Planets boundary can arrive before the rest of the position burst.
                         positions.push((*player_id, *x, *y));
                     }
+                    if canonical
+                        && let Some(round) = &startup.remote_round
+                        && (boundary.is_some()
+                            || matches!(
+                                event,
+                                ServerEvent::PlayerPosition { .. }
+                                    | ServerEvent::PlayerLeave { .. }
+                                    | ServerEvent::OwnEnergy { .. }
+                            ))
+                    {
+                        round
+                            .lock()
+                            .unwrap()
+                            .observe(&event, boundary.map(|_| map_change.boundary_positions()));
+                    }
                     if oracle_map_for_policy {
                         if let ServerEvent::Planets { planets } = &event {
                             let mut belief = MapBelief::new(
@@ -774,7 +888,7 @@ fn run_session(
                             continue;
                         }
                         // On the end card the server simulates nothing: send no commands.
-                        let shot = if board.active() {
+                        let shot = if board.active() || waiting_for_round {
                             None
                         } else if dummy {
                             commands_for_energy(energy, &mut rand::rng()).map(|commands| {
@@ -819,6 +933,25 @@ fn run_session(
             report_board_change(&event_log, name, now_ms, change, "no_shot_finished")?;
             if let Some(aim) = &aim {
                 aim.cancel();
+            }
+        }
+
+        if waiting_for_round
+            && let Some(round) = &startup.remote_round
+            && let Some(id) = bot_state.own_id()
+            && let Some(position) = bot_state.player_positions().get(&id)
+        {
+            let round = round.lock().unwrap();
+            let progress = map_feed.progress();
+            // Confirm the join with a position both streams received. A reset between the
+            // TCP connect and its initial roster can make a pre-connect map snapshot stale.
+            let estimated_epoch = (aiming && !oracle_map_for_policy).then_some(progress.epoch);
+            if let Some(epoch) = round.confirm_join(id, position, estimated_epoch) {
+                tally.lock().unwrap().start_at_epoch(epoch);
+                local_boundary = progress
+                    .boundary_anchor
+                    .map(|(id, x, y)| vec![(id, f32::from_bits(x), f32::from_bits(y))]);
+                waiting_for_round = false;
             }
         }
 
@@ -1017,7 +1150,8 @@ fn run_session(
                 .own_id()
                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
                 && bot_state.player_positions().len() > 1;
-            if !aim.busy()
+            if !waiting_for_round
+                && !aim.busy()
                 && !bot_state.flex_projectile_limit_reached(targeting_settings.flex)
                 && !board.active()
                 && !awaiting_own_position
@@ -1112,6 +1246,7 @@ fn run_session(
         }
 
         if let Some(routes) = &mut routes
+            && !waiting_for_round
             && !board.active()
             && !awaiting_own_position
             && bot_state
@@ -2034,6 +2169,99 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn paced_clients_stop_scaling_after_a_refusal_and_keep_playing() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let spacing = Duration::from_millis(100);
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
+                            socket
+                                .set_read_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            return (socket, Instant::now());
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < until, "client did not connect");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            };
+            let read_command = |socket: &mut BufReader<TcpStream>| {
+                let mut line = String::new();
+                assert_ne!(
+                    socket.read_line(&mut line).unwrap(),
+                    0,
+                    "client disconnected"
+                );
+                line.trim().to_owned()
+            };
+            let admit = |mut socket: TcpStream, name: &str, player_id: u32| {
+                socket.write_all(b"welcome> ").unwrap();
+                let mut socket = BufReader::new(socket);
+                assert_eq!(read_command(&mut socket), format!("n {name}"));
+                socket.get_mut().write_all(b"> ").unwrap();
+                assert_eq!(read_command(&mut socket), "b 8");
+                socket.get_mut().write_all(&1u32.to_le_bytes()).unwrap();
+                socket
+                    .get_mut()
+                    .write_all(&player_id.to_le_bytes())
+                    .unwrap();
+                assert_eq!(read_command(&mut socket), "u");
+                socket
+            };
+
+            let (first, first_at) = accept();
+            let mut first = admit(first, "Einstein", 1);
+            let (second, second_at) = accept();
+            assert!(second_at.duration_since(first_at) >= spacing);
+            let _second = admit(second, "Curie", 2);
+            let (third, third_at) = accept();
+            assert!(third_at.duration_since(second_at) >= spacing);
+            drop(third); // NewtonWars denies admission by closing before the welcome prompt.
+            assert_eq!(
+                read_command(&mut first),
+                "u",
+                "the first bot must keep playing"
+            );
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        });
+        let config = crate::config::load_args(
+            [
+                "--name",
+                "Einstein",
+                "--clients",
+                "4",
+                "--port",
+                &address.port().to_string(),
+                "--no-record",
+                "--no-target",
+                "--no-tui",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+
+        let result = run_with_startup(&config, None, Some(spacing));
+        server.join().unwrap();
+        result.unwrap();
+    }
+
+    #[test]
     fn wave_batches_supplement_the_worker_and_reuse_only_matching_physics() {
         let settings = TargetingSettings::default();
         let policy = TargetingPolicy::new(settings);
@@ -2320,6 +2548,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut SessionStartup::default(),
             )
         });
         assert_eq!(
@@ -2484,6 +2713,7 @@ mod tests {
                 None,
                 routes.as_ref(),
                 None,
+                &mut SessionStartup::default(),
             )
         });
         // The pending fit has not finished when the bot fires, well within the former
@@ -2582,6 +2812,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut SessionStartup::default(),
             )
         });
         let (mut socket, _) = listener.accept().unwrap();
@@ -2721,6 +2952,7 @@ mod tests {
                 Some(pool),
                 None,
                 None,
+                &mut SessionStartup::default(),
             )
         });
 
@@ -2902,6 +3134,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut SessionStartup::default(),
             );
             drop(fitter);
             done_tx
@@ -3026,6 +3259,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut SessionStartup::default(),
             )
         });
         assert_eq!(

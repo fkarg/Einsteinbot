@@ -203,9 +203,6 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
     if clients == 0 || clients > 16 {
         return Err("clients must be between 1 and 16".to_owned());
     }
-    if clients > 1 && !is_loopback_host(&host) {
-        return Err("multiple clients are supported only for a loopback host".to_owned());
-    }
     let planets = if let Some(value) = cli.planets {
         Some(parse_count(&value, "--planets")?)
     } else if let Some(value) = env.planets {
@@ -369,7 +366,7 @@ fn parse_count(value: &str, source: &str) -> Result<usize, String> {
         .map_err(|error| format!("invalid {source} value {value:?}: {error}"))
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
@@ -422,7 +419,7 @@ fn help_text() -> &'static str {
        --no-oracle-map     Ignore Planets events for targeting (default)\n\
        --precompute-targets  Use legacy Newton preparation instead of the default wave\n\
        --no-precompute-targets  Use only ordinary trajectory search\n\
-       --clients N         Run N local bot connections (default: 1, max: 16)\n\
+       --clients N         Request N bot connections (default: 1, max: 16)\n\
        --db-path PATH      SQLite file (default: einsteinbot.sqlite3)\n\
        --planets N         Known planet count of the server's maps (fixed; default: estimated)\n\
        --learn-planets     Learn the planet count over the session from 24 (or from --planets N)\n\
@@ -713,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_clients_require_loopback_and_have_a_small_cap() {
+    fn multiple_clients_are_allowed_for_remote_hosts_with_the_same_cap() {
         let ParsedCli::Options(cli) = parse_args(["--clients", "2"].map(str::to_owned)).unwrap()
         else {
             panic!("expected parsed options");
@@ -726,7 +723,9 @@ mod tests {
         else {
             panic!("expected parsed options");
         };
-        assert!(resolve(cli, EnvOptions::default(), FileOptions::default()).is_err());
+        let config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
+        assert_eq!(config.clients, 2);
+        assert!(!is_loopback_host(&config.host));
 
         let ParsedCli::Options(cli) = parse_args(["--clients", "17"].map(str::to_owned)).unwrap()
         else {

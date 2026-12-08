@@ -74,6 +74,10 @@ impl SessionTally {
         }
     }
 
+    pub(crate) fn start_at_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+
     /// The shots of the current map epoch.
     pub fn current_game(&self) -> ShotTally {
         self.games.get(&self.epoch).cloned().unwrap_or_default()

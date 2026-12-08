@@ -3,9 +3,9 @@
 //! The server's limiter (`network.c`, `update_limits` and the `recv` path): every remote
 //! connection starts with 512 bytes and gains one byte every three loop steps, capped at 512.
 //! Each `recv` subtracts the bytes read; when the allowance drops below zero the server
-//! disconnects the client (no queueing, no partial drop) and the address cannot reconnect for
-//! about 10 s. Loopback (`127.0.0.1`, `::1`) is exempt. The refill is per loop step, so its
-//! wall-clock rate is the server's step rate divided by three: about 20 bytes per second at
+//! disconnects the client (no queueing, no partial drop). The server tracks its cooldown on
+//! remote connection attempts separately. Loopback (`127.0.0.1`, `::1`) is exempt. The refill
+//! per second is the server's step rate divided by three: about 20 bytes per second at
 //! 60 steps per second, about 10 at the 30.5 steps per second measured from local Mac servers.
 //!
 //! [`ByteBudget`] mirrors that allowance on the client side from the step rate measured on this
