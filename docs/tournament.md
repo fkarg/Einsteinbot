@@ -318,14 +318,14 @@ The tournament should answer three questions. How strong are current and histori
 
 | Format | Role | Setup |
 |---|---|---|
-| 2v2 with passive targets | Primary format for strength and history | Start with two passive targets and compare two, three, and four in the pilot. Use one focal bot and one fixed partner per side to compare individual entries. Test same-build pairs separately. |
+| Four active players with passive targets | Candidate reference format | Assign two nominal duels within ordinary FFA. Compare two, three, and four passive targets, and match the first nominal duel to standalone games. |
 | 1v1 with passive targets | Secondary format for individual strength | Start with two passive targets. Check whether a larger count improves repeatability before expanding this panel. |
 | 1v1 without passive targets | Sensitivity check | Use a smaller panel. A spawn or early energy advantage can compound through kills and respawns, so report how often the margin changes across layouts. |
 | Open FFA | Multiplayer placement | Start with six active seats, two instances each from three entries, and at least two passive targets. Everyone plays for their own score. Rotate the entries and balance the seats. |
 
-The working hypothesis is that **2v2 with passive targets gives the most stable margins**. Passive targets provide alternate shots and energy opportunities when an active opponent is hard to reach. They may also reward fast target farming, so compare both the full referee score and points and kills against active opponents. Passive targets drain input, never fire, and respawn under the normal rules. Use the same passive client throughout.
+The working hypothesis is that four active players yield more stable strength estimates per host-hour. All four can target each other. The nominal pairs share the same layout, combat and energy economy. Carry both pairs and both seat mirrors together as one layout block. Compare the direct first-pair margin to a standalone duel on the same planet layout and active starting positions.
 
-Define 2v2 before scoring it. Check how allies are identified, whether participants can use that information, and what happens to energy, bounties, and respawns on friendly hits. If the harness only groups FFA scores after the match, label the result **team-summed FFA** and keep it separate from team play.
+Passive targets drain input, send keepalives, never send firing commands and respawn under the normal rules. They provide alternate shots and energy from kills. Keep the full referee scores and separate direct-pair, other active, same-side and passive-victim points and kills. Opposing-active points share helps separate pace from performance. Compare each passive count as a distinct game condition because its energy and respawns also affect active combat. Passive debris kills still belong in the referee total.
 
 ### Format and duration pilot
 
@@ -338,7 +338,7 @@ Recent captures with roughly five to seven minutes between observed boundaries m
 
 ### Score share and predicted margins
 
-Keep authoritative points, kills, deaths, and the active/passive target split. For duels and team formats, fit an offline strength rating from each side's share of combined referee points. Anchor a pinned reference build at zero. In the reference format a 100-point rating gap doubles the expected scoring odds, corresponding to two-thirds of the combined points. Fit total scoring pace separately by format and duration. For example, two-thirds of 120 combined points implies a predicted score of 80–40. Keep scoreless matches in pace and draw summaries.
+Keep authoritative points, kills, deaths, and the active/passive target split. For standalone duels and the four-active format, test an offline strength rating from each side's share of combined referee points. Anchor a pinned reference build at zero. In the reference format a 100-point rating gap doubles the expected scoring odds, corresponding to two-thirds of the combined points. Fit total scoring pace separately by format and duration. For example, two-thirds of 120 combined points implies a predicted score of 80–40. Keep scoreless matches in pace and draw summaries.
 
 Fit on whole layout blocks and check on held-out layouts and at least one opponent pairing. Allow format-specific calibration and check for persistent matchup effects. Publish the expected point margin, a prediction interval for one fresh match, and an interval for the mean over a stated number of fresh layouts. Report separate ratings if the shared scale consistently mispredicts a format. Keep the existing Plackett–Luce placement leaderboard for open FFA.
 
@@ -353,7 +353,26 @@ Fit on whole layout blocks and check on held-out layouts and at least one oppone
 
 - Start with a small compute sweep of the current build, the nearest external anchors, and one older milestone. Compare three candidate budgets, such as one, two, and four pinned logical CPUs per bot, subject to Jolly's CPU topology. Report the exact affinity, explicit thread cap if available, observed CPU use, host load, and server tick pace. Keep competing processes on disjoint CPU sets or run sequentially. Treat Low Power Mode as its own condition.
 - Run equal-budget matches to compare entries under a common constraint. In a separate comparison, lower just the focal bot's budget against fixed opponents to measure its own degradation. Report the change in points and rating, plus receive lag and missed or late actions where measured. Keep compute sensitivity out of the reference rating unless the reference budget changes.
-- Extend the referee-based harness with a versioned match manifest for entrant builds, roles, seats, passive count, seed, duration, energy and bounty settings, flags, and compute allocation. Verify mirrored planet and spawn layouts, all expected joins, round completeness, referee score reconciliation, and server pace. Record disconnects and timeouts with explicit reasons. Publish availability failures alongside scores.
+- The history runner freezes entrant builds, roles, seats, passive count, seed, duration, energy and bounty settings, flags and compute allocation in its manifest and runtime record. The scorer verifies mirrored planets and spawns, admission, round completion and referee scores. It reports pace, disconnects and availability alongside results.
 - Keep the working-strength panel separate from experiments with energy penalties, flex rules, or low power. Archive the manifest, referee logs, and per-layout results so the same panel can be rerun after future changes.
 
-The execution order is format and duration pilot, coarse history ladder, targeted before/after confirmations, then flex and compute follow-ups. This is a draft protocol. Wait for the main session's optimization experiments to finish before launching a tournament.
+The execution order is format and duration pilot, coarse history ladder, targeted before/after confirmations, then flex and compute follow-ups.
+
+### Running the format pilot
+
+Use [`history_plan.py`](../scripts/tournament/history_plan.py) to freeze 12 layout seeds and both seat orientations. The 104 scheduled games include 72 four-active games across the three passive counts, 24 standalone duels with two passives and eight standalone duels without passives. Each scored game runs 300 seconds with hidden planets at regeneration rate 3. The four-game smoke uses its own seed and runs 75 scored seconds per game.
+
+The reference uses one process per active seat and one physical CPU per active process. Each connection has its own source address and is charged by the normal referee limiter. Einsteinbot's `--clients 2` shares a belief, process CPU allocation and source address under the current shim and uses different targeting angle grids on the two sessions. A shared-estimator comparison would need its own network setup and manifest.
+
+The December 9 smoke passed all four mirrored games on seed 89200 with official score reconciliation, complete remote-limited rosters, passive keepalives and no passive angle commands. All active bots issued angles, and Savo reported model and aim-worker results. The operator pause drained both active games and left two pending. Resume completed the remaining games with the same supervisor. The format pilot uses seeds 89300–89311 and two disjoint physical CPU lanes.
+
+On Jolly, the pinned builds, `entrants.json`, generated manifests, `run-smoke` and `run-pilot` are under `~/nw-tournament/history-20261209`. The full supervisor uses tmux session `nw-history-pilot`. From that directory, operate the run with these commands:
+
+```sh
+python3 runner/history_run.py status pilot
+python3 runner/history_run.py pause pilot
+python3 runner/history_run.py resume pilot
+python3 runner/history_score.py pilot > pilot-score.json
+```
+
+Pause stops scheduling and drains active games, which can take up to the remainder of a five-minute round plus cleanup. Check that status reaches `paused` or `complete` before suspending Jolly. Resume clears the persistent marker. If the supervisor exited, rerun the same `run-pilot` recipe in tmux to continue with the frozen manifest and build hashes. Completed games stay completed, and interrupted or failed attempts remain visible in availability. Use the drain command for routine interruption.

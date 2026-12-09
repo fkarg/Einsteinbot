@@ -1,0 +1,92 @@
+"""Contract tests for the seeded tournament supervisor."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import history_run as runner
+
+
+class RefereeProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.expected = [
+            {"slot": 0, "name": "E-A", "address": "127.0.10.10"},
+            {"slot": 1, "name": "G-B", "address": "127.0.10.11"},
+        ]
+
+    def test_requires_matching_remote_join_names_and_full_final_scores(self):
+        progress = runner.RefereeProgress(self.expected)
+        lines = [
+            "REFEREE\tjoin\tslot=0\tip=::ffff:127.0.10.10\tlocal=0",
+            "REFEREE\tname\tround=0\tslot=0\tname=E-A",
+            "REFEREE\tjoin\tslot=1\tip=127.0.10.11\tlocal=0",
+            "REFEREE\tname\tround=0\tslot=1\tname=G-B",
+            "REFEREE\tround_start\tround=1\twall_ms=1000",
+            "REFEREE\tround_end\tround=1\twall_ms=301000",
+            "REFEREE\tscore\tround=1\tslot=0\tkills=41\tdeaths=12\tname=E-A",
+            "REFEREE\tscore\tround=1\tslot=1\tkills=12\tdeaths=41\tname=G-B",
+        ]
+        for line in lines[:-1]:
+            progress.observe(line)
+        self.assertFalse(progress.complete)
+        progress.observe(lines[-1])
+        self.assertTrue(progress.complete)
+        self.assertEqual(progress.started_ms, 1000)
+        self.assertEqual(progress.ended_ms, 301000)
+
+    def test_rejects_exempt_or_wrong_slot_join(self):
+        for slot, address, local in [(0, "127.0.10.10", 1), (1, "127.0.10.10", 0)]:
+            with self.subTest(slot=slot, local=local), self.assertRaises(RuntimeError):
+                runner.RefereeProgress(self.expected).observe(
+                    f"REFEREE\tjoin\tslot={slot}\tip={address}\tlocal={local}"
+                )
+
+    def test_rejects_scored_start_before_full_admission(self):
+        progress = runner.RefereeProgress(self.expected)
+        progress.observe("REFEREE\tjoin\tslot=0\tip=127.0.10.10\tlocal=0")
+        with self.assertRaisesRegex(RuntimeError, "start"):
+            progress.observe("REFEREE\tround_start\tround=1\twall_ms=1000")
+
+
+class PersistenceTest(unittest.TestCase):
+    def test_completed_and_failed_games_are_not_rescheduled(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name, state in [("complete", "complete"), ("failed", "failed"), ("interrupted", "running")]:
+                folder = root / name
+                folder.mkdir()
+                (folder / "result.json").write_text(json.dumps({"state": state, "game": {"id": name}}))
+            games = [{"id": name} for name in ("complete", "failed", "interrupted", "new")]
+            self.assertEqual(runner.pending_games(root, games), [{"id": "new"}])
+            interrupted = json.loads((root / "interrupted" / "result.json").read_text())
+            self.assertEqual(interrupted["state"], "failed")
+            self.assertIn("interrupted", interrupted["reason"])
+
+    def test_manifest_cannot_be_replaced_on_resume(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            request = b'{"version":1,"games":[]}\n'
+            runner.freeze_manifest(root, request)
+            runner.freeze_manifest(root, request)
+            with self.assertRaisesRegex(RuntimeError, "manifest"):
+                runner.freeze_manifest(root, b'{"version":1,"games":[1]}\n')
+            self.assertEqual((root / "manifest.json").read_bytes(), request)
+
+    def test_operator_pause_persists_across_independent_commands(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "manifest.json").write_text('{"version":1,"games":[]}\n')
+
+            def invoke(command):
+                return subprocess.check_output(
+                    [sys.executable, runner.__file__, command, str(root)], text=True
+                )
+
+            invoke("pause")
+            self.assertTrue(json.loads(invoke("status"))["pause_requested"])
+            invoke("resume")
+            status = json.loads(invoke("status"))
+            self.assertFalse(status["pause_requested"])
+            self.assertFalse(status["supervisor_active"])
