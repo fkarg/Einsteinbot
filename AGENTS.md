@@ -22,12 +22,12 @@ Optimization targets: kills/min, and by proxy map accuracy (for the estimator), 
 - Update the README performance section when a landed change alters measured results. Identify the build and the independent games, counting duplicates once.
 - For local client checks, reuse an existing NewtonWars listener on port 3490.
 
-## Session state and reference
+## Documentation
 
 - [How Einsteinbot learns and aims](docs/how-it-works.md) for the model and policy overview.
-- [Experiments and lessons](docs/experiment-guide.md) for measured tradeoffs, failed ideas, and links to the [chronological design log](docs/brainstorms/2026-11-13-newtonwars-bot.md).
+- [Experiments and lessons](docs/experiment-guide.md) for measured tradeoffs, failed ideas, and links to the original records in Git history.
 - [Runtime contracts](docs/runtime-contracts.md) for implementation guarantees and module interactions.
 - [Usage and development builds](docs/usage.md) for setup, options, capture behavior, and tools.
 - Commit periodically. Live bot binary has the tuned optimum, pareto-optimal alternatives with different tradeoffs may persist as an arm in devtool.
 
-Keep project-wide instructions and pointers here. Update the linked docs as runtime behavior, operator guidance, and research findings change.
+Keep project-wide instructions and pointers here. Update the relevant reference as runtime behavior or operator guidance changes. Keep detailed research records in Git history and summarize results that explain the current design in the experiment guide.

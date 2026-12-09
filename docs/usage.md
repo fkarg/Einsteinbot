@@ -159,7 +159,7 @@ impact.
 
 To repeat the screen, run `cargo run --bin devtool -- flex-replay CAPTURE 24`
 for each of the five captures and compare their mature results.
-[Experiment details](brainstorms/2026-11-13-newtonwars-bot.md#flex-mode-replay-screen)
+[Experiment details](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/brainstorms/2026-11-13-newtonwars-bot.md#flex-mode-replay-screen)
 
 ## Planet count
 
@@ -312,7 +312,7 @@ Compares flat, learned and oracle-map targeting on deterministic synthetic world
 
 ### devtool
 
-`devtool` collects the offline evaluation and diagnosis tools (P14; it replaces `field_scorecard`, `targeting_report`, `capture_learning_scenarios` and the `diagnose_replay`/`diagnose_baseline` test harnesses). Disclosed or generated planets score the default replays. Explicit oracle and degradation experiments can also provide known or modified geometry to targeting. Estimator fits always learn from observations. `cargo run --bin devtool -- <subcommand> --help` lists each subcommand's options.
+`devtool` runs offline evaluation and diagnosis. Disclosed or generated planets score the default replays. Explicit oracle and degradation experiments can also provide known or modified geometry to targeting. Estimator fits always learn from observations. `cargo run --bin devtool -- <subcommand> --help` lists each subcommand's options.
 
 ```sh
 cargo run --release --bin devtool -- eval --world synth:7001:24 --paths 60 --out metrics.json
@@ -328,16 +328,10 @@ cargo run --release --bin devtool -- games --from 53
   - `--config cfg.json` sets estimator settings (`estimator`, incl. `estimator.search` constants) and targeting constants (`targeting`); missing keys take the defaults, unknown keys are errors. Results are cached in `target/devtool-cache` by (git revision, config hash, world, fidelity, mode); builds from uncommitted source are not cached.
 - **`degrade`** runs the D1-D6 degradation ladders: the belief is the true map with one controlled error (D1 drop planets, D2 displace the planet nearest the shot, D3 resize it, D4 add a phantom, D5 targets moved after the decision, D6 jitter every planet); the chosen shot flies on the true map. Per rung: hit rate, predicted-hit rate, overconfidence gap, perfect-map hits lost, median miss distance.
 - **`games`** lists the independent games of a database: maps with the same planets that share a recorded path are one game (for example capture 54's maps are captures 53 and 55).
-- **`capture-report`** (formerly `targeting_report`) analyzes recorded paths without fitting: exact repeats, spatial overlap, short paths, oracle path RMSE; `--compare-policy` compares the coverage penalty against zero on the same histories.
+- **`capture-report`** analyzes recorded paths without fitting: exact repeats, spatial overlap, short paths, oracle path RMSE; `--compare-policy` compares the coverage penalty against zero on the same histories.
 - **`schedule`** replays a world under live timing (one path every `--period-ms`, slices in between) and reports the publish lag. Not deterministic. The summary's `slice_stops` counts why each search slice ended (search finished, evaluation budget, pre-empted by a path, yielded an opening birth, wall ceiling) and why full-row refits were cut. `--opening-quality` adds field-accuracy times on the first-12-path region, including `mean_explored_rmse_ratio`, the time-weighted mean explored RMSE over the replay relative to flat (continuous, so it jumps less than the threshold times). `scripts/paced_panel.sh` runs arms over a layout panel and `scripts/paired_compare.py` compares them ([protocol](estimator-evaluation.md#comparing-variants-in-replay)).
 - **Targeting and firing diagnostics.** `aim-pool-data` exports ranked hits, path features and disclosed-map labels from recorded decisions. `eval --mode targeting --compare-opponent-forecast` compares the race forecasts against an arm with those forecasts disabled. `prepared-verify` reports preparation and verification cost on recorded decisions. `firing-replay` replays the energy ledger and step clock, including how often different send leads would arrive late.
-- **Tuning loop.** `scripts/p14_study.py` tunes estimator search constants and targeting constants with Optuna (TPE, Wilcoxon racing over worlds, CPU and spurious-planet constraints) on `devtool eval` metrics, keeps the default configuration in every comparison and evaluates a fixed held-out set once at the end; `scripts/p14_holdout_report.py` prints the paired comparison (`docs/estimator-experiments.md`, "P14 results").
-
-### Library modules
-
-- `map` computes NewtonWars planet acceleration and its first and second spatial derivatives.
-- `simulation` reproduces the source's 25-substep velocity-Verlet path and exposes position and reconstructed-acceleration residuals.
-- The `estimator` module's evaluation helpers (`shot_observations`, `position_rmse`, `shot_position_rmse`) score a map against recorded paths.
+- **Tuning loop.** `scripts/p14_study.py` tunes estimator search constants and targeting constants with Optuna (TPE, Wilcoxon racing over worlds, CPU and spurious-planet constraints) on `devtool eval` metrics, keeps the default configuration in every comparison and evaluates a fixed held-out set once at the end; `scripts/p14_holdout_report.py` prints the paired comparison (see [archived estimator experiments](estimator-experiments.md)).
 
 ## Paired games on jolly
 
