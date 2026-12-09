@@ -1,15 +1,15 @@
 # Bot tournament: opponents, rating and plan
 
-The [next tournament protocol](#9-history-and-strength-tournament-protocol) covers the Git history ladder, flex modes, passive targets, and compute limits. Execution is deferred until the main session's optimization experiments finish.
+The [December 9 tournament protocol](#9-history-and-strength-tournament-protocol) covers the Git history ladder, flex modes, passive targets, and compute limits. The protocol describes the planned strength comparison.
 
-Status 2026-11-28: research and proposal; the harness (P27) is implemented (section 6), the pilot ran (section 7), work is paused (section 8).
+The November 28 pilot and its pause are historical. See [harness usage](#6-harness-p27-how-to-run) for that pilot's runner and [the December 9 protocol](#9-history-and-strength-tournament-protocol) for the later match formats and comparison rules.
 
 Pilot announcement (P27, 2026-11-28 01:40 local): main league 2 parallel servers x 2 blocks x
 5 rounds (20 rounds of 300 s) and oracle league 1 server x 2 blocks x 5 rounds, concurrently
 on jolly. Expected wall time about 1 h; CPU at most about 30 cores for that hour (12 heavy bots
 pinned to 2 cores each plus servers and light bots), so at most about 30 core-hours.
 
-Earlier text below this line is the original research. Claims are marked
+Sections 1–8 preserve the November research, harness, and pilot. Claims are marked
 **observed** (checked in source or on the registry on 2026-11-28), **reported** (the author's own
 claim, not reproduced) or **inferred**.
 
@@ -50,7 +50,7 @@ is a separate reimplementation of the game, not compatible. False positives chec
 ## 2. What the server gives a referee
 
 These facts decide the harness design (all **observed** in `../NewtonWars`, upstream commit
-`5f25791`, which is the latest upstream commit):
+`5f25791` as inspected on November 28):
 
 | Fact | Consequence |
 |---|---|

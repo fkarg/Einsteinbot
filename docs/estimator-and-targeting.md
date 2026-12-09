@@ -1,12 +1,12 @@
 # Estimator and targeting model
 
-This reference explains the physics, likelihood, incremental planet search, and shot selection. See the [runtime contracts](runtime-contracts.md) for implementation guarantees and [benchmarks](benchmarks.md) for measurements.
+Optional mathematical detail for [How Einsteinbot learns and aims](how-it-works.md). This page derives the gravity measurements, likelihood, and model selection. See the [runtime contracts](runtime-contracts.md) for operational invariants and [benchmarks](benchmarks.md) for measurements.
 
 ## Terms
 
 These terms are also used in the benchmark report.
 
-- **Path**: the positions of one shot, one per game tick (the server computes each tick in 25 substeps), from launch until it hits a player or a planet or leaves the battlefield (the playing field). Every player sees every shot, so all paths are data.
+- **Path**: the positions of one shot, one per game tick, from launch to termination. The server broadcasts the path when it finishes.
 - **Map**: one set of planets. The server switches to a new map from time to time, usually without saying so. A **map boundary** is the moment the bot detects a switch; it then forgets everything about the old map.
 - **End card**: the scoreboard shown when a round ends. The server stops moving shots then, so the bot stops firing.
 - **Belief**: the bot's current estimate of the map, a list of planets with centre, radius, and mass. The estimator **publishes** as it fits new paths. Targeting aims with a published snapshot.
@@ -15,11 +15,11 @@ These terms are also used in the benchmark report.
 - **Fog of war**: where unseen planets could still be: per place, the chance that an unseen planet's centre lies within 100 units ([fog of war](benchmarks.md#estimator-fog-of-war)).
 - **Birth, death**: the search adding a planet to the belief or removing one.
 - **Evidence**: the score that decides how many planets the belief has: how well the map explains the rows, minus a penalty per planet ([section 4](#4-model-selection-how-many-planets)).
-- **Cap**: the most planets the belief may hold: $N$ if you pass a known planet count with `--planets N`, otherwise 32.
+- **Cap**: the most planets the belief may hold. See [planet-count settings](usage.md#planet-count).
 - **Residual correction**: extra pull that targeting adds where observed paths bend in a way the belief does not explain yet ([section 6](#6-aiming-on-an-imperfect-map)).
 - **Capture**: one map recording in SQLite with shared world events and per-bot decisions. Captures are numbered ("capture 55").
 - **World**: one map used for measurement. *Live* worlds are captures of real games; *synthetic* worlds are generated maps with simulated shots. *Dev* worlds were used while tuning; *held-out* worlds were run once afterwards, to check that the tuning did not just fit the dev worlds.
-- **Truth**: the real planets, known for synthetic worlds and for live games run with `sendplanets 1`. It only scores the bot, never feeds it.
+- **Truth**: the real planets, known for synthetic worlds and for live games run with `sendplanets 1`. It scores estimator and targeting results. Explicit oracle targeting can also aim using the disclosed planets.
 - **Replay**: feeding recorded observations or decision snapshots to the bot offline. Determinism depends on the replay settings and whether wall-clock limits affect the work.
 - **Recall, spurious**: recall counts true planets with an estimated planet within 2 units; spurious counts estimated planets with no true planet within 15 units.
 - **True hit**: a replay flies the shot the bot chose on the true map; it is a true hit if it hits a player there.
@@ -108,10 +108,10 @@ The process stands only for the *distant* population: a single planet nearer tha
 <details>
 <summary>How the noise scalars are estimated, and the calibration evidence</summary>
 
-- **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. A new path is fitted under scalars estimated from earlier paths only, so its own signature cannot be absorbed as noise.
+- **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. The smooth-process parameters are fitted from earlier paths. A second joint fit can include the current path. Only its white-noise estimate is kept, so a smooth bend on that path cannot widen the smooth model used to fit it.
 - **Exact whitening in linear time.** The rounding floor and the process form one linear-Gaussian state-space model (a linear recursion along the path) per path and axis. A Kalman filter therefore whitens residuals and Jacobian columns exactly in $O(\text{rows})$, with gains that do not depend on the data.
 - **Calibration with maps held fixed** (2 synthetic worlds and 1 live capture, 32 paths). True maps give $\chi^2$/row 0.82-0.84 and lag-1 autocorrelation about -0.07. Maps missing 4 planets give 0.89-0.98 and -0.01 to 0.26, scored on rows farther than $\rho_0$ from a missing planet (nearer rows are left to births). Adding the $\rho_0$ cutoff raised recall after 8 paths on the dev worlds from 62 to 103 (P13 in [`docs/estimator-experiments.md`](estimator-experiments.md)).
-- **Expected unseen count $N_u$.** It is $N - K$ when the planet count $N$ is given (`--planets`). Otherwise it is the mean of $N - K$ under a prior on $N$: a Gaussian on the integers with centre 24 (the NewtonWars default count) and sd 4, conditioned on $N \ge K$. That prior is a choice, not calibrated.
+- **Expected unseen count $N_u$.** For the noise model, use $N - K$ when the count is fixed. Otherwise take the mean of $N - K$ under the count prior, conditioned on $N \ge K$. The noise model floors this value at 0.5. See the [count contract](runtime-contracts.md#estimator-and-residual-field) for the prior and the separate fog estimate.
 
 </details>
 
@@ -139,29 +139,14 @@ A planet is born only from path data ([`src/estimator/search.rs`](../src/estimat
 4. **Adopt on evidence.** Keep the best one if the evidence rises.
 5. **Death trial.** Drop a weak planet, refit, and compare.
 
-A shot that ends on a planet's surface is evidence that a surface is there, within one substep of travel. It never creates a planet, and a contact that no found planet explains costs the same bounded amount for every map, so it neither drags nor repels planets. An observed tick inside a planet disk is penalized.
+A shot that ends on a planet's surface is evidence that a surface is there, within one substep of travel. In the default search, a contact constrains a proposed or existing planet's surface while births depend on trajectory evidence. The likelihood includes a bounded background term for contacts that no fitted planet explains. An observed tick inside a planet disk is penalized.
 
 Maps obey the geometry of the NewtonWars map generator (`initPlanets`). Every centre lies at least its radius inside the battlefield, and no two planets touch. The fit enforces the first and penalizes any overlap; it never steps to, and the search never keeps, an overlap of 5 units or more (the 5 units allow for estimation error).
 
-**Scheduling.** The search is resumable. For each new path:
-
-```mermaid
-sequenceDiagram
-    participant G as Game
-    participant E as Estimator
-    participant T as Targeting
-    G->>E: completed path
-    E->>E: local refit of planets within 100 units
-    E->>T: publish map at once
-    loop up to 6 slices of 300 evaluations, 250 ms ceiling each
-        E->>E: continue pending births and deaths
-    end
-    E->>E: full-row refit of the published map
-    E->>T: publish map with covariance
-```
-
-- One *evaluation* computes the residuals for one trial map. Evaluation counts, not wall time, bound the work, so a replay is deterministic unless a 250 ms ceiling cuts a slice.
-- The search fits *thinned* rows: at most 1000, two per 14-unit cell. The *full-row refit* (also called the *polish*) refits the published map on all rows and also gives the parameter covariance, the belief's uncertainty.
+**Scheduling.** The search fits a spatially thinned set of rows. A later
+full-row refit, also called the *polish*, refines the published parameters and
+estimates their local covariance. The [runtime contract](runtime-contracts.md#estimator-and-residual-field)
+describes the work budgets and publication order.
 
 **Solver.** Every fit is Levenberg-Marquardt, the standard method for nonlinear least squares, in logistic coordinates that keep each centre and radius in its allowed range. It is a port of Moré's MINPACK trust region ([`src/estimator/lm.rs`](../src/estimator/lm.rs)) whose QR factorization of the whitened Jacobian $J$ is computed in parallel, one block of paths at a time. That gives the same pivoted QR as the dense method, without forming $J$ in one piece or the normal equations $J^\top J$ (P12b in [`docs/estimator-experiments.md`](estimator-experiments.md)).
 
@@ -169,36 +154,12 @@ sequenceDiagram
 
 **Residual correction.** While the map is incomplete, the model-error process of section 3 is not just noise. Given a path's residuals, a Kalman filter (forward) plus a Rauch-Tung-Striebel smoother (backward) gives the exact posterior mean of the unexplained field along that path ([`src/estimator/residual.rs`](../src/estimator/residual.rs)). Targeting adds that correction to the planet field near observed paths. Spreading it off the paths (Matérn-3/2 decay at the correlation length $\ell$ on a 15-unit grid, zero near planets) is a heuristic, not a 2-D posterior. When the largest process sd, $100s/\max(\rho_0, 20)$, is below $2\times10^{-4}$ (about one unit of drift over 100 ticks), as on a complete map, the correction is neither built nor applied.
 
-**Shot search** ([`src/strategy.rs`](../src/strategy.rs)). The bot considers every integer launch speed that its energy and the server's speed limit allow, at angles in 8–12° steps refined to 1°. Once the map has planets and at least 96 fitted paths, two-tick RK4 ranks those launch controls. The bot checks eight controls with the server's 25 Verlet substeps per tick, expanding to 32 if needed. The exact search handles maps below the threshold and decisions with no usable short-listed hit. Predicted hits rank by
-
-```math
-\text{score} = \text{flight ticks} + 5 \times \text{predicted miss distance},
-```
-then by lower speed, which costs less energy.
-
-**Why short flights win.** Map error grows along the path. On capture 55, the bot's shots replayed on the true map hit in:
-
-| flight time (ticks) | true hits |
-|---|---|
-| under 30 | 5 of 7 |
-| 30-60 | 9 of 17 |
-| 60-100 | 3 of 20 |
-| 100 or more | 1 of 32 |
-
-**Doomed targets** ([`src/in_flight.rs`](../src/in_flight.rs)). Every shot in flight, from every player, is simulated on the current map to predict who dies and when. Each prediction comes true with a chance that falls with its flight time (P24, measured on 1,265 predictions: 0.72 under 40 ticks, then 0.57, 0.37, 0.25, 0.10, and 0.05 beyond 120). A predicted hit is skipped if any in-flight shot is predicted to kill its victim before our shot lands (threshold 0.04, below every chance). If our shot lands first, it still counts. Skipping only the likelier kills (threshold 0.15 on the measured chances) lost hits in replays, so the threshold acts as a decision rule, not as a calibrated probability.
-
-**Waiting.** Without a predicted hit the bot waits until it has 15 energy rather than spend small shots that almost never hit. It does not wait for the map (D11): each search uses the latest published belief. See [runtime options](usage.md#targeting).
+Shot selection uses this field to generate and verify candidates. For current
+ranking, opponent forecasts, and fallback rules, see the
+[targeting contract](runtime-contracts.md#target-selection-and-shot-verification).
 
 ### 7. Map changes and round ends
 
-At a new map the server moves every player in one step. The bot treats these as a map boundary ([`src/map_change.rs`](../src/map_change.rs)):
-
-- an uninterrupted run of player-position messages that moves every known player (at least two);
-- a lone player's move, unless a shot just ended at its old position (a self-kill);
-- any later `Planets` message (the true planets, sent only with `sendplanets 1`).
-
-At a boundary it resets its map and shot history and starts a new capture.
-
-During the end card no shot finishes. So once at least 3 shots have begun and none of anyone's shots has finished for 1.5 s, the bot stops sending shot commands.
-
-More detail on the estimator, targeting and their settings is in [docs/usage.md](usage.md#how-the-estimator-and-targeting-behave-at-run-time).
+The [map boundary and board-mode rules](runtime-contracts.md#transport-recording-and-round-boundaries)
+describe when observations stop belonging to the current map and when the
+client pauses firing.

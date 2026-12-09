@@ -10,7 +10,7 @@
 
 ## Estimator: planets found
 
-P13 (the likelihood of section 3) against the previous estimator (commit 16adc7f, noise proportional to the observed acceleration). Deterministic replays with default settings. Totals over 14 dev worlds (8 synthetic, 6 live captures) and, once, over 13 held-out worlds (8 synthetic, 5 live). Cells are recall / spurious.
+P13 ([correlated likelihood](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are)) against the previous estimator (commit 16adc7f, noise proportional to the observed acceleration). Deterministic replays with default settings. Totals over 14 dev worlds (8 synthetic, 6 live captures) and, once, over 13 held-out worlds (8 synthetic, 5 live). Cells are recall / spurious.
 
 | set | 8 paths | 16 paths | 32 paths | 60 paths | CPU |
 |---|---|---|---|---|---|
@@ -20,9 +20,9 @@ P13 (the likelihood of section 3) against the previous estimator (commit 16adc7f
 | held-out, P13 | 97 / 1 | 159 / 0 | 238 / 0 | 283 / 2 | 466 s |
 
 - Spurious planets almost disappear and CPU falls 4.6-6.9 times.
-- Recall is much higher at 8 paths and equal or higher at 60, but lower at 16-32 paths (see limitations).
+- Recall is much higher at 8 paths and equal or higher at 60, but lower at 16-32 paths (see [limitations](#known-limitations)).
 - Later changes, one run each on the dev set: the white excess-noise term moved 32-path recall 276 → 283. Fixes after code review gave 60-path recall 321 with 6 spurious, CPU 716 s on a shared machine.
-- The parallel QR solver of section 5 (P12b) kept the maps (dev recall at 60 paths 300 vs 299 in its own baseline run) and cut CPU 711 → 301 s.
+- The [parallel QR solver](estimator-and-targeting.md#5-search-and-solver) (P12b) kept the maps (dev recall at 60 paths 300 vs 299 in its own baseline run) and cut CPU 711 → 301 s.
 
 ![Belief error layer: magnitude of the difference between the estimated and the true gravity field](images/viewer-57-error.jpg)
 *Belief error on capture 57: where the estimated field differs from the truth. The missing planets dominate it.*
@@ -53,11 +53,14 @@ At most 1-2 paths are queued with the fixes (3-4 on main when busy). Capture 55 
 
 ## Estimator: planet count
 
-On real games the default count prior (24 ± 4) and a known fixed count give the same maps within noise. The bot also warns when the map may hold more planets than its cap, and `--learn-planets` adjusts the count across maps. Details and numbers: [planet count](estimator-experiments.md#planet-count-in-the-readme-until-2026-11-28).
+In the disclosed-map replays, the default count prior (24 ± 4) and the correct fixed count gave similar results within run-to-run variation. The count-warning and learning tests are recorded in [planet count](estimator-experiments.md#planet-count-in-the-readme-until-2026-11-28).
 
 ## Estimator: fog of war
 
-The fog (P26) spreads the unseen planets over the places where paths would still have missed them: a possible centre $d$ units from the nearest observed tick is missed with probability $P_\text{miss}(d)$, a logistic fitted to how often true planets were still missing from recorded beliefs at that distance (it includes the estimator's own search lag). How many are unseen comes from a posterior on the total count $N$: the count prior times $\binom{N}{K} f^{N-K}$ for $K$ found, with $f$ the average miss probability raised to the power 1.5 (paths bend toward planets and end on them, so space no path visited holds fewer planets than its share). The fog at a place is $1 - \mathrm{E}[(1 - \pi_{100})^{N-K}]$, $\pi_{100}$ being one unseen planet's chance to lie within 100 units. It is a heuristic with measured calibration, not a derived posterior.
+The fog spreads expected unseen planets across locations where the paths so far
+might have missed them. Its estimates depend on both the inferred count and how
+well the paths cover a location. See the [count and fog contract](runtime-contracts.md#estimator-and-residual-field)
+for how these quantities are computed.
 
 Calibration against truth on recorded beliefs (cells of a 15-unit grid off every planet; a cell counts as "observed" when a truth planet missing from the belief has its centre within 100 units). Design: captures 58 (four maps), 60, 67 and 69, 45 decisions; held out: 15 other recorded maps (captures 53, 55-57, 59, 61-64, 66, 68, 70, 71, 73, 76), 103 decisions, run once:
 
@@ -88,9 +91,24 @@ Caveats:
 - The replays hold the game still while the bot waits, so they overstate the value of waiting.
 - **Live**, one run on a shared local server with different opponents: 0.154 hits per decision after P15, against 0.114 in capture 55. Indicative only.
 
+### Historical map-wait experiments
+
+The current client dispatches on the latest belief for the round without a map wait. These measurements describe earlier builds. [Current dispatch contract](runtime-contracts.md#aim-dispatch-and-background-work)
+
 **Staged map wait (P31).** Two independent layouts on Jolly each ran a paired 38-second self-play test with eight targeting clients. Both policies used the same P31 release binary (`d0b4d7071e58`). At 96–191 fitted paths, median pending request age fell from 352 to 161 ms and from 334 to 162 ms. At 192 or more it fell from 503 and 409 ms to 0 ms in both pairs. In seconds 15–38, estimated energy-to-recorded-decision p95 fell from 957 to 584 ms and from 1,089 to 736 ms. This ends before command send. Search alone still took 463 and 470 ms at p95 with staged wait on. All bots used the same policy within each round, so these runs measure live timing under self-play. See [P31 experiment details](brainstorms/2026-11-13-newtonwars-bot.md#p31-verification).
 
-**Opening map wait.** For the first five seconds of an observed round, online targeting uses the latest belief immediately once the player positions and map agree on the boundary. On two paired Jolly layouts against Savo, median first launch fell from **956 to 565 ms** and median opening map wait fell from **301 to 0 ms** (release builds `e63b09724a81` and `035c535e2903`, SHA-256 prefixes). In a separate four-layout screen, adding three speed-3 probes raised our five-second completed paths from 7 to 15 and lowered round kills from 24 to 18. [Opening trial setup and results](brainstorms/2026-11-13-newtonwars-bot.md#five-second-opening-dispatch-and-speed-3-probe-screen)
+**Opening map wait.** In this pilot, for the first five seconds of an observed round, online targeting used the latest belief immediately once the player positions and map agree on the boundary. On two paired Jolly layouts against Savo, median first launch fell from **956 to 565 ms** and median opening map wait fell from **301 to 0 ms** (release builds `e63b09724a81` and `035c535e2903`, SHA-256 prefixes). In a separate four-layout screen, adding three speed-3 probes raised our five-second completed paths from 7 to 15 and lowered round kills from 24 to 18. [Opening trial setup and results](brainstorms/2026-11-13-newtonwars-bot.md#five-second-opening-dispatch-and-speed-3-probe-screen)
+
+### Candidate search and verification
+
+**Why short flights win.** Map error grows along the path. On capture 55, the bot's shots replayed on the true map hit in:
+
+| flight time (ticks) | true hits |
+|---|---|
+| under 30 | 5 of 7 |
+| 30-60 | 9 of 17 |
+| 60-100 | 3 of 20 |
+| 100 or more | 1 of 32 |
 
 **Newton candidate experiment.** Two damped Newton steps use the simulated change in a shot's endpoint to refine its launch velocity. In a single-core release replay on Jolly (`ade1c6a63b10`, simulator `36b9bed`), they found **355 confirmed hits versus 338** for three fixed-point corrections on 480 mature inputs from three independent held-out maps. Both methods used the same exact collision verifier and bounded projectile race check. Whole-shortlist p95 from a prepared snapshot rose from 12.79 to 13.26 ms. Confirmed choices ready within 9 ms fell from 148 to 139. [Replay setup and results](brainstorms/2026-11-13-newtonwars-bot.md#differential-equation-follow-up)
 
@@ -98,13 +116,13 @@ A separate live experiment (`e2b39963d6fe`) ran both methods on two new layouts 
 
 **RK4 ordering in ordinary targeting.** An Apple Silicon release replay used 173 decisions from four independent maps (captures 183, 185, 186 and 187) with 96 or more fitted paths. The RK4 implementation confirmed 128 shots on the disclosed maps, up from 125, and selected the same controls on 164 decisions. Serial aim median/p95 fell from 169/445 ms to 13/75 ms (baseline binary `25eed45ac81a3ece`, candidate `2769e71ed070d745`). Of 137 selected shots, 133 came from the first eight exact checks. The 38 decisions that reached the full search took 186 ms at p95, up from 157 ms for the same decisions. On a 106-decision subset with three aim workers, median/p95 fell from 61/149 ms to 7/30 ms and confirmations rose from 73 to 74 (`9516850bb1de09db` and `b5292d22469bf009`). The replay measured the production targeting policy on recorded snapshots with fixed player positions. It includes aim work and excludes worker queueing and command delivery.
 
-**Prepared targeting.** `--precompute-targets` runs two Newton corrections in the background at several energy levels once the online map reaches 96 fitted paths. Each correction propagates the shot and its launch-velocity tangent with one RK4 step per tick. The solver takes two half-steps when the projected segment comes within 20 units of a planet's surface, with one extra unit of clearance for curvature. It keeps shots that trade off energy, flight time and impact offset. A second worker integrates deliberate in-flight shots from all players. Exact checks use the server's 25 Verlet substeps per tick and the current roster, and reuse a projectile path only with matching map physics. Missing or stale paths and debris get integrated on demand. Ordinary search handles cold or stale routes. [Runtime setup](usage.md#targeting)
+**Legacy Newton preparation.** These trials compared candidate integration, route verification, and background scheduling. See the [runtime reference](runtime-contracts.md#aim-dispatch-and-background-work) for the current preparation options.
 
 An Apple Silicon release replay based on `cb7222a` (binary SHA-256 prefix `7c8566605a93`) used 538 late decisions from two independent disclosed maps (captures 186 and 187). The adaptive solver confirmed 243 shots on the disclosed maps with recorded rosters, compared with 242 for coarse Verlet and 252 for fixed one-tick RK4. Of those, 120, 118 and 126 flew at least 24 ticks. Median paired preparation time rose 1.3% from coarse Verlet, and preparation plus verification p95 rose from 20.63 to 21.09 ms. All three methods chose the same shots on the 16 mid-game decisions in these captures. A second release replay using the runtime solver (`9c0c3a4a812f`) reproduced the adaptive results on all 151 repeated decisions.
 
 In an M4 release replay of 300 mature snapshots from three maps (captures 95, 96 and 98), excluding debris from 300 cold cache refreshes raised the number of deliberate paths cached from 90 to 625 and removed 1,108 debris paths. Race predictions were identical. Forecast p95 rose from 5.79 to 6.41 ms because debris goes through fresh simulation. The replay used the recorded physical maps and rosters without residual grids, and compared `a058697` with the debris exclusion.
 
-On an eight-client Jolly layout, moving recording to a batched writer brought mature prepared-shot latency from **71–126 ms to 14–16 ms p95** across two runs in reversed order (110 baseline and 154 queued sends, releases `3e868a6c`, `80a75f1d` and `0e55ec8d`). Worker wakeups were active in both arms. Exact verification took **14–16 ms p95** in the queued runs. A separate generation-only comparison across two layouts changed mature latency by −20 ms and +144 ms at p95. Background preparation remains opt-in. [Live latency and route preparation experiments](brainstorms/2026-11-13-newtonwars-bot.md#prepared-targeting-and-firing-latency-experiments)
+On an eight-client Jolly layout, moving recording to a batched writer brought mature prepared-shot latency from **71–126 ms to 14–16 ms p95** across two runs in reversed order (110 baseline and 154 queued sends, releases `3e868a6c`, `80a75f1d` and `0e55ec8d`). Worker wakeups were active in both arms. Exact verification took **14–16 ms p95** in the queued runs. A separate generation-only comparison across two layouts changed mature latency by −20 ms and +144 ms at p95. These runs used the opt-in prepared-shot lane. [Live latency and route preparation experiments](brainstorms/2026-11-13-newtonwars-bot.md#prepared-targeting-and-firing-latency-experiments)
 
 The energy–time–offset shortlist confirmed **165 vs 145** prepared hits across 320 matched decisions from four disclosed captures. With the independent forecast worker, **57 of 181** mature prepared sends finished within 10 ms at eight-client load on two Jolly layouts (release `4290c608`). Receipt to socket write was **16–17 ms p95**. In a separate trace on the same two layouts, sending velocity and angle in one write raised actual next-tick launches from **73/172 to 152/165** matched mature prepared shots. [Frontier, forecast, and server timing experiments](brainstorms/2026-11-13-newtonwars-bot.md#prepared-shot-frontier-and-continuous-projectile-forecasts)
 
@@ -147,19 +165,49 @@ Targeting now checks for planet collisions in the same pass that sums gravity. I
 
 ## Server byte budget
 
-The P28 validation measured a 19.9 bytes/s server refill at 60 steps/s on the LAN. In a separate 50-minute closed-loop comparison from non-exempt addresses (44 maps), no bot was disconnected or deferred and the allowance stayed at or above 506 of 512 bytes. [P28 landing notes](brainstorms/2026-11-13-newtonwars-bot.md#p28-landed-2026-11-28-branch-p28-fe6e246-merged-e26966c-fmt--tests-green)
+- **Its real rate.** The refill is the server's step rate divided by three. Measured on jolly from a LAN address (P28): 19.9 bytes per second with `throttle 16` (59.7 steps per second), more than 187 bytes per second for an unthrottled server under Xvfb. A Mac server measured at 30.5 steps per second refills only about 10 bytes per second.
+- **How much is used.** Over 59 recorded sessions (captures up to 78, local servers with `rate 5`), a bot sent 7.2 bytes per second on average and 10 at most; energy requests took 21% of the bytes, and 23% of the shots repeated the previous velocity, which the client now omits. Replayed through a 10-byte-per-second allowance, no session dropped below 460 of 512 bytes. In normal play the budget does not bind; it protects against slow servers and long bursts.
+- **Closed loop with the limit enforced (P28, jolly).** Three single-connection bots, each from its own non-exempt address (LAN IPv4, LAN IPv6, Tailscale), server `throttle 16 rate 3 limit 200.01 roundtime 45`, 50 minutes, 44 full maps. No connection was closed for the rate limit and no shot was deferred. Each bot sent 4.3-4.5 bytes per second (worst 10 s: 98 bytes, worst 60 s: 351); the client's allowance never fell below 506 bytes, and the outbound log replayed through a 10-byte-per-second server allowance never below 498. The velocity line was omitted on 6% of shots in these games (23% in the older local captures). The step-rate estimate, and with it the assumed refill, dipped to 7-8 bytes per second at times on the loaded host (true refill 19.9): conservative, but it means the measured step rate can read low under load.
+- **Bursts revisited.** P24 dropped spending the energy before the round end and firing before a predicted own death after replays that ignored the byte limit. Neither needs more than one shot per energy report, about 10 bytes per second, and the allowance stayed above 498 bytes at every moment of the closed loop, round ends and own deaths included. The limit therefore removes nothing these policies would fire, and P24's results (no gain, and a loss) stand. Deciding again 250 ms after a predicted hit instead of a second later, to fire several hits in a burst, was measured in the same closed loop against the default and left out: kills 296 against 326 (-0.68 ± 0.42 per map).
+
+[P28 landing notes](brainstorms/2026-11-13-newtonwars-bot.md#p28-landed-2026-11-28-branch-p28-fe6e246-merged-e26966c-fmt--tests-green)
 
 ## Map changes
 
-Detection of map boundaries and end cards (P19, section 7), tested on recorded captures with the `Planets` messages hidden:
+Detection of [map boundaries and end cards](runtime-contracts.md#transport-recording-and-round-boundaries) (P19), tested on recorded captures with the `Planets` messages hidden:
 
 - 294 of 294 later map boundaries detected, with no false detection.
-- 11 of 11 end cards caught, median 2.4 s after the last finished shot.
-- 13 false end-card detections that paused firing (6.7 s in total) in captures 36-57.
+- 11 of 11 end cards caught, median 2.4 s after the last finished shot and at most 4.7 s.
+- 13 false end-card detections that paused firing (6.7 s in total) in captures 36–57. The slower games in captures 2–21 had 71 false detections and 331 s of pauses.
+
+## December runtime measurements
+
+### Estimation, recording and display
+
+- **Opening birth priority.** In an optimized M4 replay at 85 ms per path, the first useful field estimate arrived a median **6.8 ms earlier** across four distinct recorded maps and **20 ms earlier** across eight synthetic maps, with two repeats per layout. The threshold is half the flat-map error in explored space. The captured median final field error was effectively unchanged. [Build, workloads, and limitations](brainstorms/2026-12-03-performance-architecture.md#broader-m4-opening-replay)
+- **Estimator noise fit.** Accumulating each innovation as the Kalman filter computes it reduced median mature noise-fit time from **11.4–11.8 ms to 8.9 ms** in two optimized M4 replays of the same recorded map. Deterministic estimator checkpoints agreed on three distinct layouts. [Noise-fit experiments](brainstorms/2026-12-03-performance-architecture.md#december-9-noise-fit-follow-up)
+- **Capture recording.** In a paced one-minute replay of capture 280, the optimized recorder with coverage history and 50 ms batches wrote **41.42 MiB**, down from **93.92 MiB** at `af4b39e`. The resulting database shrank from **30.73 to 10.04 MiB**. All 4,410 records matched after restoring decision history. This was one recorded map and one run per build. The measurement counted SQLite writes including the rollback journal, with no socket traffic or aim searches. [Recording format](usage.md#recording)
+- **Concurrent capture access.** In a second optimized comparison on that same recorded minute, enabling WAL reduced SQLite writes from **41.49 MiB** at `8b0aa35` to **35.89 MiB**, including checkpoints and close. Both builds used full commit synchronization, retained the same **10.04 MiB** database, and reproduced all 4,410 records. One run per build, with no concurrent viewers, socket traffic, or aim searches. [Live viewer access](usage.md#recording)
+- **Terminal display.** In an optimized macOS arm64 test with 16 bots and 40 input messages, the median snapshot and redraw fell from **108 to 93 µs** at 120×40 and from **64 to 57 µs** at 80×24 versus `82afcb0`. Five batches per size used a Ratatui test backend, without terminal I/O or gameplay. [Live view](usage.md#live-view)
+
+### Live targeting
+
+- **Firing control.** Counting energy locally, arming shots two ticks ahead and dropping the map wait cut the median delay from affordable energy to launch from **42 ticks to 1**. The test used four alternating pairs of 120-second runs on a local server at rate 4, one bot against three sample bots, with 10 maps per arm and development builds on a loaded host. Kills per minute showed no loss: a paired mean of +1.4, against a pair spread of about 9. A pre-registered follow-up of 60 seeded pairs with identical maps (against an older build that also lacked one later fix) measured **+0.75 kills per minute** [+0.06, +1.44]. [Live results](brainstorms/2026-12-04-compute-tiers-and-precompute.md#p6-results)
+- **Hit model, hit centring and opponent shot forecasts (P7–P9).** In disclosed-map replays the hit model added 97 true hits and the forecasts cut shots at already-doomed targets from 81 to 37. In games, 60 seeded pairs each against three sample bots showed no significant kills/min change: +0.42 [−0.40, +1.23] for centring plus forecasts, then +0.13 [−0.82, +1.09] for the hit model. [Results](brainstorms/2026-12-04-compute-tiers-and-precompute.md#h2-results)
+- **Background wave candidates.** In Jolly release builds on 16 independent six-player layouts, eight pairs per rate, supplementing ordinary search raised kills/min from **35.1 to 45.1 at rate 8** and from **25.0 to 29.7 at rate 4**. The rate-4 interval still allowed a small loss. Search p95 changed by +2 and −3 ms, respectively. [Builds, workloads and timing](brainstorms/2026-11-13-newtonwars-bot.md#six-player-confirmation-of-the-client-wave)
+- **Cancel obsolete aims.** On eight fresh paired six-player rate-8 layouts on Jolly, cancelling ordinary aims after a roster change cut the already-affordable request-to-launch p95 from **334 to 200 ms**. Every layout had a lower share of these launches taking at least 200 ms. Kills/min rose from 44.8 to 47.4, with a paired 95% interval of −7.9 to +13.1 for the difference. [Builds and timing](brainstorms/2026-11-13-newtonwars-bot.md#cancelling-obsolete-aims-and-searching-nearly-affordable-controls-first)
+
+## GPU screening experiments
+
+The live bot uses CPU workers. Shadow tests on eight recorded tournament decisions measured coarse physical trajectory simulation through GPU readback. On Apple M4, three CPU workers took 2.5–3.8 ms median for opening batches of 92–138 candidates, versus 9.4–24.7 ms for Metal. Mature batches of 736–1,518 candidates sometimes improved median time, but Metal plus CPU hit confirmation improved p90 on only one of four snapshots. Shortening the horizon to 48 samples still lost to CPU at p90. The full-horizon Metal pass recovered 32 of 33 Rust-predicted hits. CPU confirmation can reject an inaccurate GPU prediction, but it cannot recover a candidate the GPU omitted.
+
+The native Vulkan probe on jolly’s RTX 3070 took 7.1–14.4 ms median and matched all 33 hits against its scalar C reference. The two prototypes used separate native shaders. Neither measured full targeting, near-miss retention for refinement, or contention with the live estimator. A portable backend needs measurements on both M4 and x86 NVIDIA. A useful follow-up would test whether extra CPU-confirmed candidates improve mature-round shots within the existing decision deadline.
+
+The early estimator replay found that three CPU workers could improve map quality on the same evidence under timed arrivals. Doubling the allowed slices made no difference when each path could settle. The sampled fit reports spent more time jointly fitting candidate planets than generating or screening them, so the measurements favor testing opening CPU allocation before a GPU seed-screening pass. The [experiment notes](brainstorms/2026-11-13-newtonwars-bot.md#targeting-latency-and-opening-map-compute-2026-11-28) record the fixtures, timings, and limitations.
 
 ## Known limitations
 
-- Recall dips at 16-32 paths, mostly on synthetic worlds the old estimator had already completed. The estimated model-error scale $s$ (section 3) then sits at its upper bound and absorbs part of the missing planets' signal. At about 9 paths/s this window passes in 2-4 s.
+- Recall dips at 16-32 paths, mostly on synthetic worlds the old estimator had already completed. The estimated model-error [scale $s$](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are) then sits at its upper bound and absorbs part of the missing planets' signal. At about 9 paths/s this window passes in 2-4 s.
 - The default cap is 32 planets. Servers with more than 32 planets need `--planets N` or `--learn-planets`; the count-limit warning says so once the map is at the cap (tested up to 28 planets). A misplaced planet at a correct cap could also raise it; no such case was seen.
 - Information probes are off. The covariance-based probe of earlier builds rarely fired, because the covariance was usually not available yet at decision time (since the fixes branch it exists more often). P24 replaced it with a cheap coverage probe, which cost kills in a closed-loop game.
 - The evidence prior (1/20 per planet), the planet-count prior, the interpolation variance and the prior on the noise scalars are heuristics.

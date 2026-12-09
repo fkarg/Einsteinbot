@@ -1,8 +1,20 @@
-# Estimator evaluation: proposed measurement protocol
+# Estimator evaluation
 
-Status: the objective and priorities are user decisions (2026-11-23). The core grid-based field score and causal paired replay below are implemented as an offline first slice. Geometry, trajectory, distributional scores, offset-grid sensitivity and the remaining choices are proposals or existing separate tools, not a completed scorecard. No threshold is calibrated. The estimator learns from paths; disclosed planet maps are used only by offline scorers, never by fitting, model selection inside the bot, or targeting.
+The main score is gravity error where shots have already passed. The project
+also measures error elsewhere, planet geometry, prediction quality, and how
+quickly an updated belief becomes available. The score definitions below
+include design proposals for diagnostics that do not yet have a single scorer.
 
-Run `cargo run --bin field_scorecard -- --capture-id 12` to emit JSON lines for one causal replay of the capture's event history, scoring the physical-planet map against flat and oracle references. Each `before_launch` row freezes prior completed paths; each `after_completion` row evaluates the updated belief. `--db-path PATH` chooses another capture and `--max-completed N` limits the total number of distinct accepted trajectories across epochs. An empty planet message is treated as undisclosed unless `--empty-is-flat` is supplied for a run independently known to be a flat world. Rows identify unavailable truth, invalid samples and the shared cell counts. Reproducible runs: the estimator keeps its map incrementally (each path gets a local refit, then `--slices-per-path N` search slices of `--slice-evaluations N` evaluations, then a guarded exact refit of the published map), so the evaluation counts are the deterministic work limit: the same data and settings give the same maps whatever the machine load or thread count (`--threads N`), as long as no slice is cut by its wall-clock ceiling (`--slice-ceiling-ms MS`, default 250, 0 for none; pass 0 for reproducible runs) and `--audit` is absent (the from-scratch audit is off by default in replays; with `--audit` the scorecard waits for it after every path that starts one, which is slow). Every `after_completion` row carries `update_report` with the evaluation count and per-part calls, total and longest time for the latest path's update, local refit plus the slices that followed (leaf parts are summed over threads); `--ceiling-ms PART=MS` (repeatable; parts: window_build, contacts, residual_eval, jacobian_eval, lm_solve, evidence, covariance, warm_refit, seeding, birth_alone, birth_joint, deaths, polish, diagnostics) makes the run name the part and exit with status 2 when an update exceeds a ceiling (leaf parts: longest single call; phase parts: total per update). The ceilings are a wall-clock guard, not a result-defining limit. The 2026-11-27 replacement (P11) removed `--time-budget-ms`, `--max-evaluations`, `--serial-evaluations` and `--noise-sd`, and the `warm_start` part. `fit_ms` is cumulative estimator-observation time within the epoch, excludes scoring and rounds each event to microseconds. Finite-only RMSE is explicitly conditional and never substitutes for the complete score when some samples fail. The build uses default NewtonWars world dimensions; do not compare captures with other dimensions under that assumption. This is synchronous offline replay, not the belief actually published during a recorded game. Residual and field-only-source models, and the paired grid/bearing branches that existed only to compare their proposals, were removed on 2026-11-26; git history is the only fallback.
+For a settled replay of a disclosed capture with 60 accepted paths available:
+
+```sh
+cargo run --release --bin devtool -- eval --world capture:186 --paths 60 --mode estimator --checkpoints 8,12,16,32,60 --no-cache --out metrics.json
+```
+
+Use [`devtool schedule`](usage.md#devtool) to measure publication under timed
+arrivals. Use a recorded decision's belief when the question is what was
+actually available to the player. The dated results at the end used historical
+builds and commands.
 
 ## Objective and scope
 
@@ -41,7 +53,7 @@ Compare estimators on the same recorded paths, map epoch, evaluation positions a
 
 When valid disclosed truth is unavailable, oracle field and physical-geometry scores are unavailable, not zero. An empty or absent disclosure is not proof of a flat world unless the run configuration establishes that fact. Oracle-based scorer settings must not change estimator input, beliefs or candidate choice.
 
-The scored field is the published belief's map (flat by default; since P11, 2026-11-27, one best-estimate map and no retained alternative modes). The published map right after a path is the locally refit map; the scorecard replay settles the search and the exact refit before the next `before_launch` row, which is not what a live bot has at that moment (the live bot has the published map at the time of its decision, and `map_updating` marks a lagging belief). There is no residual or field-only-source variant. An unavailable belief scores as the flat field and is labelled as such, never as measured zero uncertainty.
+The primary field score evaluates fitted planets. Measure the targeting residual correction separately when comparing path predictions. A settled replay completes its allotted work at each observation checkpoint. A live decision uses the latest publication available at dispatch, which can lag behind arrivals. Label a flat-field fallback separately from any uncertainty measurement.
 
 ## Gravity-field accuracy
 

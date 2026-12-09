@@ -24,7 +24,8 @@ Optimization targets: kills/min, and by proxy map accuracy (for the estimator), 
 
 ## Session state and reference
 
-- [Active design log](docs/brainstorms/2026-11-13-newtonwars-bot.md) for the current workstream, decisions, open questions, and experiment history.
+- [How Einsteinbot learns and aims](docs/how-it-works.md) for the model and policy overview.
+- [Experiments and lessons](docs/experiment-guide.md) for measured tradeoffs, failed ideas, and links to the [chronological design log](docs/brainstorms/2026-11-13-newtonwars-bot.md).
 - [Runtime contracts](docs/runtime-contracts.md) for implementation guarantees and module interactions.
 - [Usage and development builds](docs/usage.md) for setup, options, capture behavior, and tools.
 - Commit periodically. Live bot binary has the tuned optimum, pareto-optimal alternatives with different tradeoffs may persist as an arm in devtool.

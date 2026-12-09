@@ -1,6 +1,11 @@
 # NewtonWars bot — grill-me capture
 
-## Current estimator follow-up: ambiguity is not yet integrated
+This chronological record preserves the state, proposals, and results from each
+session. See [How Einsteinbot learns and aims](../how-it-works.md) and the
+[runtime contracts](../runtime-contracts.md) for the current design, or the
+[experiment guide](../experiment-guide.md) to find results by question.
+
+## Estimator follow-up on map ambiguity (2026-11-24)
 
 The live estimator and targeting do **not** yet retain a set of plausible gravity maps, incorporate their disagreement into the uncertainty layer, or propagate those alternatives through shot prediction. The viewer does not yet display those alternatives or their trajectory spread. The existing single-source/no-source disagreement heuristic is not the proposed multi-map ambiguity model.
 
@@ -11,8 +16,8 @@ Remaining work: validate qualification against multiple independent observed pat
 ## Goal and scope
 Build an information-gathering NewtonWars bot in Rust. The supplied Notes.md prioritizes discovering planet locations/gravity efficiently, tracking uncertainty, incrementally updating a map, and improving shot targeting; full RL is explicitly later. User suggests first determining local build/run, then a basic telnet client and communication map, keeping modules clean. Test coverage can remain small, with a few core tests.
 
-## Architecture summary
-Not settled. Candidate layers: transport/session, wire protocol, game state/map estimation, shot simulation/targeting, bot policy, executable/configuration. Actual boundaries depend on the upstream bot protocol and whether the server is modified/launched locally.
+## Initial architecture sketch
+The module boundaries were still open. Candidate layers: transport/session, wire protocol, game state/map estimation, shot simulation/targeting, bot policy, executable/configuration. Actual boundaries depend on the upstream bot protocol and whether the server is modified/launched locally.
 
 ## Mode and checkout policy
 Sequential grill-me mode. Default to current local checkout per user global AGENTS.md; no worktree unless concurrency constraint changes. Root checkout: `/Users/felix/Coding/Einsteinbot`; reference checkout: `../NewtonWars` (read-only unless asked otherwise).
