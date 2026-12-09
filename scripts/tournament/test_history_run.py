@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -52,6 +53,26 @@ class RefereeProgressTest(unittest.TestCase):
 
 
 class PersistenceTest(unittest.TestCase):
+    def test_explicit_cpu_budget_follows_the_entrant_after_mirroring(self):
+        a = {"entrant": "a", "name": "A", "role": "active", "cores": 4}
+        b = {"entrant": "b", "name": "B", "role": "active", "cores": 2}
+        passive = {"entrant": "p", "name": "P", "role": "passive"}
+        entrants = {label: {"argv": [label, "{threads}"], "cwd": "/tmp"} for label in "abp"}
+        game = {"id": "test", "seed": 1, "seats": [a, b, passive],
+                "settings": {"startpause": "12", "roundtime": "300"}}
+        lane = list(range(7))
+        runner.validate({"version": 1, "games": [game], "entrants": entrants}, [lane], 1)
+        with self.assertRaisesRegex(RuntimeError, "not enough physical CPUs"):
+            runner.validate({"version": 1, "games": [game], "entrants": entrants}, [lane[:-1]], 1)
+        args = SimpleNamespace(cores_active=1, base_port=1000, http_base=2000, host="127.0.0.2")
+        for seats, masks in [
+            ([a, b, passive], {"A": [0, 1, 2, 3], "B": [4, 5], "P": [6]}),
+            ([b, a, passive], {"A": [2, 3, 4, 5], "B": [0, 1], "P": [6]}),
+        ]:
+            prepared = runner.prepare_seats({**game, "seats": seats}, entrants, lane, 0, args, Path("/tmp"))
+            self.assertEqual({s["name"]: s["cpus"] for s in prepared}, masks)
+            self.assertEqual({s["name"]: s["argv"][-1] for s in prepared}, {"A": "4", "B": "2", "P": "1"})
+
     def test_status_reports_active_timing_and_keeps_last_completed_round(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

@@ -59,6 +59,33 @@ def write_game(root, spec, *, spawn_shift=0, events=(), passive_payload=None, fa
 
 
 class HistoryScoreTest(unittest.TestCase):
+    def test_compute_curve_uses_mirrored_roles_and_matched_baseline(self):
+        games = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for cores, points in [(2, 10), (4, 20)]:
+                for orientation in (0, 1):
+                    spec = game(orientation)
+                    spec["matchup"] = f"current-older-cpu{cores}v2"
+                    spec["id"] = f"cpu{cores}-m{orientation}"
+                    spec["seats"][orientation]["cores"] = cores
+                    spec["seats"][1 - orientation]["cores"] = 2
+                    write_game(root, spec, events=[(20, orientation, 1 - orientation, points)])
+                    path = root / spec["id"] / "result.json"
+                    result = json.loads(path.read_text())
+                    result["scored_cpu_seconds"] = {str(orientation): 60 * cores, str(1 - orientation): 120}
+                    path.write_text(json.dumps(result))
+                    games.append(spec)
+            report = make_report({"version": 1, "stage": "compute", "games": games}, root)
+        row = next(r for r in report["compute_curves"] if r["entrant"] == "current" and r["entrant_cores"] == 4)
+        self.assertEqual(row, {
+            "entrant": "current", "opponent": "older", "entrant_cores": 4, "opponent_cores": 2,
+            "layout_count": 1, "cpu_layout_count": 1, "opponent_points_per_min": 4,
+            "opponent_point_share": 1, "cpu_seconds_per_scored_min": 48,
+            "opponent_points_per_cpu_second": 1 / 12,
+            "paired_layout_count_vs_2v2": 1, "opponent_points_per_min_delta_vs_2v2": 2,
+        })
+
     def test_scored_share_uses_active_opponents_and_referee_steps(self):
         a, b = game(0), game(1)
         with tempfile.TemporaryDirectory() as tmp:

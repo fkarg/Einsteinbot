@@ -180,6 +180,12 @@ def cpu_lanes(raw, *, allow_smt=False):
     return lanes
 
 
+def seat_cores(seat, default):
+    if "cores" in seat and (seat["role"] != "active" or type(seat["cores"]) is not int or seat["cores"] < 1):
+        raise RuntimeError("an explicit CPU budget requires an active seat and a positive integer")
+    return seat.get("cores", default) if seat["role"] == "active" else 0
+
+
 def validate(manifest, lanes, active_cores):
     if manifest["version"] != 1 or not manifest["games"]:
         raise RuntimeError("expected a nonempty version-1 match manifest")
@@ -197,8 +203,7 @@ def validate(manifest, lanes, active_cores):
             raise RuntimeError(f"{game_id}: seat names must be distinct valid wire names")
         if any(seat["entrant"] not in manifest["entrants"] or seat["role"] not in {"active", "passive"} for seat in seats):
             raise RuntimeError(f"{game_id}: unknown entrant or role")
-        n_active = sum(seat["role"] == "active" for seat in seats)
-        if n_active * active_cores + 1 > min(map(len, lanes)):
+        if sum(seat_cores(seat, active_cores) for seat in seats) + 1 > min(map(len, lanes)):
             raise RuntimeError(f"{game_id}: not enough physical CPUs per lane")
         if set(game["settings"]) & {"seed", "port", "fullscreen"}:
             raise RuntimeError(f"{game_id}: manifest overrides a runner-managed server setting")
@@ -225,7 +230,8 @@ def prepare_seats(game, entrants, lane, lane_index, args, folder):
     active_cpus = iter(lane[:-1])
     seats = []
     for slot, seat in enumerate(game["seats"]):
-        cpus = [next(active_cpus) for _ in range(args.cores_active)] if seat["role"] == "active" else lane[-1:]
+        budget = seat_cores(seat, args.cores_active)
+        cpus = [next(active_cpus) for _ in range(budget)] if budget else lane[-1:]
         entrant = entrants[seat["entrant"]]
         mask = ",".join(map(str, cpus))
         fields = {
@@ -289,6 +295,16 @@ class RefereeLog:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"timed out waiting for {stage}")
             time.sleep(0.05)
+
+
+def process_cpu_seconds(child):
+    """Direct entrant process, including its threads. Live subprocesses are separate."""
+    try:
+        # The command name can contain spaces and closing parentheses.
+        fields = Path(f"/proc/{child.pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    except FileNotFoundError:
+        return None
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 def run_game(output, game, entrants, lane, lane_index, args, interrupted):
@@ -357,9 +373,17 @@ def run_game(output, game, entrants, lane, lane_index, args, interrupted):
                 launch(seat["name"], seat["argv"], seat["cwd"], process_env, bots, folder / seat["log"])
                 monitor.until(lambda: seat["slot"] in progress.named, join_deadline, f"{seat['name']} admission")
             monitor.until(lambda: progress.started_ms is not None, join_deadline, "round start")
+            active_bots = [(seat["slot"], bot) for seat, bot in zip(seats, bots, strict=True)
+                           if seat["role"] == "active"]
+            cpu_start = {slot: process_cpu_seconds(bot) for slot, bot in active_bots}
             result["scored_start_ms"] = progress.started_ms
             save(path, result)
             monitor.until(lambda: progress.complete, time.monotonic() + 2 * int(settings["roundtime"]) + 10, "round and scores")
+            result["scored_cpu_seconds"] = {}
+            for slot, bot in active_bots:
+                cpu_end = process_cpu_seconds(bot)
+                if cpu_start[slot] is not None and cpu_end is not None:
+                    result["scored_cpu_seconds"][str(slot)] = round(cpu_end - cpu_start[slot], 3)
             result.update(state="complete", scored_end_ms=progress.ended_ms)
         except (RuntimeError, ValueError, OSError) as exc:
             result.update(state="failed", reason=str(exc))

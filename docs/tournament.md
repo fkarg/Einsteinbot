@@ -385,3 +385,76 @@ Pause stops scheduling and drains active games, which can take up to the remaind
 A drained supervisor can restart with `--extend-cpu-lanes` and an expanded `--cpu-lanes` list. Keep the existing lanes in order and append lanes of the same size on unused physical cores. The runner preserves the previous runtime in `runner-before-N-lanes.json` and verifies that the manifest, binaries, and other runtime settings still match. Each game's result records its own CPU assignment.
 
 With explicit `--allow-smt`, different lanes can use opposite logical siblings of a physical core. The runner still requires unique logical IDs across the tournament and distinct physical cores within each game. The six-game Jolly configuration uses 30 logical CPU slots with one logical CPU per active bot. Output under the earlier physical-only configuration stays attached to its original runtime record. Compare referee pace and availability across the transition when interpreting scores.
+
+### December 9 results and follow-up
+
+The [final pilot scoreboard](tournament-results/2026-12-09-format-pilot-final.csv)
+records official points and deaths for all 616 seats in 104 games, including
+points the referee awarded to passive debris. All 52 mirrored condition blocks
+passed validation across 12 independent layouts. The frozen manifest and
+referee logs are under `pilot/` on Jolly. `pilot-score.json` contains the
+reconciled scoreboards and checkpoints. Entrants were Einsteinbot `322de14`,
+Einsteinbot `da5e74c`, Savo `90f07b9`, and Gravitoast `1e92d73`.
+The original manifest SHA-256 is
+`0bb1063bb442bab52255af0831c26d0805a940e724b602f29bb9ca98035286fc`.
+The reconciled report SHA-256 is
+`218240c6afeb00ec7cd6ffe555b2873de2485937c49971edcca39d86732f8740`.
+
+Use four-active FFA with four passives for coarse screening. Keep five-minute
+mirrored 1v1 with two passives for confirmation. In the pilot, half of opposing
+active points crossed nominal duels. With four passives the first nominal
+duel's final share differed from its standalone match by 4.6 percentage points
+on average. Shuffling within the same matchup gave 4.8 points. Two additional
+passives raised total scoring from 123.1 to 130.6 points/min and lowered
+opposing-active scoring from 47.3 to 35.4. Excluding seed 89300, which crossed
+scheduling configurations, left those conclusions unchanged. The proposed
+100-points-per-doubling scale still needs calibration, with `da5e74c` at zero.
+
+The first ladder tranche uses eight fresh layouts (89400–89407), five-minute
+rounds, four passive targets, and one logical CPU per active seat. Each candidate
+faces the same field of `da5e74c`, Savo, and Gravitoast. Candidates are
+`431216c` (socket responsiveness), `476ab22` (respawn handling), `52ec039`
+(opening planet birth ordering), `3e9e392` (initial firing clock),
+`9341236` (map wait removed), `2c3dae7` (progressive waves), and `322de14` (current
+pilot build). These are historical snapshots with overlapping changes. Use
+fresh 1v1s before attributing a difference to one idea.
+
+The compute tranche uses two fresh layouts (89500–89501) for each mirrored
+cell, across current–old Einsteinbot, current–Gravitoast, old–Savo, and
+Savo–Gravitoast. Symmetric arms allocate 1, 2, or 4 physical cores to each bot.
+In unilateral arms, one bot stays at 2 while the other gets 1 or 4. Cores are
+assigned with affinity and their SMT siblings are outside other tournament
+lanes. The scorer reports active-opponent share, points/min, process CPU
+seconds per scored minute, and matched deltas against 2-vs-2. CPU time includes
+worker threads in the entrant process and excludes separate child processes.
+Treat two layouts per matchup as a screen. Calibrate Caeli Low and High Power
+separately before mapping Jolly's CPU budgets onto them.
+
+From `~/nw-tournament/history-20261209` on Jolly:
+
+```sh
+python3 campaign/history_run.py status ladder
+python3 campaign/history_run.py pause ladder
+python3 campaign/history_run.py resume ladder
+python3 campaign/history_run.py status compute
+python3 campaign/history_run.py pause compute
+python3 campaign/history_run.py resume compute
+python3 campaign/history_score.py compute
+```
+
+Pause both queues before suspending Jolly and wait for each to report
+`paused` or `complete`. Pause drains current games before it stops scheduling.
+The tmux sessions are `nw-history-ladder-verified` and `nw-history-compute`.
+If a supervisor exited, rerun `bash campaign/run-ladder-verified ladder` or
+`bash campaign/run compute` inside tmux, then clear the pause marker using
+`resume`. During startup, use `ladder-smoke` or `compute-smoke` as the status
+target until the main manifest is frozen.
+
+For commit-level follow-up, sample intermediate commits even across a flat
+ladder interval. Scores can regress and then recover. First checks are
+`032f8e3` → `2c3dae7` for waves, `c9bb255` → `7feab00` for stale aims, and
+`d82487e` → `9341236` for the map wait. On one current binary,
+`--no-precompute-targets` is the available control for disabling prepared
+targeting. That tests the whole prepared path, while the historical pair
+isolates the switch to progressive waves. Include same-build repeats on
+some layouts to establish the run-to-run noise floor.

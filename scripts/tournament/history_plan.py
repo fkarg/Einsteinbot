@@ -18,6 +18,57 @@ ACTIVE_NAMES = {
     "savo": "Savo",
     "gravitoast": "Gravitoast",
 }
+COMPUTE_PAIRINGS = (("current", "anchor"), ("current", "gravitoast"),
+                    ("anchor", "savo"), ("savo", "gravitoast"))
+COMPUTE_BUDGETS = ((2, 2), (1, 1), (4, 4), (1, 2), (4, 2), (2, 1), (2, 4))
+
+
+def match_games(seed, pairs, passives, roundtime, rate, *, budgets=None):
+    format_ = "ffa4" if len(pairs) == 2 else "duel"
+    matchup = ",".join(f"{a}-{b}" for a, b in pairs)
+    if budgets is not None:
+        matchup += f"-cpu{budgets[0]}v{budgets[1]}"
+    active = [
+        dict(name=ACTIVE_NAMES.get(entrant, entrant), entrant=entrant, role="active",
+             side=side, duel=duel)
+        for duel, pairing in enumerate(pairs, 1)
+        for side, entrant in zip(("A", "B"), pairing)
+    ]
+    if budgets is not None:
+        for seat, cores in zip(active, budgets, strict=True):
+            seat["cores"] = cores
+    idle = [dict(name=f"Idle{i}", entrant="passive", role="passive", side=None, duel=None)
+            for i in range(1, passives + 1)]
+    for orientation in (0, 1):
+        yield dict(
+            id=f"s{seed}-{format_}-p{passives}-{matchup.replace(',', '.')}-m{orientation}",
+            seed=seed, format=format_, passive_count=passives, orientation=orientation,
+            matchup=matchup, seats=[active[i ^ orientation] for i in range(len(active))] + idle,
+            settings=dict(rate=str(rate), limit="200.01", planets="24", players="8",
+                          roundtime=str(roundtime), boardtime="7", startpause="12",
+                          extrapoints="best", sendplanets="0"),
+        )
+
+
+def campaign_schedule(stage, seed_base, layouts, roundtime, rate, candidates):
+    """Keep arm order balanced and mirror within a fixed planet/spawn layout."""
+    for index in range(layouts):
+        seed = seed_base + index
+        if stage == "compute":
+            # Reverse and rotate so the same budget does not always run at the same time.
+            budgets = COMPUTE_BUDGETS if index % 2 == 0 else COMPUTE_BUDGETS[::-1]
+            for pairing_index, pair in enumerate(COMPUTE_PAIRINGS):
+                offset = (index + pairing_index) % len(budgets)
+                for budget in budgets[offset:] + budgets[:offset]:
+                    yield from match_games(seed, (pair,), 2, roundtime, rate, budgets=budget)
+        else:
+            order = candidates[index % len(candidates):] + candidates[:index % len(candidates)]
+            external = ("savo", "gravitoast") if index % 2 == 0 else ("gravitoast", "savo")
+            for candidate in order:
+                pairs = ((candidate, external[0]), ("anchor", external[1]))
+                if index % 4 >= 2:
+                    pairs = pairs[::-1]
+                yield from match_games(seed, pairs, 4, roundtime, rate)
 
 
 def fixture_schedule(seed_base, layouts, roundtime, rate, *, smoke=False):
@@ -76,7 +127,9 @@ def main():
     parser.add_argument("--layouts", type=int)
     parser.add_argument("--roundtime", type=int)
     parser.add_argument("--rate", type=float, default=3)
-    parser.add_argument("--smoke", action="store_true")
+    stage_group = parser.add_mutually_exclusive_group()
+    stage_group.add_argument("--smoke", action="store_true")
+    stage_group.add_argument("--campaign", choices=("ladder", "compute"))
     args = parser.parse_args()
     layouts = args.layouts if args.layouts is not None else (1 if args.smoke else 12)
     roundtime = args.roundtime if args.roundtime is not None else (75 if args.smoke else 300)
@@ -85,11 +138,16 @@ def main():
     if not 1 <= roundtime or not 0.1 <= args.rate <= 10:
         parser.error("provide a positive round length and regeneration rate 0.1–10")
     entrants = json.loads(args.entrants.read_text())
-    if set(entrants) != {*ACTIVE_NAMES, "passive"}:
+    required = {*ACTIVE_NAMES, "passive"}
+    if not required <= entrants.keys() or (args.campaign != "ladder" and set(entrants) != required):
         parser.error("entrants must specify current, anchor, savo, gravitoast and passive")
 
-    games = fixture_schedule(args.seed_base, layouts, roundtime, args.rate, smoke=args.smoke)
-    manifest = dict(version=1, stage="smoke" if args.smoke else "format-pilot",
+    if args.campaign:
+        candidates = [name for name in entrants if name not in required or name == "current"]
+        games = list(campaign_schedule(args.campaign, args.seed_base, layouts, roundtime, args.rate, candidates))
+    else:
+        games = fixture_schedule(args.seed_base, layouts, roundtime, args.rate, smoke=args.smoke)
+    manifest = dict(version=1, stage=args.campaign or ("smoke" if args.smoke else "format-pilot"),
                     scoring_windows=[second for second in (60, 120, 180, 300) if second < roundtime]
                     + [roundtime], entrants=entrants, games=games)
     with args.out.open("x") as output:

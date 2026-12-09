@@ -1,10 +1,37 @@
 import unittest
 from collections import Counter, defaultdict
 
-from history_plan import fixture_schedule
+from history_plan import COMPUTE_BUDGETS, COMPUTE_PAIRINGS, campaign_schedule, fixture_schedule
 
 
 class PilotScheduleTests(unittest.TestCase):
+    def test_compute_cells_mirror_the_same_budgets_and_layouts(self):
+        games = list(campaign_schedule("compute", 89500, 2, 300, 3, []))
+        observed = defaultdict(set)
+        for game in games:
+            ordered = sorted((s for s in game["seats"] if s["role"] == "active"), key=lambda s: s["side"])
+            key = game["seed"], tuple(s["entrant"] for s in ordered), tuple(s["cores"] for s in ordered)
+            observed[key].add(game["orientation"])
+            self.assertEqual(game["seats"][game["orientation"]], ordered[0])
+        self.assertEqual(len({game["id"] for game in games}), 112)
+        self.assertEqual(observed, {
+            (seed, pair, budget): {0, 1}
+            for seed in range(89500, 89502) for pair in COMPUTE_PAIRINGS for budget in COMPUTE_BUDGETS
+        })
+
+    def test_ladder_keeps_a_common_anchor_and_balances_opponents_on_reused_layouts(self):
+        games = list(campaign_schedule("ladder", 89400, 4, 300, 3, ["current", "Eexample"]))
+        pairings = defaultdict(Counter)
+        for game in games:
+            active = game["seats"][:4]
+            self.assertEqual(len(game["seats"]), 8)
+            self.assertIn("anchor", {seat["entrant"] for seat in active})
+            candidate = next(s for s in active if s["entrant"] in {"current", "Eexample"})
+            external = next(s for s in active if s["duel"] == candidate["duel"] and s["side"] == "B")
+            pairings[candidate["entrant"]][external["entrant"]] += 1
+        self.assertEqual(len({game["id"] for game in games}), 16)
+        self.assertEqual(pairings, {candidate: {"savo": 4, "gravitoast": 4} for candidate in ("current", "Eexample")})
+
     def test_pilot_matches_and_mirrors_layouts(self):
         games = fixture_schedule(85000, 12, 300, 3)
         self.assertEqual(len(games), 104)

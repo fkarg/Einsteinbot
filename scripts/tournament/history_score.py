@@ -208,6 +208,10 @@ def score_game(path, spec, result, windows):
     return {
         "state": "complete",
         "wall_seconds": wall,
+        "active_compute": {
+            seat["name"]: {"cpus": seat.get("cpus"), "process_cpu_seconds": result.get("scored_cpu_seconds", {}).get(str(slot))}
+            for slot, seat in enumerate(seats) if seat["role"] == "active"
+        },
         "warnings": (
             (["pace outside 5% of nominal duration"] if abs(wall - seconds) > max(.6, .05 * seconds) else [])
             + [f"active entrant {seat['name']} sent no angle command"
@@ -460,21 +464,73 @@ def compare_formats(layouts):
     ]
 
 
+def compute_curves(layouts, games):
+    """Keep opponents and budgets explicit, with deltas on matched layout seeds."""
+    by_id = {game["id"]: game for game in games}
+    cells = defaultdict(dict)
+    for block in layouts:
+        if not block["eligible"]:
+            continue
+        first = by_id[block["games"][0]]
+        active = sorted((s for s in first["seats"] if s["role"] == "active"), key=lambda s: s["side"])
+        pairing = tuple(seat["entrant"] for seat in active)
+        budgets = tuple(seat["cores"] for seat in active)
+        seconds = max(block["phases"], key=int)
+        phase = block["phases"][seconds]
+        observations = []
+        for side, seat in zip(("A", "B"), active, strict=True):
+            minutes = int(seconds) / 60
+            cpu = avg(by_id[game_id]["active_compute"][seat["name"]]["process_cpu_seconds"]
+                      for game_id in block["games"])
+            points = phase["sides"][side]["opponent_points_per_min"]
+            share_a = phase["active_share_a"]
+            observations.append({
+                "opponent_points_per_min": points,
+                "opponent_point_share": (share_a if side == "A" else 1 - share_a) if share_a is not None else None,
+                "cpu_seconds_per_scored_min": cpu / minutes if cpu is not None else None,
+                "opponent_points_per_cpu_second": points * minutes / cpu if cpu else None,
+            })
+        cells[pairing, budgets][block["seed"]] = observations
+
+    curves = []
+    for (pairing, budgets), samples in sorted(cells.items()):
+        baseline = cells.get((pairing, (2, 2)), {})
+        paired_seeds = sorted(samples.keys() & baseline.keys())
+        for index, (entrant, opponent) in enumerate((pairing, pairing[::-1])):
+            changes = [
+                samples[seed][index]["opponent_points_per_min"] - baseline[seed][index]["opponent_points_per_min"]
+                for seed in paired_seeds
+            ]
+            readings = [row[index] for row in samples.values()]
+            curves.append({
+                "entrant": entrant, "opponent": opponent, "entrant_cores": budgets[index],
+                "opponent_cores": budgets[1 - index], "layout_count": len(readings),
+                "cpu_layout_count": sum(row["cpu_seconds_per_scored_min"] is not None for row in readings),
+                **{key: avg(row[key] for row in readings) for key in readings[0]},
+                "paired_layout_count_vs_2v2": len(changes),
+                "opponent_points_per_min_delta_vs_2v2": avg(changes),
+            })
+    return curves
+
+
 def make_report(manifest, root):
     if manifest["version"] != 1:
         raise ValueError("unsupported history manifest version")
     windows = manifest.get("scoring_windows", PHASE_SECONDS)
     games = [measure_game(root, spec, windows) for spec in manifest["games"]]
     layouts = list(blocks(games))
-    return {
+    report = {
         "games": games,
         "blocks": layouts,
         "availability": dict(Counter(game["state"] for game in games)),
-        "summary": list(summarize_blocks(layouts)),
+        "summary": list(summarize_blocks(layouts, by_matchup=manifest.get("stage") in {"compute", "ladder"})),
         "by_matchup": list(summarize_blocks(layouts, by_matchup=True)),
         "passive_count_sensitivity": compare_passive_counts(layouts),
         "nominal_vs_standalone": compare_formats(layouts),
     }
+    if manifest.get("stage") == "compute":
+        report["compute_curves"] = compute_curves(layouts, games)
+    return report
 
 
 def main():
