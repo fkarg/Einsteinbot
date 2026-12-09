@@ -16,10 +16,20 @@ flowchart LR
 
 ## Read gravity from the path
 
-Imagine a shot that starts out nearly straight and then bends sharply to the left.
-A few positions around the bend tell the bot how the shot's motion changed there.
-They also suggest a direction in which to look for missing mass. Another shot
-passing from a different direction can help pin down where that mass is.
+Compare three consecutive samples from a shot. The first two tell us where the
+shot would go if it kept the same velocity. The difference at the third sample
+shows how it bent.
+
+```text
+first sample     second sample    third if velocity stayed constant
+     o----------------o----------------+
+                                       |
+                                       v  measured bend
+                                       o  observed third sample
+```
+
+The bend suggests a direction to look for missing mass. Another shot passing
+from a different direction can help locate the source.
 
 The important shortcut is to **evaluate gravity along the path the server already
 measured**. If the bot started at the launch point and simulated every proposed
@@ -77,6 +87,11 @@ server's smaller physics steps and the known player positions. An aim can become
 stale while it runs, so the client checks the live state before sending. It also
 tracks energy between replies and can schedule a shot just before the server will
 have enough energy to fire it. [Shot selection and firing rules](runtime-contracts.md#target-selection-and-shot-verification)
+
+![Shot review showing the dashed predicted path and the white observed path diverging near a planet](images/viewer-57-d937.jpg)
+
+*On capture 57, decision 937, the bot predicted a player hit. The actual shot
+hit a planet. The prediction uses the belief available at aim time.*
 
 ## See where these ideas hold up
 

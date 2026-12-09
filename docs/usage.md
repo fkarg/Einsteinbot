@@ -296,6 +296,16 @@ behavior, see [shot verification](runtime-contracts.md#target-selection-and-shot
 
 ## Offline tools
 
+```mermaid
+flowchart TD
+    Q{"What do you want to check?"}
+    Q -->|Why a shot missed| I["Map inspector: open the recorded decision"]
+    Q -->|Estimator accuracy on the same paths| E["devtool eval: settled replay"]
+    Q -->|Belief lag under incoming shots| S["devtool schedule: timed replay"]
+    Q -->|A small reproducible map| L["learning_scenarios: synthetic fixtures"]
+    Q -->|Kills or points in live play| G["Paired games: compare by layout"]
+```
+
 ### Learning scenarios
 
 ```sh

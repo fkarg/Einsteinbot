@@ -61,6 +61,23 @@ For a frozen, common set of valid evaluation locations `x_i`, let `e_i = ||g_est
 
 **Working spatial design:** use a fixed 20-unit grid, aligned with the existing coverage cells, and score each included cell center with equal weight. This approximates equal-area sampling; clipped edge cells have smaller area. Classify cells from prior timed trajectory segments: an explored cell intersects at least one such segment; reuse the coverage traversal's explicit launch-cell and untimed-terminal exclusions. Clip to the battlefield and exclude oracle planet interiors from *all* models' field samples: actual impacts are scored as geometry/trajectory outcomes instead. Grid-center evaluation is an approximation to an explored area, not an assertion that the center itself was sampled or that nearby gravity is known. A finer-grid sensitivity check and a score evaluated directly at timed path positions can expose grid aliasing and near-surface errors.
 
+```text
+       One grid for both estimators
+     +-----+-----+-----+-----+-----+
+     |  .  |  .  |  .  |  .  |  .  |
+     +-----+-----+-----+-----+-----+
+     |  *  |  *  |  *  |  .  |  .  |   *  explored cell
+     +-----+-----+-----+-----+-----+   .  unexplored cell
+     |  .  |  .  |  *  |  *  |  .  |   #  sample excluded: inside a true planet
+     +-----+-----+-----+-----+-----+
+     |  #  |  .  |  .  |  .  |  .  |
+     +-----+-----+-----+-----+-----+
+```
+
+A path through the middle rows sets the explored mask. Score gravity at the
+same eligible cell centres in both arms. The whole-field score uses both
+`*` and `.`.
+
 At each checkpoint report separately:
 
 - **Explored:** equal weight per explored cell, the primary field metric. Repeated passes and high tick sampling do not multiply a cell's weight. No explored cells means unavailable, with a zero cell count, not a perfect score.

@@ -38,6 +38,32 @@ Tests of other wave backends or search and estimation variants run through
 
 ## Estimator and residual field
 
+The estimator can finish new work while targeting is still using an older
+snapshot. This example starts with a batch that contains one or more paths.
+
+```mermaid
+sequenceDiagram
+    participant C as Connection
+    participant E as Estimator worker
+    participant B as Published belief
+    participant T as Targeting worker
+    C->>E: Queue completed paths
+    loop Each path in the batch
+        E->>E: Update noise and refit nearby planets
+    end
+    E->>B: Publish batch result
+    C->>B: Read latest belief and progress
+    C->>T: Start aim with that snapshot
+    par Targeting uses its snapshot
+        T-->>C: Return aim result for live checks
+    and Estimator continues when idle
+        E->>E: Search for births and deaths
+        E-->>B: Publish when the map changes
+        E->>E: Refit on all observations
+        E-->>B: Publish completed refit with covariance when available
+    end
+```
+
 - The canonical connection feeds the background planet estimator (`src/estimator/`), which starts with a flat field. The fit compares each candidate field against windowed measurements from observed paths using the engine's kernel. Fitting requires no trajectory simulation.
 - The [likelihood](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are) combines rounding, interpolation, and correlated missing-planet error. Each path's smooth noise parameters use the preceding eight prequential residual series. Within a batch, earlier paths can refit the map before a later path is scored. A second joint fit can use the current path, but only its white-noise estimate is kept. Scale fitting skips rows within a fitted planet's radius plus 20 units. The estimator computes the noise from the maintained search map and freezes it during each comparison, so neither a candidate birth nor wall-time cuts to the published polish change their own scoring noise.
 - The [solver](estimator-and-targeting.md#5-search-and-solver) reduces the Jacobian in parallel with QR. Search keeps one best map. Birth and death comparisons use [approximate evidence](estimator-and-targeting.md#4-model-selection-how-many-planets).
@@ -62,6 +88,21 @@ Tests of other wave backends or search and estimation variants run through
 
 Online residual-corrected targeting uses progressively published wave candidates by default. A single shared route worker starts at placement and publishes checkpoints for 4, 8 and 17 speed rows over a 144-tick horizon. It uses a shallow quadtree for coarse proposals and ordinary physics to confirm routes. It retains the existing nominal 10% duty schedule. Aim dispatch continues using the normal full search, command budget, race forecast, centring and send-time checks. A cache entry supplies an exact path only on the same launch point and published belief. Each path is checked against the current roster, and an unresolved path prefix needs a fresh integration. With a changed belief, the controls are proposals and are simulated again. A respawn or map boundary clears the batch. The wave uses the ordinary forecast and leaves the legacy projectile worker idle. `--no-precompute-targets` selects ordinary search alone. `devtool play-wave` also supports alternative proposal backends for measurements.
 
+The wave gives ordinary targeting more candidate shots. Each verified hit
+competes in the ordinary policy, including hits found without background work.
+
+```mermaid
+flowchart TD
+    W["Wave publishes hints from this placement"] --> V{"Same launch point and belief?"}
+    V -->|Yes| R["Check cached path against current players"]
+    V -->|No| S["Simulate the proposed control again"]
+    R -->|Path too short to decide| S
+    R -->|Verified hit| K["Rank hits and check projectile races"]
+    S -->|Verified hit| K
+    O["Ordinary search on aim snapshot"] -->|Verified hits| K
+    K --> C["Return selected shot for live checks"]
+```
+
 - Targeting is on by default. Use `--no-target` for a passive observer. It prioritizes simulated hits. Information probes are an opt-in fallback scored by unobserved coverage cells per energy.
 - Targeting tracks per-map spatial coverage from completed trajectories. The coverage grid is a diversity heuristic; predicted hits retain priority, probes are discounted by novelty, and approach penalties are bounded. For probes and fallback approaches, ordinary search prefers paths clear of suspected contacts. A predicted hit retains priority. An approach can still fire when every approach passes near a contact. Simulation checks actual collisions with the fitted planets.
 - Prepared routes (`--precompute-targets`, off by default) retain the Pareto frontier per target across spent energy, flight time and impact offset. Impact offset measures geometric aim margin. The route worker keeps its nominal 10% duty, and the manager-wide 5% worker caches exact paths for the canonical bot’s deliberate projectiles on the matching map epoch and belief version. Apply the current roster in slot order with the same source-departure and elapsed-collision rules. Missing or short cached paths use fresh simulation. Speed-3 fractional debris is excluded from the completed-shot targeting history and exact-shot deduplication. Debris contributes to gravity estimation and own projectile forecasts. Only actual completed paths supply estimator observations.
@@ -76,6 +117,19 @@ Online residual-corrected targeting uses progressively published wave candidates
 - Hit model rerank (P7, `src/strategy/hit_model.rs`): the default ranker reorders the first 8 hits of the `hit_score` order by `-55 ln max(P, 0.01)` plus the time cost (`flight_cost_scale` × (wait + flight ticks)) and the reward terms; the miss-distance and velocity terms are inside the model. P comes from the frozen 16-unit MLP in `scripts/neural/weights/aim-ranker-v1.json` on path features (minimum clearance to a believed planet, covered fraction, residual-correction RMS along the corrected path, whether the planets alone also hit the victim), computed for the shortlist only with one corrected and one planet-only simulation each. Without the belief's residual model or path count, or when a simulation fails, the order stays the heuristic's (`rerank.applied = false`). Doomed-victim skipping runs after the rerank, and P8 centring (`centre_hits`) runs on the hit the rerank chose. Prepared routes are not reranked. `Ranker::Heuristic` (`TargetingPolicy::with_ranker`) remains for offline comparisons (`devtool aim-pool-data --ranker heuristic`). The decision records `rerank` (shortlist, applied, `feature_us`, `chosen_probability`) and `model_probability` per scored `top_hits` entry. `devtool aim-pool-data` exports the search's full hit pool with the same features; `scripts/neural/aim_ranker.py` screens and freezes; a Rust test pins the Python features and probabilities.
 
 ## Firing control (P6)
+
+An angle already pending on the server can launch on the first affordable
+step if the client leaves it in place. Here the energy increase at the end of step N first reaches the required
+speed.
+
+```text
+Server step N                         Server step N+1
+Read angle, keep it pending           Read new commands
+    |                                     |
+Check energy: still below speed       Check energy: enough, launch
+    |                                     |
+Regenerate: now enough                Regenerate after spending
+```
 
 - `src/firing.rs` is the pure core of firing control: events and time in; search requests, due shots, polls and the next wake deadline out. Socket I/O, the targeting worker and the fire-time check stay in the session (`client.rs`), which wakes at the controller's next deadline (at most every 20 ms) as well as on input.
 - Server step order (NewtonWars `main.c`, `stepNetwork` then `stepSimulation`): read every input line (an energy reply reports the energy at that moment), fire an armed shot if `energy >= velocity` (deduct), add `rate / 60` capped at the limit. Energy reached by the increment of step N fires at N + 1. A shot sent early stays pending and fires on the first affordable step; death and a new map drop it; a new angle or `v` replaces it. Never use `v 0` to cancel (a visible dud).
