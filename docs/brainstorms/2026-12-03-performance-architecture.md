@@ -777,3 +777,35 @@ The exact alternative computes the same likelihood while forming the Kalman gain
 | Capture 55, reversed order | 384 | 8.10 → 6.37 | 34.13 → 26.75 | 43.89 → 39.75 |
 
 The repeated capture 55 is one independent map. Past path 96 there, median fit time fell from 11.82 to 8.89 ms and 11.42 to 8.86 ms. The pace was 85 ms with six estimator threads. These times isolate the noise fit and estimator publication. They include no targeting or socket work, and the wall-clock search can take different slices. Raw commands, traces and quality comparisons are in `/private/tmp/einstein-noise.FtqNc1/` on the Mac.
+
+## December 9 targeting pilots
+
+### Opponent-launch re-aim
+
+The original 12300–12309 run ended while waiting for the earlier confirmation's analysis and contained no games. We reran the historical prototype `41ecf39` against its base `da5e74c` on Jolly, with two NewtonBots and one older Einsteinbot in the pool, two pairs concurrent, and three 60-second rounds at rate 4 per game. All 20 games completed and every pair had matching initial planets and spawns in all 30 rounds. Scores aggregate the three rounds within each seed pair.
+
+Kills/min were 29.5 → 31.5, a paired change of +2.07 (95% t interval −2.57 to +6.71, six pairs up out of ten). Points/min changed by +2.50 (−1.73 to +6.73) and deaths/min by +0.60 (−1.32 to +2.52). Mean focal CPU time rose from 238 to 256 seconds per game. Target discards rose from 17.67 to 43.97 per minute, paired +26.30 (22.05 to 30.55), and cancellations from 74 to 772. The p95 completed search took 282 → 298 ms. Keep the blanket trigger out of the default. These are exploratory results on an older targeting build. Raw games are in `jolly:/tmp/einstein-harness/runs/opponent-launch-rerun-12300.o3zqGW`.
+
+### Exact targeting fallback
+
+Widening the mature shortlist from 32 to 128 exact verifications kept all choices on 205 dispatch snapshots from six disclosed captures. It removed two fallbacks to the full search, both selecting the same controls as the baseline and both missing the frozen oracle. Total exact evaluations rose from 16,705 to 18,901. Of the 35 baseline fallbacks, 24 had low energy and no exact safe hit, seven reported all hits doomed, and four had a fallback choice with a victim.
+
+A narrower experiment kept the mature screen and deferred the exact fallback only when it had checked at least one route, found no predicted hit, had under 15 energy, and had no active wave hints or information probes. Across the disclosed panel and 142 additional snapshots from two independent rate-8 timing games, it skipped 50 fallbacks. Exact evaluations dropped from 50,436 to 30,766, and the 237 frozen-oracle hits were unchanged. It removed two predicted hits that missed the oracle and changed one wait reason. These do not measure subsequent real-game aim latency or shot opportunities.
+
+Lowering the screen's map-readiness gate from 96 to 16 fitted paths saved more exact work on an early replay but lost one frozen-oracle hit (42 → 41 across eight layouts and 115 decisions). The low-energy subgroup showed no oracle loss and is exploratory. We did not combine the early gate and the mature fallback experiment. Offline runs are in `/private/tmp/einstein-fallback.dtMHX3/`; the separate current-HEAD live fallback pilot is in `jolly:/tmp/einstein-fallback-69840-v1/`.
+
+On Jolly, the live fallback rule ran paired six-player rate-8 games on eight fresh seeds (69840–69847), one 75-second round per arm, with all initial maps and spawns matched. The rule deferred 182 searches across all eight layouts. The symmetric control diagnostic saw 102 eligible full-search aims and two corresponding launches, both frozen-oracle misses with no compatible referee kill. In the eligible dispatches, pooled search p95 fell from 200 to 45 ms. Overall focal CPU time changed from 103 to 101 s/round, and pooled search p95 from 188.9 to 178.7 ms. Already-affordable matched launch p95 changed from 250.7 to 284.2 ms, conditional on a launch. Scheduled lateness p95 remained two ticks. Kills/min were 45.6 → 44.7, a paired change of −0.9 (95% t interval −12.9 to +11.1). Keep the full exact fallback in the default. The search work saved did not yield a demonstrated gain in live shot timing or strength.
+
+### Selective opening energy
+
+On 56 historical Savo maps, ordinary approaches accounted for 60 of 655 matched launches and 628 of 6,998 spent energy in the first 30 seconds. Only six approaches fell in the first 10 seconds, accounting for about 2% of early spending. Three approaches came within 4.1 units of a rival's recorded endpoint position, including the immediately replaced position. This is a geometric check rather than a referee kill. All three had a predicted miss distance within eight world units.
+
+The staged arm withholds only approaches past eight units of predicted miss during the first 30 seconds of a known round. It keeps predicted hits and promoted retries. The historical screen would skip 32 launches and 352 energy, 5% of the measured opening spend. The seeded two-player pilot uses six fresh layouts, 45-second rounds, and the pinned Savo NewtonBot. Its artifacts are in `jolly:/tmp/einstein-opening-energy.JwPnPj/`.
+
+A cross-check of the eight six-player fallback-control games found zero ordinary approaches among 304 classified focal launches in the first 30 seconds. One further launch was untimed. This separate pool also gave no evidence of enough exposure to test the opening rule.
+
+All six pairs (27430–27435) matched initial layout, spawns and Savo's first three angles. There were four treatment waits on two layouts. Baseline fired three eligible approaches for 40 energy, all on one layout. Focal first-30-second energy spend was 1,036 → 1,048. Focal kills by phase were 5/22/34 → 6/33/20 over 0–15/15–30/30–45 s. Whole-round kills/min were 13.56 → 13.11, with paired change −0.44 (95% t interval −5.26 to +4.38). Savo launched 468 → 489 shots and scored zero kills in either arm. The gate rarely applied, and this pinned Savo build fell short of the historical duels as a competitive test. No evidence of an opening energy saving here. Keep the current policy.
+
+### Independent checks
+
+Claude's noise review added the timing split and a causal quality check. The warm-start state only used the previous estimate. This includes the previous path's white fit, which is already past evidence for the current decision. Claude's fallback review added a symmetric control diagnostic and an exposure check. The rate parameter changes regeneration in this harness, so the proposed concern about wall-clock acceleration did not apply. The opening review suggested a ten-second gate. The historical launch match showed too little affected energy in that window, so the pilot used thirty seconds and preserved all three observed close approaches. OpenCode returned errors for the peer calls.
