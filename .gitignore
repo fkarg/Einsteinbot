@@ -28,6 +28,8 @@ rustc-ice-*.txt
 
 /target
 /einsteinbot.sqlite3
+/einsteinbot.sqlite3-wal
+/einsteinbot.sqlite3-shm
 /learning-scenarios.sqlite3
 
 # python parts

@@ -251,6 +251,10 @@ Then the client exits.
 
 Recording is on by default. `--no-record` disables it; `--db-path PATH` picks another database file. Raw TCP bytes are not stored.
 
+The live recorder uses SQLite write-ahead logging (WAL) so read-only map viewers on the same host can stay open while it commits. The first recording against an older database switches it to WAL. If startup reports a lock during that switch, let active queries finish and retry. The journal mode persists across runs.
+
+Keep the database and its SQLite sidecar files in a writable local directory. Long viewer requests can delay checkpointing and temporarily grow the WAL file. Use SQLite's backup command to copy a capture database. The WAL file can still contain committed records after the recorder exits.
+
 ### One capture per map
 
 The database stores one capture per map. Each event gets a sequence number (per capture) and a timestamp.

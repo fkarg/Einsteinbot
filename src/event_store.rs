@@ -231,7 +231,7 @@ impl Session {
 impl EventLog {
     /// Create one capture for one recording TCP connection in the SQLite database.
     pub fn create(path: impl AsRef<Path>, metadata: &CaptureMetadata) -> StoreResult<Self> {
-        Self::create_inner(path, metadata, None)
+        Self::create_inner(Connection::open(path)?, metadata, None)
     }
 
     /// Create a synthetic scenario capture with additive scenario labels in capture metadata.
@@ -240,15 +240,14 @@ impl EventLog {
         metadata: &CaptureMetadata,
         scenario: &ScenarioCaptureMetadata,
     ) -> StoreResult<Self> {
-        Self::create_inner(path, metadata, Some(scenario))
+        Self::create_inner(Connection::open(path)?, metadata, Some(scenario))
     }
 
     fn create_inner(
-        path: impl AsRef<Path>,
+        connection: Connection,
         metadata: &CaptureMetadata,
         scenario: Option<&ScenarioCaptureMetadata>,
     ) -> StoreResult<Self> {
-        let connection = Connection::open(path)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS captures (
@@ -325,7 +324,38 @@ impl EventLog {
     /// progress at connect; `start_next_map` closes it at each map boundary and opens the next.
     /// All captures of one recording share `session.id` and number maps in `session.map_index`.
     pub fn create_session(path: impl AsRef<Path>, metadata: &CaptureMetadata) -> StoreResult<Self> {
-        let mut log = Self::create_inner(path, metadata, None)?;
+        let path = path.as_ref();
+        let connection = Connection::open(path)?;
+        // Set the persistent journal mode before any capture writes. With WAL,
+        // a viewer holding a read snapshot does not block the recorder's commits.
+        let journal_mode: String = connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(|error| {
+                let context = format!(
+                    "could not enable SQLite WAL for {}: {error}",
+                    path.display()
+                );
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) {
+                    format!(
+                        "{context}. Let active database requests finish and start recording again."
+                    )
+                } else {
+                    context
+                }
+            })?;
+        // SQLite cannot use WAL for temporary or in-memory databases.
+        if journal_mode != "wal" && connection.path() != Some("") {
+            return Err(format!(
+                "could not enable SQLite WAL for {} (mode: {journal_mode})",
+                path.display()
+            )
+            .into());
+        }
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let mut log = Self::create_inner(connection, metadata, None)?;
         let base_metadata: serde_json::Value = serde_json::from_str(&log.connection.query_row(
             "SELECT metadata_json FROM captures WHERE id = ?1",
             [log.capture_id],
@@ -1235,6 +1265,78 @@ mod tests {
             ]
         );
         assert!(log.capture_id() > 0);
+    }
+
+    #[test]
+    fn live_batches_commit_while_multiple_readers_hold_snapshots() {
+        let path = std::env::temp_dir().join(format!(
+            "einsteinbot-concurrent-capture-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let metadata = CaptureMetadata {
+            started_at_unix_ms: 1,
+            process_id: std::process::id(),
+            host: "localhost".into(),
+            port: 3490,
+            client_name: "Curie".into(),
+            protocol_version: 8,
+        };
+        // Existing captures start in rollback journal mode.
+        let mut archive = EventLog::create(&path, &metadata).unwrap();
+        let old_capture = archive.capture_id();
+        archive
+            .append_server_event(1, &ServerEvent::OwnId { player_id: 1 })
+            .unwrap();
+        drop(archive);
+        let mut live = EventLog::create_session(&path, &metadata).unwrap();
+        live.connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+
+        let readers = [(); 2].map(|()| {
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+        });
+        let capture_id = live.capture_id();
+        let events = |reader: &Connection| -> i64 {
+            reader
+                .query_row(
+                    "SELECT count(*) FROM events WHERE capture_id = ?1",
+                    [capture_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for reader in &readers {
+            reader.execute_batch("BEGIN").unwrap();
+            assert_eq!(events(reader), 0);
+        }
+
+        live.write_batch(|log| {
+            log.append_server_event(2, &ServerEvent::OwnId { player_id: 2 })?;
+            Ok(())
+        })
+        .unwrap();
+
+        drop(live);
+        let next_session = EventLog::create_session(&path, &metadata).unwrap();
+        assert_ne!(next_session.capture_id(), capture_id);
+        for reader in &readers {
+            assert_eq!(events(reader), 0);
+            reader.execute_batch("COMMIT").unwrap();
+            assert_eq!(events(reader), 1);
+        }
+        drop(readers);
+        drop(next_session);
+        let archived = EventLog::read_capture(&path, old_capture).unwrap();
+        assert_eq!(
+            archived[0].event,
+            RecordedEvent::Inbound(ServerEvent::OwnId { player_id: 1 })
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
