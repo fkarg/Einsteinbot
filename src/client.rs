@@ -1858,7 +1858,7 @@ fn commit_target_result(
         let Some(history) = live_state.decision_history(job.history, contacts) else {
             return Ok(Commit::NotSent);
         };
-        let staged = log.history.stage(name, &history)?;
+        let staged = log.history.stage(name, &history);
         let history_position = staged.position();
         let budget = planner.budget();
         let budget = (budget.level(Instant::now()), budget.refill());

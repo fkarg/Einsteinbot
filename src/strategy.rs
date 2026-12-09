@@ -309,6 +309,7 @@ pub(crate) struct HistoryPrefix {
     generation: u64,
     shots: usize,
     spawns: usize,
+    covered_cells: usize,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -327,6 +328,9 @@ pub struct BotState {
     #[serde(skip)]
     history_generation: u64,
     covered_cells: BTreeSet<(i32, i32)>,
+    /// Discovery order for dispatch-time coverage prefixes in live recordings.
+    #[serde(skip)]
+    coverage_history: Vec<(i32, i32)>,
     in_flight: Vec<InFlightShot>,
     /// Local time (unix ms) of the latest observed event, or set for a decision; `None` when
     /// events are observed without a clock (doomed-target avoidance is then off).
@@ -382,6 +386,7 @@ impl BotState {
         self.known_shots = CompletedShots::default();
         self.history_generation += 1;
         self.covered_cells.clear();
+        self.coverage_history.clear();
         self.map_belief = None;
         self.in_flight.clear();
         self.reset_near_miss_paths();
@@ -499,8 +504,11 @@ impl BotState {
                     self.round_clock.shot_finished(now_ms);
                 }
                 // All paths contribute to coverage. The shot cache keeps deliberate launches.
-                self.covered_cells
-                    .extend(path_cells(&points[..points.len().saturating_sub(1)]));
+                for cell in path_cells(&points[..points.len().saturating_sub(1)]) {
+                    if self.covered_cells.insert(cell) {
+                        self.coverage_history.push(cell);
+                    }
+                }
                 if let Some(launch) = points.first() {
                     let shot = KnownShot {
                         launch: launch.clone(),
@@ -609,6 +617,7 @@ impl BotState {
             generation: self.history_generation,
             shots: self.known_shots.ordered.len(),
             spawns: self.observed_spawn_locations.ordered.len(),
+            covered_cells: self.coverage_history.len(),
         }
     }
 
@@ -622,6 +631,7 @@ impl BotState {
                 generation: prefix.generation,
                 known_shots: &self.known_shots.ordered[..prefix.shots],
                 spawns: &self.observed_spawn_locations.ordered[..prefix.spawns],
+                covered_cells: &self.coverage_history[..prefix.covered_cells],
                 contacts,
             }
         })
@@ -632,6 +642,7 @@ impl BotState {
         snapshot["known_shots"] = serde_json::json!(self.known_shots.ordered);
         snapshot["observed_spawn_locations"] =
             serde_json::json!(self.observed_spawn_locations.ordered);
+        snapshot["covered_cells"] = serde_json::json!(self.covered_cells);
         snapshot
     }
 
@@ -642,7 +653,6 @@ impl BotState {
             "spawn_locations_complete": false,
             "new_spawn_locations_possible": true,
             "in_flight": self.in_flight,
-            "covered_cells": self.covered_cells,
             "clock_ms": self.clock_ms,
             "step_rate": self.step_rate,
             "begin_counts": self.begin_counts,
@@ -3129,11 +3139,30 @@ mod tests {
         let mut state = flat_field_state();
         let launch = state.player_positions()[&1].clone();
         state.observe(&observed_shot((launch.x, launch.y), 8.0, 4));
-        state.observe(&observed_shot((300.0, 400.0), 8.0, 4));
+        state.observe(&ServerEvent::ShotFin {
+            player_id: 9,
+            angle: 4.0,
+            velocity: 8.0,
+            points: vec![
+                Point { x: 300.0, y: 400.0 },
+                Point { x: 341.0, y: 400.0 },
+                Point { x: 361.0, y: 400.0 },
+            ],
+        });
         let prefix = state.history_prefix();
         let snapshot = state.snapshot_for_aim();
 
         state.observe(&observed_shot((launch.x, launch.y), 8.0, 5));
+        state.observe(&ServerEvent::ShotFin {
+            player_id: 9,
+            angle: 180.0,
+            velocity: 8.0,
+            points: vec![
+                Point { x: 300.0, y: 400.0 },
+                Point { x: 281.0, y: 400.0 },
+                Point { x: 261.0, y: 400.0 },
+            ],
+        });
         assert!(snapshot.is_known_shot(8, 4));
         assert!(!snapshot.is_known_shot(8, 5));
         assert!(state.is_known_shot(8, 5));
@@ -3146,8 +3175,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(&launch, 4.0), (&Point { x: 300.0, y: 400.0 }, 4.0)]
         );
+        assert_eq!(recorded.covered_cells, &[(16, 20), (17, 20)]);
+        assert_eq!(state.coverage_history, [(16, 20), (17, 20), (14, 20)]);
         state.start_new_map();
         assert!(state.decision_history(prefix, &[]).is_none());
+        assert!(state.coverage_history.is_empty());
     }
 
     #[test]

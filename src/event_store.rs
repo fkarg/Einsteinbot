@@ -54,11 +54,12 @@ pub(crate) struct DecisionHistory<'a, T> {
     pub generation: u64,
     pub known_shots: &'a [T],
     pub spawns: &'a [Point],
+    pub covered_cells: &'a [(i32, i32)],
     pub contacts: &'a [Point],
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
-struct WrittenBotHistory {
+struct BotHistoryPrefix {
     generation: u64,
     known_shots: usize,
     spawns: usize,
@@ -67,14 +68,15 @@ struct WrittenBotHistory {
 #[derive(Deserialize, Serialize)]
 struct DecisionHistoryRef {
     #[serde(flatten)]
-    bot: WrittenBotHistory,
+    bot: BotHistoryPrefix,
     contacts: Option<usize>,
+    covered_cells: Option<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct HistoryCursor {
     contacts: usize,
-    bots: BTreeMap<String, WrittenBotHistory>,
+    bots: BTreeMap<String, HistoryPosition>,
 }
 
 struct HistorySuffix<T> {
@@ -91,28 +93,27 @@ impl<T: Clone> HistorySuffix<T> {
     }
 }
 
-/// Owned deltas for the recorder thread. A decision can reference an older shared
-/// contact prefix when another bot has already submitted a newer belief.
+/// Owned deltas for the recorder thread. A late decision can reference older
+/// prefixes without appending anything to those streams.
 pub(crate) struct StagedHistory<T> {
-    bot: WrittenBotHistory,
-    contact_count: usize,
+    position: HistoryPosition,
     shots: HistorySuffix<T>,
     spawns: HistorySuffix<Point>,
     contacts: HistorySuffix<Point>,
+    covered_cells: HistorySuffix<(i32, i32)>,
 }
 
 impl<T> StagedHistory<T> {
     pub(crate) fn position(&self) -> HistoryPosition {
-        HistoryPosition {
-            bot: self.bot,
-            contacts: self.contact_count,
-        }
+        self.position
     }
 }
 
+#[derive(Clone, Copy, Default)]
 pub(crate) struct HistoryPosition {
-    bot: WrittenBotHistory,
+    bot: BotHistoryPrefix,
     contacts: usize,
+    covered_cells: usize,
 }
 
 impl HistoryCursor {
@@ -120,40 +121,48 @@ impl HistoryCursor {
         &self,
         name: &str,
         history: &DecisionHistory<'_, T>,
-    ) -> StoreResult<StagedHistory<T>> {
+    ) -> StagedHistory<T> {
         let &DecisionHistory {
             generation,
             known_shots,
             spawns,
+            covered_cells,
             contacts,
         } = history;
         let previous = self
             .bots
             .get(name)
             .copied()
-            .filter(|previous| previous.generation == generation)
+            .filter(|previous| previous.bot.generation == generation)
             .unwrap_or_default();
-        if previous.known_shots > known_shots.len() || previous.spawns > spawns.len() {
-            return Err("a bot's decision history shrank without a map reset".into());
-        }
-        let bot = WrittenBotHistory {
-            generation,
-            known_shots: known_shots.len(),
-            spawns: spawns.len(),
-        };
-        Ok(StagedHistory {
-            bot,
-            contact_count: contacts.len(),
-            shots: HistorySuffix::after(known_shots, previous.known_shots),
-            spawns: HistorySuffix::after(spawns, previous.spawns),
+        StagedHistory {
+            position: HistoryPosition {
+                bot: BotHistoryPrefix {
+                    generation,
+                    known_shots: known_shots.len(),
+                    spawns: spawns.len(),
+                },
+                contacts: contacts.len(),
+                covered_cells: covered_cells.len(),
+            },
+            shots: HistorySuffix::after(known_shots, previous.bot.known_shots),
+            spawns: HistorySuffix::after(spawns, previous.bot.spawns),
             contacts: HistorySuffix::after(contacts, self.contacts),
-        })
+            covered_cells: HistorySuffix::after(covered_cells, previous.covered_cells),
+        }
     }
 
     /// Advance only after the writer has accepted this decision and its suffixes.
-    pub(crate) fn advance(&mut self, name: &str, position: HistoryPosition) {
+    pub(crate) fn advance(&mut self, name: &str, mut position: HistoryPosition) {
         self.contacts = self.contacts.max(position.contacts);
-        self.bots.insert(name.to_owned(), position.bot);
+        if let Some(previous) = self.bots.get(name)
+            && previous.bot.generation == position.bot.generation
+        {
+            position.bot.known_shots = position.bot.known_shots.max(previous.bot.known_shots);
+            position.bot.spawns = position.bot.spawns.max(previous.bot.spawns);
+            position.covered_cells = position.covered_cells.max(previous.covered_cells);
+        }
+        self.bots.insert(name.to_owned(), position);
     }
 }
 
@@ -547,15 +556,17 @@ impl EventLog {
         history: StagedHistory<T>,
     ) -> StoreResult<i64> {
         let StagedHistory {
-            bot,
-            contact_count,
+            position,
             shots,
             spawns,
             contacts,
+            covered_cells,
         } = history;
+        let bot = position.bot;
         data["history_v1"] = serde_json::to_value(DecisionHistoryRef {
             bot,
-            contacts: data["map_belief"].is_object().then_some(contact_count),
+            contacts: data["map_belief"].is_object().then_some(position.contacts),
+            covered_cells: Some(position.covered_cells),
         })?;
         let capture_id = self.capture_id;
         let sequence = self.next_sequence;
@@ -595,6 +606,16 @@ impl EventLog {
                     0,
                     contacts.offset as i64,
                     serde_json::to_string(&contacts.values)?,
+                ])?;
+            }
+            if !covered_cells.values.is_empty() {
+                insert.execute(params![
+                    capture_id,
+                    name,
+                    "covered_cells",
+                    generation,
+                    covered_cells.offset as i64,
+                    serde_json::to_string(&covered_cells.values)?,
                 ])?;
             }
         }
@@ -637,8 +658,19 @@ pub fn read_target_decision(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let mut data = serde_json::from_str(&text)?;
-    hydrate_decision_history(connection, capture_id, &name, &mut data)?;
+    hydrate_decision_history(connection, capture_id, &name, &mut data, false)?;
     Ok(data)
+}
+
+/// Restore coverage for offline tools that already loaded a decision row and
+/// only need the coverage array.
+pub fn hydrate_target_coverage(
+    connection: &Connection,
+    capture_id: i64,
+    name: &str,
+    data: &mut Value,
+) -> StoreResult<()> {
+    hydrate_decision_history(connection, capture_id, name, data, true)
 }
 
 fn hydrate_decision_history(
@@ -646,11 +678,19 @@ fn hydrate_decision_history(
     capture_id: i64,
     name: &str,
     data: &mut Value,
+    coverage_only: bool,
 ) -> StoreResult<()> {
     let Some(reference) = data.get("history_v1") else {
         return Ok(());
     };
-    let DecisionHistoryRef { bot, contacts } = serde_json::from_value(reference.clone())?;
+    let DecisionHistoryRef {
+        bot,
+        contacts,
+        covered_cells,
+    } = serde_json::from_value(reference.clone())?;
+    if coverage_only && covered_cells.is_none() {
+        return Ok(());
+    }
     let mut chunks = connection.prepare_cached(
         "SELECT ordinal, data_json FROM decision_history
          WHERE capture_id = ?1 AND bot_name = ?2 AND stream = ?3 AND generation = ?4 AND ordinal < ?5
@@ -679,6 +719,15 @@ fn hydrate_decision_history(
         }
         Ok(Value::Array(values))
     };
+    if let Some(len) = covered_cells {
+        let mut cells: Vec<(i32, i32)> =
+            serde_json::from_value(load(name, "covered_cells", bot.generation, len)?)?;
+        cells.sort_unstable();
+        data["bot_state"]["covered_cells"] = serde_json::to_value(cells)?;
+    }
+    if coverage_only {
+        return Ok(());
+    }
     data["bot_state"]["known_shots"] = load(name, "known_shots", bot.generation, bot.known_shots)?;
     data["bot_state"]["observed_spawn_locations"] =
         load(name, "spawns", bot.generation, bot.spawns)?;
@@ -754,7 +803,7 @@ mod tests {
         data: &mut Value,
         history: DecisionHistory<'_, T>,
     ) -> StoreResult<i64> {
-        let staged = cursor.stage(name, &history)?;
+        let staged = cursor.stage(name, &history);
         let position = staged.position();
         let sequence = log.append_staged_decision(timestamp_unix_ms, name, data, staged)?;
         cursor.advance(name, position);
@@ -780,9 +829,9 @@ mod tests {
                       generation,
                       shots: &[serde_json::Value],
                       spawns: &[Point],
-                      contacts: &[Point]| {
-            let mut data =
-                json!({"energy": 9, "bot_state": {"covered_cells": [[1, 2]]}, "map_belief": {}});
+                      contacts: &[Point],
+                      coverage: &[(i32, i32)]| {
+            let mut data = json!({"energy": 9, "bot_state": {}, "map_belief": {}});
             let sequence = append_target_decision(
                 log,
                 cursor,
@@ -793,6 +842,7 @@ mod tests {
                     generation,
                     known_shots: shots,
                     spawns,
+                    covered_cells: coverage,
                     contacts,
                 },
             )
@@ -813,6 +863,8 @@ mod tests {
                     .is_none()
             );
             assert!(stored["map_belief"].get("contact_points").is_none());
+            assert!(stored["bot_state"].get("covered_cells").is_none());
+            assert_eq!(stored["history_v1"]["covered_cells"], json!(coverage.len()));
             let hydrated =
                 read_target_decision(&log.connection, log.capture_id(), sequence).unwrap();
             assert_eq!(hydrated["bot_state"]["known_shots"], json!(shots));
@@ -821,8 +873,19 @@ mod tests {
                 json!(spawns)
             );
             assert_eq!(hydrated["map_belief"]["contact_points"], json!(contacts));
-            assert_eq!(hydrated["bot_state"]["covered_cells"], json!([[1, 2]]));
+            let mut expected = coverage.to_vec();
+            expected.sort_unstable();
+            assert_eq!(hydrated["bot_state"]["covered_cells"], json!(expected));
+            let mut coverage_only = stored;
+            hydrate_target_coverage(&log.connection, log.capture_id(), name, &mut coverage_only)
+                .unwrap();
+            assert_eq!(
+                coverage_only["bot_state"],
+                json!({"covered_cells": expected})
+            );
         };
+        let curie_cells = [(4, 6), (-1, 2)];
+        let turing_cells = [(9, 3)];
         let mut cursor = HistoryCursor::default();
         record(
             &mut log,
@@ -832,6 +895,7 @@ mod tests {
             &shots[..1],
             &positions[..1],
             &positions,
+            &curie_cells[..1],
         );
         record(
             &mut log,
@@ -841,6 +905,7 @@ mod tests {
             &shots[1..],
             &positions[1..],
             &positions[..1],
+            &turing_cells,
         );
         record(
             &mut log,
@@ -850,6 +915,27 @@ mod tests {
             &shots,
             &positions,
             &positions,
+            &curie_cells,
+        );
+        record(
+            &mut log,
+            &mut cursor,
+            "Curie",
+            1,
+            &shots[..1],
+            &positions[..1],
+            &positions[..1],
+            &curie_cells[..1],
+        );
+        record(
+            &mut log,
+            &mut cursor,
+            "Curie",
+            1,
+            &shots,
+            &positions,
+            &positions,
+            &curie_cells,
         );
         record(
             &mut log,
@@ -859,6 +945,7 @@ mod tests {
             &[],
             &positions[1..],
             &positions,
+            &turing_cells,
         );
         let num_chunks: i64 = log
             .connection
@@ -866,7 +953,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(num_chunks, 8);
+        assert_eq!(num_chunks, 12);
 
         let closed = log.start_next_map(10, "planets", &[]).unwrap();
         assert!(!closed.kept);
@@ -886,6 +973,7 @@ mod tests {
             &shots[1..],
             &positions[1..],
             &positions[1..],
+            &[],
         );
     }
 
@@ -894,12 +982,35 @@ mod tests {
         // The legacy database need not even have the new table.
         let connection = Connection::open_in_memory().unwrap();
         let legacy = json!({
-            "bot_state": {"known_shots": [{"velocity": 5}], "observed_spawn_locations": []},
+            "bot_state": {"known_shots": [{"velocity": 5}], "observed_spawn_locations": [], "covered_cells": [[1, 2]]},
             "map_belief": {"contact_points": [{"x": 1.0, "y": 3.0}]}
         });
         let mut hydrated = legacy.clone();
-        hydrate_decision_history(&connection, 42, "Curie", &mut hydrated).unwrap();
+        hydrate_decision_history(&connection, 42, "Curie", &mut hydrated, false).unwrap();
         assert_eq!(hydrated, legacy);
+    }
+
+    #[test]
+    fn older_compact_decisions_keep_inline_coverage() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut data = json!({
+            "history_v1": {"generation": 1, "known_shots": 0, "spawns": 0, "contacts": null},
+            "bot_state": {"covered_cells": [[1, 2]]}
+        });
+        // The coverage-only reader does not need the history table for an inline array.
+        hydrate_target_coverage(&connection, 42, "Curie", &mut data).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE decision_history (
+                     capture_id, bot_name, stream, generation, ordinal, data_json
+                 )",
+            )
+            .unwrap();
+        hydrate_decision_history(&connection, 42, "Curie", &mut data, false).unwrap();
+        assert_eq!(
+            data["bot_state"],
+            json!({"known_shots": [], "observed_spawn_locations": [], "covered_cells": [[1, 2]]})
+        );
     }
 
     #[test]
@@ -933,6 +1044,7 @@ mod tests {
                     generation: 0,
                     known_shots: &known_shots,
                     spawns: &[],
+                    covered_cells: &[(-1, 2)],
                     contacts: &[],
                 },
             )
@@ -958,6 +1070,7 @@ mod tests {
         assert_eq!(sequence, 0);
         let hydrated = read_target_decision(&log.connection, log.capture_id(), sequence).unwrap();
         assert_eq!(hydrated["bot_state"]["known_shots"], json!(known_shots));
+        assert_eq!(hydrated["bot_state"]["covered_cells"], json!([[-1, 2]]));
         assert!(hydrated["map_belief"].is_null());
     }
 

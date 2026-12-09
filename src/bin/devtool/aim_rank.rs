@@ -283,7 +283,12 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let with_hp = !configs.is_empty();
     let checkpoints = checkpoints(samples);
-    let world = world::load(&format!("capture:{capture}"), 0, &db)?;
+    let spec = format!("capture:{capture}");
+    let world = if with_path {
+        world::load_with_coverage(&spec, 0, &db)?
+    } else {
+        world::load(&spec, 0, &db)?
+    };
     let paths = if with_path || with_hp {
         world.paths()
     } else {

@@ -57,7 +57,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     } else {
         format!("{spec}:0")
     };
-    let world = world::load(&format!("capture:{spec}"), 0, &db)?;
+    let world = world::load_with_coverage(&format!("capture:{spec}"), 0, &db)?;
     let truth = PlanetMap {
         planets: world.truth.clone(),
     };

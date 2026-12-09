@@ -4,9 +4,11 @@ use crate::protocol::RecordedEvent;
 use std::io::{self, BufWriter, Write};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const QUEUE_CAPACITY: usize = 4096;
 const BATCH_SIZE: usize = 64;
+const BATCH_WINDOW: Duration = Duration::from_millis(50);
 type Record = Box<dyn FnOnce(&mut EventLog) -> ClientResult<()> + Send>;
 
 enum Output {
@@ -71,7 +73,11 @@ pub(super) struct Recording {
 }
 
 impl Recording {
-    pub(super) fn spawn(mut log: EventLog) -> ClientResult<Self> {
+    pub(super) fn spawn(log: EventLog) -> ClientResult<Self> {
+        Self::spawn_with_window(log, BATCH_WINDOW)
+    }
+
+    fn spawn_with_window(mut log: EventLog, batch_window: Duration) -> ClientResult<Self> {
         let capture = log.capture_id();
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         let worker = thread::Builder::new()
@@ -80,30 +86,36 @@ impl Recording {
                 let mut records = Vec::with_capacity(BATCH_SIZE);
                 let mut next = None;
                 while let Some(first) = next.take().or_else(|| receiver.recv().ok()) {
-                    if let Output::Barrier(barrier) = first {
-                        barrier(&mut log)?;
-                        continue;
+                    match first {
+                        Output::Record(record) => records.push(record),
+                        Output::Barrier(barrier) => {
+                            barrier(&mut log)?;
+                            continue;
+                        }
                     }
-                    for output in std::iter::once(first)
-                        .chain(receiver.try_iter())
-                        .take(BATCH_SIZE)
-                    {
-                        match output {
-                            Output::Record(record) => records.push(record),
-                            Output::Barrier(_) => {
+                    // Coalesce arrivals before opening the transaction so an idle
+                    // recorder doesn't write the same SQLite pages for each event.
+                    let deadline = Instant::now() + batch_window;
+                    while records.len() < BATCH_SIZE {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        match receiver.recv_timeout(remaining) {
+                            Ok(Output::Record(record)) => records.push(record),
+                            Ok(output @ Output::Barrier(_)) => {
                                 next = Some(output);
                                 break;
                             }
+                            Err(_) => break,
                         }
                     }
-                    if !records.is_empty() {
-                        log.write_batch(|log| {
-                            for record in records.drain(..) {
-                                record(log)?;
-                            }
-                            Ok(())
-                        })?;
-                    }
+                    log.write_batch(|log| {
+                        for record in records.drain(..) {
+                            record(log)?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(())
             })?;
@@ -211,5 +223,66 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let _ = self.drain();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_store::CaptureMetadata;
+    use rusqlite::Connection;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn spaced_records_share_the_pending_transaction() {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("einsteinbot-batch-{id}.sqlite"));
+        let metadata = CaptureMetadata {
+            started_at_unix_ms: 1,
+            process_id: std::process::id(),
+            host: "localhost".into(),
+            port: 3490,
+            client_name: "Curie".into(),
+            protocol_version: 8,
+        };
+        let mut writer = Recording::spawn_with_window(
+            EventLog::create(&path, &metadata).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let (ready, idle) = mpsc::channel();
+        writer
+            .enqueue(Output::Barrier(Box::new(move |_| Ok(ready.send(())?))))
+            .unwrap();
+        idle.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (inserted, first) = mpsc::channel();
+        writer
+            .record(move |log| {
+                log.append_diagnostic(2, "Curie", "probe", &serde_json::Value::Null)?;
+                inserted.send(())?;
+                Ok(())
+            })
+            .unwrap();
+        // Let the idle writer pick up the first record before sending a second one.
+        let _ = first.recv_timeout(Duration::from_millis(20));
+        writer
+            .record(|_| Err("second record failed".into()))
+            .unwrap();
+        assert_eq!(
+            writer.drain().unwrap_err().to_string(),
+            "second record failed"
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM diagnostics", [], |row| row.get(0))
+            .unwrap();
+        drop(connection);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(rows, 0, "the failed batch must roll back its first record");
     }
 }

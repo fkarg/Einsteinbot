@@ -85,6 +85,14 @@ fn path_events(shots: &[ShotObservation]) -> Vec<Ev> {
 
 /// Load a world with (at least) `paths` paths where the world can make them.
 pub fn load(spec: &str, paths: usize, db: &str) -> Result<World, String> {
+    load_world(spec, paths, db, false)
+}
+
+pub fn load_with_coverage(spec: &str, paths: usize, db: &str) -> Result<World, String> {
+    load_world(spec, paths, db, true)
+}
+
+fn load_world(spec: &str, paths: usize, db: &str, with_coverage: bool) -> Result<World, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let num = |i: usize, default: Option<u64>| -> Result<u64, String> {
         match parts.get(i) {
@@ -121,7 +129,7 @@ pub fn load(spec: &str, paths: usize, db: &str) -> Result<World, String> {
         }
         "capture" => {
             let (id, map) = (num(1, None)? as i64, num(2, Some(0))? as usize);
-            load_capture(db, id, map)
+            load_capture(db, id, map, with_coverage)
         }
         other => Err(format!(
             "unknown world kind {other:?} (synth:SEED[:K], w1:SEED[:DISTANCE], capture:ID[:MAP])"
@@ -236,7 +244,7 @@ pub fn maps(events: &[Ev]) -> Vec<(usize, usize, Vec<Planet>)> {
     out
 }
 
-fn load_capture(db: &str, capture: i64, map: usize) -> Result<World, String> {
+fn load_capture(db: &str, capture: i64, map: usize, with_coverage: bool) -> Result<World, String> {
     let connection = open(db)?;
     let mut events = capture_events(&connection, capture)?;
     let all_maps = maps(&events);
@@ -256,7 +264,7 @@ fn load_capture(db: &str, capture: i64, map: usize) -> Result<World, String> {
     let mut q = connection
         .prepare("SELECT sequence, timestamp_unix_ms, bot_name, data_json FROM diagnostics WHERE capture_id = ?1 AND kind = 'target_decision' ORDER BY sequence")
         .map_err(|e| e.to_string())?;
-    let decisions = q
+    let mut decisions: Vec<Decision> = q
         .query_map([capture], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -277,6 +285,17 @@ fn load_capture(db: &str, capture: i64, map: usize) -> Result<World, String> {
             })
         })
         .collect();
+    if with_coverage {
+        for decision in &mut decisions {
+            einsteinbot::event_store::hydrate_target_coverage(
+                &connection,
+                capture,
+                &decision.bot,
+                &mut decision.data,
+            )
+            .map_err(|error| format!("decision {}: {error}", decision.seq))?;
+        }
+    }
     Ok(World {
         id: format!("capture:{capture}:{map}"),
         truth,

@@ -255,7 +255,7 @@ Recording is on by default. `--no-record` disables it; `--db-path PATH` picks an
 
 The database stores one capture per map. Each event gets a sequence number (per capture) and a timestamp.
 
-- Sessions enqueue records in sequence order. A dedicated thread saves them in SQLite batches. Normal shutdown flushes the queue. An immediate exit, including a second Ctrl+C, can lose records still in the queue. A writer that fails or cannot keep up stops the run and reports the error.
+- Sessions enqueue records in sequence order. A dedicated thread gathers up to 64 records per SQLite transaction, waiting up to 50 ms for arrivals. Map changes and normal shutdown flush pending records before continuing. An immediate exit, including a second Ctrl+C, can lose uncommitted records. A writer that fails or cannot keep up stops the run and reports the error.
 - Detailed console output runs separately and may skip lines if its own queue backs up. SQLite captures still contain the events the recorder accepted.
 - Each parsed shared world event is recorded once. Each bot's own events (identity, energy) and semantic outbound commands are tagged by bot name.
 - With several clients, the first connection writes shared world events and rolls the capture over at each map boundary it detects. Every connection writes its own tagged events into the current capture. Events another connection sends around a boundary can land on either side of it.
@@ -296,6 +296,8 @@ On the 57 recorded captures this found all 294 later `Planets` boundaries withou
 - Each bot records its board-mode changes as `board_mode` rows in the `diagnostics` table (`active`, `reason`).
 
 ### Decision diagnostics
+
+New live captures store each bot's newly covered cells once per map. A decision references the coverage it saw at aim dispatch. The inspector and offline tools restore the sorted cell list, including for older captures that stored it inline.
 
 The `diagnostics` table records each targeting decision with the same per-capture sequence counter as protocol events. Its JSON holds:
 
