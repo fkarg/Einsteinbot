@@ -207,11 +207,11 @@ Not tested: real servers with other counts than 24, and more than one map per se
 
 When stdout is a terminal, the client shows a live terminal view instead of the scrolling log:
 
-- **Per bot:** energy, shots and hits in the current map (counted as in the stop report), and what it is doing (aiming, waiting for energy, end card).
-- **Current map:** index, elapsed time, paths seen, planets `K` (and the disclosed count with `sendplanets 1`), `COUNT LIMITED (cap N: more planets?)` when the count-limit warning is up, `N n learned` with `--learn-planets`, queued paths, last and largest publish lag, search state.
-- **Events:** map boundaries, the end card, lost connections.
+- **Per bot:** last reported energy, activity, completed shots, hits, hit percentage, and energy spent on completed shots in the current map. Shots and hits use the stop report's counts.
+- **Current map:** map age, capture ID and belief revision, estimated and disclosed planet counts, estimated unseen planets, paths seen and searched, queue and publication lag. The last published update shows its evaluation count, local refit and polish times when available, and any timing overruns. The count-limit warning and learned count appear when applicable.
+- **Recent events:** up to five map, end-card, or connection messages. The complete log goes to disk.
 
-It redraws four times a second from small snapshots on its own thread and never calls the estimator (about 0.1% of a core, measured; the client prints the figure when the view closes). While it is up, stdout and stderr go to a run log next to the SQLite file (`einsteinbot.log` by default, appended). The log is rotated at 32 MiB, checked at start and on every redraw: it becomes `einsteinbot.log.1`, replacing an older one, so at most about 64 MiB are kept. Ctrl+C closes the view and restores the terminal first, then prints the stop report; the terminal is also restored on errors and panics. Checked on macOS and on Linux (NixOS, in a pseudo-terminal against a silent fake server: the view draws, and Ctrl+C or a lost connection restores the screen; a log over the cap at start was rotated). `--no-tui` (`tui = false`, `EINSTEINBOT_TUI=false`) keeps plain logging, which is also used when stdout is not a terminal.
+It redraws four times a second on its own thread from fixed-size snapshots of counters already maintained by the bot. If a counter lock is busy, the display keeps its last reading and shows `cached readings`. The client reports the display thread's CPU use when the view closes. While it is up, stdout and stderr go to a run log next to the SQLite file (`einsteinbot.log` by default, appended). The log rotates at 32 MiB, checked at start and on every redraw. The previous log becomes `einsteinbot.log.1`. Ctrl+C restores the terminal before printing the stop report. Errors and panics also restore the terminal. `--no-tui` (`tui = false`, `EINSTEINBOT_TUI=false`) keeps plain logging, which is also used when stdout is not a terminal.
 
 ## Stopping and the stop report
 

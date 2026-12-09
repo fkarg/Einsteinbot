@@ -1,7 +1,7 @@
 //! Live terminal view of a run (P22): per bot its energy, shots, hits and activity, the current
 //! map's live estimate figures, and a few important events. It runs on its own thread and only
 //! reads small snapshots under the locks the sessions and the live map already hold (the shot
-//! tallies, `LiveMap::status`); it never calls the estimator or simulates.
+//! tallies, `LiveMap::try_status`); it never calls the estimator or simulates.
 //!
 //! While the view is up the terminal is in raw mode on the alternate screen, and the process's
 //! stdout and stderr (fd 1 and 2) point to a log file, so the existing plain logging cannot
@@ -9,14 +9,15 @@
 //! first stop request, a second Ctrl+C, a panic, dropping `Tui`), always before the stop-time
 //! statistics are printed. In raw mode Ctrl+C is a key, not a signal: the view routes it to the
 //! same interrupt handler as the signal.
-use crate::game_stats::{self, Activity, SessionTally};
+use crate::game_stats::{Activity, SessionTally, ShotTally};
 use crate::live_map::{LiveMap, MapStatus};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{cursor, execute, terminal};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::text::Line;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -32,13 +33,14 @@ use std::time::{Duration, Instant};
 /// Redraw period (4 Hz); also the longest a stop request waits for the view to go away.
 const REFRESH: Duration = Duration::from_millis(250);
 /// Events kept for the log area.
-const LOG_LINES: usize = 64;
+const LOG_LINES: usize = 5;
 /// Size at which the run log is rotated (checked at start and on every redraw): it becomes
 /// `<log>.1`, replacing the previous one, and a new log is started. At most twice this is kept.
 const LOG_CAP: u64 = 32 << 20;
 
 /// The original stdout and stderr while the view is up (`None` otherwise).
 static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 struct Saved {
@@ -57,8 +59,9 @@ fn saved() -> MutexGuard<'static, Option<Saved>> {
 pub fn note(message: impl std::fmt::Display) {
     let line = message.to_string();
     eprintln!("{line}");
-    if saved().is_some() {
-        let mut log = LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ACTIVE.load(Ordering::Relaxed)
+        && let Ok(mut log) = LOG.try_lock()
+    {
         if log.len() == LOG_LINES {
             log.pop_front();
         }
@@ -73,6 +76,7 @@ pub fn restore() {
     let Some(Saved { out, err }) = saved.take() else {
         return;
     };
+    ACTIVE.store(false, Ordering::Relaxed);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     // SAFETY: `out` and `err` are descriptors this module duplicated and still owns.
@@ -170,7 +174,10 @@ pub fn start(sources: Sources, log_path: &Path) -> io::Result<Tui> {
         (out, err, File::from_raw_fd(screen))
     };
     let mut screen = BufWriter::new(screen);
-    *saved() = Some(Saved { out, err });
+    {
+        *saved() = Some(Saved { out, err });
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
     if let Err(error) = terminal::enable_raw_mode() {
         restore();
         return Err(error);
@@ -197,6 +204,7 @@ pub fn start(sources: Sources, log_path: &Path) -> io::Result<Tui> {
     let thread = std::thread::Builder::new()
         .name("tui".to_owned())
         .spawn(move || {
+            let mut view = View::for_sources(&sources);
             while !thread_quit.load(Ordering::SeqCst) && sources.stops.load(Ordering::SeqCst) == 0 {
                 {
                     // Draw only while the view is up, so no frame lands on the restored screen.
@@ -208,7 +216,7 @@ pub fn start(sources: Sources, log_path: &Path) -> io::Result<Tui> {
                     if let Ok(Some(log)) = rotate_if_full(&log_path, LOG_CAP) {
                         redirect(&log);
                     }
-                    let view = snapshot(&sources, started.elapsed());
+                    view.refresh(&sources, started.elapsed());
                     let log: Vec<String> = LOG
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -269,83 +277,79 @@ fn thread_cpu_seconds() -> f64 {
 }
 
 fn draw(frame: &mut ratatui::Frame, view: &View, log: &[String]) {
-    let status = status_lines(view);
-    let [top, bottom] = Layout::vertical([
-        Constraint::Length(status.len() as u16 + 2),
-        Constraint::Min(3),
-    ])
-    .areas(frame.area());
-    let lines: Vec<Line> = status.into_iter().map(Line::from).collect();
+    let area = frame.area();
+    let status = status_lines(view, usize::from(area.height.saturating_sub(2)));
+    let status_height = (status.len() as u16 + 2).min(area.height);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Einsteinbot  (Ctrl+C: stop) ")),
-        top,
+        Paragraph::new(status).block(Block::bordered().title(" Einsteinbot  (Ctrl+C: stop) ")),
+        Rect::new(area.x, area.y, area.width, status_height),
     );
-    let shown = usize::from(bottom.height.saturating_sub(2));
-    let tail: Vec<Line> = log[log.len().saturating_sub(shown)..]
-        .iter()
-        .map(|l| Line::from(l.as_str()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(tail).block(Block::bordered().title(" events ")),
-        bottom,
-    );
+
+    let shown = log
+        .len()
+        .min(LOG_LINES)
+        .min(usize::from(area.height.saturating_sub(status_height + 2)));
+    if shown > 0 {
+        let tail: Vec<Line> = log[log.len() - shown..]
+            .iter()
+            .map(|line| Line::from(line.as_str()))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(tail).block(Block::bordered().title(" Recent events ")),
+            Rect::new(area.x, area.y + status_height, area.width, shown as u16 + 2),
+        );
+    }
 }
 
-/// One bot's row.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BotView {
-    pub name: String,
-    pub energy: Option<f64>,
-    pub shots: u32,
-    pub hits: u32,
-    pub activity: Activity,
+#[derive(Default)]
+struct BotView {
+    name: String,
+    energy: Option<f64>,
+    tally: ShotTally,
+    activity: Activity,
 }
 
-/// Everything one frame shows except the log.
-#[derive(Clone, Debug, Default)]
-pub struct View {
-    pub run_elapsed: Duration,
-    pub bots: Vec<BotView>,
-    /// The current map's live figures; `None` when the run fits no live map.
-    pub map: Option<MapView>,
+/// Everything one frame shows except the log. Retain the last samples when
+/// a gameplay lock is busy so the display never waits for fresh values.
+#[derive(Default)]
+struct View {
+    run_elapsed: Duration,
+    bots: Vec<Option<BotView>>,
+    map_enabled: bool,
+    map: Option<MapStatus>,
+    cached: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct MapView {
-    pub status: MapStatus,
-    /// Time since the live map started recording this epoch.
-    pub elapsed: Option<Duration>,
-}
-
-fn snapshot(sources: &Sources, run_elapsed: Duration) -> View {
-    let bots = sources
-        .tallies
-        .iter()
-        .map(|tally| {
-            let tally = tally
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let game = tally.current_game();
-            BotView {
-                name: tally.name.clone(),
-                energy: tally.energy,
-                shots: game.shots,
-                hits: game.hits,
-                activity: tally.activity,
-            }
-        })
-        .collect();
-    let map = sources.map.as_ref().map(|map| {
-        let status = map.status();
-        MapView {
-            elapsed: status.started.map(|s| s.elapsed()),
-            status,
+impl View {
+    fn for_sources(sources: &Sources) -> Self {
+        Self {
+            bots: (0..sources.tallies.len()).map(|_| None).collect(),
+            map_enabled: sources.map.is_some(),
+            ..Self::default()
         }
-    });
-    View {
-        run_elapsed,
-        bots,
-        map,
+    }
+
+    fn refresh(&mut self, sources: &Sources, run_elapsed: Duration) {
+        self.run_elapsed = run_elapsed;
+        self.cached = false;
+        for (sample, tally) in self.bots.iter_mut().zip(&sources.tallies) {
+            if let Ok(tally) = tally.try_lock() {
+                let bot = sample.get_or_insert_with(|| BotView {
+                    name: tally.name.clone(),
+                    ..BotView::default()
+                });
+                bot.energy = tally.energy;
+                bot.tally = tally.current_game();
+                bot.activity = tally.activity;
+            } else if sample.is_some() {
+                self.cached = true;
+            }
+        }
+        if let Some(status) = sources.map.as_ref().and_then(LiveMap::try_status) {
+            self.map = Some(status);
+        } else if self.map.is_some() {
+            self.cached = true;
+        }
     }
 }
 
@@ -354,64 +358,160 @@ fn clock(duration: Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// The status area's text, one string per line (pure; tested without a terminal).
-pub fn status_lines(view: &View) -> Vec<String> {
-    let mut lines = vec![format!("run {}", clock(view.run_elapsed))];
-    match &view.map {
-        None => lines.push("map: no live map (targeting off, dummy or oracle map)".to_owned()),
-        Some(map) => {
-            let status = &map.status;
-            let mut line = format!(
-                "map {}  elapsed {}",
-                status.epoch,
-                map.elapsed.map_or("-".to_owned(), clock)
-            );
-            match &status.summary {
-                Some(summary) => {
-                    let _ = write!(line, "  paths {}  K {}", summary.paths, summary.planets);
-                }
-                None => line.push_str("  paths 0  K -"),
-            }
-            if let Some(disclosed) = status.disclosed {
-                let _ = write!(line, " (disclosed {disclosed})");
-            }
-            if let Some(learned) = status.summary.as_ref().and_then(|s| s.learned.as_ref()) {
-                let _ = write!(line, "  N {} learned", learned.planets);
-            }
-            if let Some(limit) = status
-                .summary
-                .as_ref()
-                .map(|summary| &summary.count_limit)
-                .filter(|limit| limit.limited())
-            {
-                let _ = write!(line, "  COUNT LIMITED (cap {}: more planets?)", limit.cap);
-            }
-            lines.push(line);
-            lines.push(format!(
-                "  queued paths {}  publish lag last {:.0} ms max {:.0} ms  search {}",
-                status.pending_paths,
-                status.lag.last_ms,
-                status.lag.max_ms,
-                status
-                    .summary
-                    .as_ref()
-                    .map_or("not started".to_owned(), game_stats::search_state)
-            ));
+fn milliseconds(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.0} ms"))
+}
+
+fn status_lines(view: &View, available_rows: usize) -> Vec<Line<'static>> {
+    let heading = Style::new().fg(Color::Cyan);
+    let warning = Style::new().fg(Color::Yellow);
+    let cached = if view.cached {
+        "   cached readings"
+    } else {
+        ""
+    };
+    let mut lines = vec![Line::styled(
+        format!("Run {}{cached}", clock(view.run_elapsed)),
+        heading,
+    )];
+
+    if let Some(map) = &view.map {
+        let elapsed = map
+            .started
+            .map_or_else(|| "-".to_owned(), |start| clock(start.elapsed()));
+        let mut map_header = format!("Map {}   elapsed {elapsed}", map.epoch);
+        if let Some(capture) = map.capture {
+            let _ = write!(map_header, "   capture #{capture}");
         }
+        if map.belief_version > 0 {
+            let _ = write!(map_header, "   belief v{}", map.belief_version);
+        }
+        lines.push(Line::styled(map_header, heading));
+
+        if let Some(estimate) = &map.estimate {
+            let mut planets = format!("  Planets {}", estimate.planets);
+            if let Some(disclosed) = map.disclosed {
+                let _ = write!(planets, " ({disclosed} disclosed)");
+            }
+            let _ = write!(
+                planets,
+                "   estimated unseen {:.1}   total {:.1}",
+                estimate.unseen, estimate.expected_total
+            );
+            if let Some(learned) = estimate.learned {
+                let _ = write!(planets, "   learned {learned}");
+            }
+            lines.push(Line::from(planets));
+
+            if let Some(cap) = estimate.limited_count_cap {
+                lines.push(Line::styled(
+                    format!("  COUNT LIMITED (cap {cap}: more planets?)"),
+                    warning,
+                ));
+            }
+            let search = match (estimate.pending, estimate.limit) {
+                (true, _) => "pending",
+                (false, Some(_)) => "idle",
+                (false, None) => "settled",
+            };
+            let limit = estimate
+                .limit
+                .map_or_else(String::new, |limit| format!(" ({limit:?})"));
+            let progress = format!(
+                "  Paths {} seen, {} searched   search {search}{limit}",
+                estimate.paths, estimate.searched
+            );
+            lines.push(Line::styled(
+                progress,
+                if estimate.pending {
+                    warning
+                } else {
+                    Style::new()
+                },
+            ));
+        } else {
+            let mut line = "  Waiting for first estimate".to_owned();
+            if let Some(disclosed) = map.disclosed {
+                let _ = write!(line, "   planets {disclosed} disclosed");
+            }
+            lines.push(Line::from(line));
+        }
+        let lag = (map.lag.paths > 0).then(|| {
+            format!(
+                "{:.0} ms last / {:.0} ms max",
+                map.lag.last_ms, map.lag.max_ms
+            )
+        });
+        lines.push(Line::from(format!(
+            "  Queue {} paths, {} events   publish lag {}",
+            map.pending_paths,
+            map.pending_events,
+            lag.as_deref().unwrap_or("-")
+        )));
+        if let Some(update) = map.update {
+            let mut line = format!(
+                "  Last publish   {} evals   local refit {}   polish {}",
+                update.evaluations,
+                milliseconds(update.warm_refit_ms),
+                milliseconds(update.polish_ms)
+            );
+            let style = if update.ceilings_exceeded > 0 {
+                let _ = write!(line, "   {} over time cap", update.ceilings_exceeded);
+                warning
+            } else {
+                Style::new()
+            };
+            lines.push(Line::styled(line, style));
+        }
+    } else {
+        lines.push(Line::from(if view.map_enabled {
+            "Map   waiting for status"
+        } else {
+            "Map   no live estimator (targeting off, dummy or oracle map)"
+        }));
     }
-    lines.push(format!(
-        "{:<15} {:>7} {:>6} {:>5}  state",
-        "bot", "energy", "shots", "hits"
+
+    // On short terminals, keep the bot rows ahead of the optional map details.
+    let bots = view.bots.iter().flatten();
+    let map_rows = available_rows
+        .saturating_sub(bots.clone().count() + 2)
+        .max(1);
+    lines.truncate(1 + map_rows);
+    lines.push(Line::styled(
+        format!(
+            "{:<15} {:>7} {:>6} {:>5}  {:<18} {:>6} {:>8}",
+            "Bot", "Energy", "Shots", "Hits", "State", "Hit %", "Spent"
+        ),
+        heading,
     ));
-    for bot in &view.bots {
-        lines.push(format!(
-            "{:<15} {:>7} {:>6} {:>5}  {}",
-            bot.name,
-            bot.energy.map_or("-".to_owned(), |e| format!("{e:.1}")),
-            bot.shots,
-            bot.hits,
-            bot.activity.as_str()
-        ));
+    for bot in bots {
+        let game = &bot.tally;
+        let hit_rate = if game.shots == 0 {
+            "-".to_owned()
+        } else {
+            format!(
+                "{:.0}%",
+                100.0 * f64::from(game.hits) / f64::from(game.shots)
+            )
+        };
+        let activity_style = match bot.activity {
+            Activity::Aiming => heading,
+            Activity::BoardMode | Activity::Connecting => warning,
+            Activity::Stopped => Style::new().fg(Color::DarkGray),
+            Activity::WaitingEnergy => Style::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::raw(format!(
+                "{:<15} {:>7} {:>6} {:>5}  ",
+                bot.name,
+                bot.energy
+                    .map_or_else(|| "-".to_owned(), |e| format!("{e:.1}")),
+                game.shots,
+                game.hits
+            )),
+            Span::styled(format!("{:<18}", bot.activity.as_str()), activity_style),
+            Span::raw(format!(" {hit_rate:>6} {:>8.1}", game.energy)),
+        ]));
     }
     lines
 }
@@ -420,6 +520,25 @@ pub fn status_lines(view: &View) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::game_stats::Lag;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_dashboard_keeps_the_events_area_to_five_recent_messages() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let events: Vec<String> = (0..12).map(|i| format!("test event {i:02}")).collect();
+        terminal
+            .draw(|frame| draw(frame, &View::default(), &events))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("test event 07"));
+        assert!(text.contains("test event 11"));
+        assert!(!text.contains("test event 06"));
+    }
 
     #[test]
     fn a_full_run_log_is_rotated_into_one_older_file() {
@@ -447,82 +566,136 @@ mod tests {
     }
 
     #[test]
-    fn status_lines_show_map_figures_and_one_row_per_bot() {
+    fn status_lines_show_map_figures_and_per_bot_counters() {
         let view = View {
             run_elapsed: Duration::from_secs(75),
             bots: vec![
-                BotView {
+                Some(BotView {
                     name: "Einstein".to_owned(),
                     energy: Some(12.34),
-                    shots: 7,
-                    hits: 2,
-                    activity: Activity::Aiming,
-                },
-                BotView {
-                    name: "Curie".to_owned(),
-                    energy: None,
-                    shots: 0,
-                    hits: 0,
-                    activity: Activity::BoardMode,
-                },
-            ],
-            map: Some(MapView {
-                status: MapStatus {
-                    epoch: 3,
-                    disclosed: Some(24),
-                    pending_paths: 2,
-                    lag: Lag {
-                        paths: 5,
-                        last_ms: 120.4,
-                        max_ms: 900.0,
+                    tally: ShotTally {
+                        shots: 8,
+                        hits: 2,
+                        energy: 47.0,
                     },
-                    ..MapStatus::default()
+                    activity: Activity::Aiming,
+                }),
+                Some(BotView {
+                    name: "Curie".to_owned(),
+                    activity: Activity::BoardMode,
+                    ..BotView::default()
+                }),
+            ],
+            map: Some(MapStatus {
+                epoch: 3,
+                capture: Some(280),
+                belief_version: 15,
+                disclosed: Some(24),
+                estimate: Some(crate::live_map::EstimateStatus {
+                    paths: 20,
+                    searched: 17,
+                    planets: 12,
+                    expected_total: 24.0,
+                    unseen: 12.0,
+                    learned: Some(24),
+                    pending: true,
+                    limit: Some(crate::estimator::SearchLimit::TimeBudget),
+                    limited_count_cap: Some(12),
+                }),
+                update: Some(crate::live_map::UpdateStatus {
+                    evaluations: 220,
+                    warm_refit_ms: Some(11.0),
+                    polish_ms: None,
+                    ceilings_exceeded: 1,
+                }),
+                pending_paths: 2,
+                pending_events: 7,
+                lag: Lag {
+                    paths: 5,
+                    last_ms: 120.4,
+                    max_ms: 900.0,
                 },
-                elapsed: Some(Duration::from_secs(61)),
-            }),
-        };
-        let lines = status_lines(&view);
-        assert_eq!(lines[0], "run 1:15");
-        assert_eq!(lines[1], "map 3  elapsed 1:01  paths 0  K - (disclosed 24)");
-        assert_eq!(
-            lines[2],
-            "  queued paths 2  publish lag last 120 ms max 900 ms  search not started"
-        );
-        assert_eq!(lines[4], "Einstein           12.3      7     2  aiming");
-        assert_eq!(lines[5], "Curie                 -      0     0  board mode");
-        assert_eq!(lines.len(), 6);
-    }
-
-    #[test]
-    fn status_lines_warn_when_the_planet_count_is_limited() {
-        let mut summary = crate::estimator::Estimator::new(crate::estimator::Settings {
-            planets: Some(22),
-            ..Default::default()
-        })
-        .summary();
-        summary.count_limit.detected_at_path = Some(40);
-        let view = View {
-            map: Some(MapView {
-                status: MapStatus {
-                    summary: Some(summary),
-                    ..MapStatus::default()
-                },
-                elapsed: None,
+                ..MapStatus::default()
             }),
             ..View::default()
         };
+        let styled = status_lines(&view, usize::MAX);
+        let lines: Vec<String> = styled.iter().map(Line::to_string).collect();
+        assert_eq!(lines[0], "Run 1:15");
+        assert_eq!(lines[1], "Map 3   elapsed -   capture #280   belief v15");
         assert_eq!(
-            status_lines(&view)[1],
-            "map 0  elapsed -  paths 0  K 0  COUNT LIMITED (cap 22: more planets?)"
+            lines[2],
+            "  Planets 12 (24 disclosed)   estimated unseen 12.0   total 24.0   learned 24"
         );
+        assert_eq!(lines[3], "  COUNT LIMITED (cap 12: more planets?)");
+        assert_eq!(styled[3].style.fg, Some(Color::Yellow));
+        assert_eq!(
+            lines[4],
+            "  Paths 20 seen, 17 searched   search pending (TimeBudget)"
+        );
+        assert_eq!(
+            lines[5],
+            "  Queue 2 paths, 7 events   publish lag 120 ms last / 900 ms max"
+        );
+        assert_eq!(
+            lines[6],
+            "  Last publish   220 evals   local refit 11 ms   polish -   1 over time cap"
+        );
+        let counters = |index: usize| lines[index].split_whitespace().collect::<Vec<_>>();
+        assert_eq!(
+            counters(8),
+            ["Einstein", "12.3", "8", "2", "aiming", "25%", "47.0"]
+        );
+        assert_eq!(
+            counters(9),
+            ["Curie", "-", "0", "0", "board", "mode", "-", "0.0"]
+        );
+
+        let short = status_lines(&view, 7);
+        assert_eq!(short.len(), 7);
+        assert!(short[6].to_string().starts_with("Curie"));
+        assert!(
+            !short
+                .iter()
+                .any(|line| line.to_string().contains("Last publish"))
+        );
+    }
+
+    #[test]
+    fn refreshing_while_a_tally_is_busy_keeps_the_last_reading() {
+        let tally = Arc::new(Mutex::new(SessionTally::new("Curie")));
+        tally.lock().unwrap().energy = Some(12.0);
+        let sources = Sources {
+            tallies: vec![Arc::clone(&tally)],
+            map: None,
+            stops: Arc::new(AtomicUsize::new(0)),
+            interrupt: Arc::new(|| {}),
+        };
+        let mut view = View::for_sources(&sources);
+        view.refresh(&sources, Duration::ZERO);
+
+        let mut locked = tally.lock().unwrap();
+        locked.energy = Some(18.0);
+        std::thread::scope(|scope| {
+            let (done, completion) = std::sync::mpsc::channel();
+            let view = &mut view;
+            scope.spawn(move || {
+                view.refresh(&sources, Duration::from_millis(250));
+                assert_eq!(view.bots[0].as_ref().unwrap().energy, Some(12.0));
+                assert!(view.cached);
+                done.send(()).unwrap();
+            });
+            let result = completion.recv_timeout(Duration::from_secs(2));
+            drop(locked);
+            result.expect("the display must finish a refresh while the tally is locked");
+        });
     }
 
     #[test]
     fn status_lines_without_live_map_say_so() {
-        let lines = status_lines(&View::default());
         assert_eq!(
-            lines[1],
-            "map: no live map (targeting off, dummy or oracle map)"
+            status_lines(&View::default(), usize::MAX)[1].to_string(),
+            "Map   no live estimator (targeting off, dummy or oracle map)"
         );
     }
 }

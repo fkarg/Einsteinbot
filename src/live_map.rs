@@ -1,5 +1,5 @@
 //! Background map fitting; socket workers only enqueue observations and read beliefs.
-use crate::estimator::{Estimator, EstimatorSummary, Settings, UpdateReport};
+use crate::estimator::{Estimator, Part, SearchLimit, Settings, UpdateReport};
 use crate::game_stats::{Lag, MapRecord, RECENT_MAPS, Settled};
 use crate::protocol::{Planet, ServerEvent};
 use crate::strategy::MapBelief;
@@ -248,17 +248,42 @@ fn route_map_evidence_blocks_both_orders_of_rollover() {
 
 pub(crate) type MapSnapshot = (MapProgress, Option<MapBelief>, Option<UpdateReport>);
 
-/// The current map epoch at a glance (`LiveMap::status`).
-#[derive(Clone, Debug, Default)]
+/// The current map epoch at a glance, with only fixed-size fields for the TUI.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MapStatus {
     pub epoch: u64,
     pub started: Option<Instant>,
-    pub summary: Option<EstimatorSummary>,
+    pub capture: Option<i64>,
+    pub belief_version: u64,
+    pub estimate: Option<EstimateStatus>,
+    pub update: Option<UpdateStatus>,
     /// Disclosed planets (`sendplanets 1`), if any.
     pub disclosed: Option<usize>,
     /// Paths queued for the estimator and not yet published.
     pub pending_paths: usize,
+    pub pending_events: usize,
     pub lag: Lag,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EstimateStatus {
+    pub paths: usize,
+    pub searched: usize,
+    pub planets: usize,
+    pub expected_total: f64,
+    pub unseen: f64,
+    pub learned: Option<usize>,
+    pub pending: bool,
+    pub limit: Option<SearchLimit>,
+    pub limited_count_cap: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UpdateStatus {
+    pub evaluations: u64,
+    pub warm_refit_ms: Option<f64>,
+    pub polish_ms: Option<f64>,
+    pub ceilings_exceeded: usize,
 }
 
 /// Run `estimator`'s pending work (and any path ingested by a cancelled update) for up to
@@ -346,7 +371,10 @@ impl LiveMap {
         + Send
         + 'static,
     ) -> (Self, JoinHandle<()>) {
-        let published = Arc::new(Mutex::new(Published::default()));
+        // Start the opening epoch independently of whether a view is sampling it.
+        let mut initial = Published::default();
+        initial.current();
+        let published = Arc::new(Mutex::new(initial));
         let (sender, receiver) = mpsc::channel::<WorkItem>();
         let worker_state = Arc::clone(&published);
         let preempt = Arc::new(AtomicBool::new(false));
@@ -605,19 +633,48 @@ impl LiveMap {
         state.maps.iter().cloned().collect()
     }
 
-    /// The current epoch's small live figures (no belief or truth copied), for the live view.
-    pub(crate) fn status(&self) -> MapStatus {
-        let mut state = self.published.lock().unwrap();
-        let pending_paths = state.pending_path_arrivals.len();
-        let record = state.current();
-        MapStatus {
-            epoch: record.epoch,
-            started: record.started,
-            summary: record.summary.clone(),
-            disclosed: record.truth.as_ref().map(Vec::len),
-            pending_paths,
-            lag: record.lag,
-        }
+    /// Sample the current epoch if its publication lock is available. The TUI
+    /// can keep its last sample when the gameplay threads are using it.
+    pub(crate) fn try_status(&self) -> Option<MapStatus> {
+        let state = self.published.try_lock().ok()?;
+        let record = state
+            .maps
+            .back()
+            .filter(|record| record.epoch == state.epoch);
+        let estimate = record
+            .and_then(|m| m.summary.as_ref())
+            .map(|summary| EstimateStatus {
+                paths: summary.paths,
+                searched: summary.searched,
+                planets: summary.planets,
+                expected_total: summary.expected_total,
+                unseen: summary.unseen,
+                learned: summary.learned.as_ref().map(|count| count.planets),
+                pending: summary.search_pending,
+                limit: summary.search_limit,
+                limited_count_cap: summary
+                    .count_limit
+                    .limited()
+                    .then_some(summary.count_limit.cap),
+            });
+        let update = state.report.as_ref().map(|report| UpdateStatus {
+            evaluations: report.evaluations,
+            warm_refit_ms: report.part(Part::WarmRefit).map(|p| p.total_ms),
+            polish_ms: report.part(Part::Polish).map(|p| p.total_ms),
+            ceilings_exceeded: report.violations.len(),
+        });
+        Some(MapStatus {
+            epoch: state.epoch,
+            started: record.and_then(|m| m.started),
+            capture: record.and_then(|m| m.capture),
+            belief_version: state.belief_version,
+            estimate,
+            update,
+            disclosed: record.and_then(|m| m.truth.as_ref().map(Vec::len)),
+            pending_paths: state.pending_path_arrivals.len(),
+            pending_events: state.pending,
+            lag: record.map_or_else(Lag::default, |m| m.lag),
+        })
     }
 
     /// Ask the worker to settle each recent map for up to `per_map` after the work queued now,
@@ -679,6 +736,26 @@ impl Published {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_status_has_a_map_clock_before_the_first_publication_and_skips_a_busy_lock() {
+        let (feed, worker) = LiveMap::spawn_with(Settings::default(), |_, _, _| None);
+        let opening = feed.try_status().unwrap();
+        assert!(opening.started.is_some());
+        assert!(opening.estimate.is_none());
+
+        let held = feed.published.lock().unwrap();
+        thread::scope(|scope| {
+            let (done, completion) = mpsc::channel();
+            let feed = &feed;
+            scope.spawn(move || done.send(feed.try_status().is_none()).unwrap());
+            let unloaded = completion.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            assert!(unloaded.expect("the sampler must not wait on the publication lock"));
+        });
+        drop(feed);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn targeting_boost_waits_for_readiness_and_never_changes_during_a_search() {
         use crate::map::PlanetMap;
@@ -874,7 +951,7 @@ mod tests {
         let (progress, belief, _) = feed.snapshot_with_progress();
         assert_eq!((progress.processed, progress.pending_paths), (4, 0));
         assert_eq!(belief.unwrap().paths_fitted, Some(2));
-        assert_eq!(feed.status().lag.paths, 2);
+        assert_eq!(feed.published.lock().unwrap().current().lag.paths, 2);
         drop(feed);
         worker.join().unwrap();
     }
