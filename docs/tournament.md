@@ -364,7 +364,7 @@ Use [`history_plan.py`](../scripts/tournament/history_plan.py) to freeze 12 layo
 
 The reference uses one process per active seat and one physical CPU per active process. Each connection has its own source address and is charged by the normal referee limiter. Einsteinbot's `--clients 2` shares a belief, process CPU allocation and source address under the current shim and uses different targeting angle grids on the two sessions. A shared-estimator comparison would need its own network setup and manifest.
 
-The December 9 smoke passed all four mirrored games on seed 89200 with official score reconciliation, complete remote-limited rosters, passive keepalives and no passive angle commands. All active bots issued angles, and Savo reported model and aim-worker results. The operator pause drained both active games and left two pending. Resume completed the remaining games with the same supervisor. The format pilot uses seeds 89300–89311 and two disjoint physical CPU lanes.
+The December 9 smoke passed all four mirrored games on seed 89200 with official score reconciliation, complete remote-limited rosters, passive keepalives and no passive angle commands. All active bots issued angles, and Savo reported model and aim-worker results. The operator pause drained both active games and left two pending. Resume completed the remaining games with the same supervisor. The format pilot uses seeds 89300–89311 and started with two disjoint physical CPU lanes.
 
 On Jolly, the pinned builds, `entrants.json`, generated manifests, `run-smoke` and `run-pilot` are under `~/nw-tournament/history-20261209`. The full supervisor uses tmux session `nw-history-pilot`. From that directory, operate the run with these commands:
 
@@ -376,3 +376,5 @@ python3 runner/history_score.py pilot > pilot-score.json
 ```
 
 Pause stops scheduling and drains active games, which can take up to the remainder of a five-minute round plus cleanup. Check that status reaches `paused` or `complete` before suspending Jolly. Resume clears the persistent marker. If the supervisor exited, rerun the same `run-pilot` recipe in tmux to continue with the frozen manifest and build hashes. Completed games stay completed, and interrupted or failed attempts remain visible in availability. Use the drain command for routine interruption.
+
+A drained supervisor can restart with `--extend-cpu-lanes` and an expanded `--cpu-lanes` list. Keep the existing lanes in order and append lanes of the same size on unused physical cores. The runner preserves the previous runtime in `runner-before-N-lanes.json` and verifies that the manifest, binaries, and other runtime settings still match. Each game's result records its own CPU assignment.

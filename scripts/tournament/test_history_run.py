@@ -74,6 +74,27 @@ class PersistenceTest(unittest.TestCase):
                 runner.freeze_manifest(root, b'{"version":1,"games":[1]}\n')
             self.assertEqual((root / "manifest.json").read_bytes(), request)
 
+    def test_explicit_lane_extension_preserves_original_runtime(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            original = {"lanes": [[0, 1], [4, 5]], "host": "127.0.0.2"}
+            expanded = {**original, "lanes": [[0, 1], [4, 5], [6, 7]]}
+            runner.freeze_runtime(root, original, False)
+            with self.assertRaises(RuntimeError):
+                runner.freeze_runtime(root, expanded, False)
+            bad_cases = [
+                {**expanded, "host": "127.0.0.1"},
+                {**expanded, "lanes": [[4, 5], [0, 1], [6, 7]]},
+                {**expanded, "lanes": [[0, 1], [4, 5], [2, 3, 6]]},
+            ]
+            for invalid in bad_cases:
+                with self.subTest(runtime=invalid), self.assertRaises(RuntimeError):
+                    runner.freeze_runtime(root, invalid, True)
+            runner.freeze_runtime(root, expanded, True)
+            runner.freeze_runtime(root, expanded, False)
+            self.assertEqual(json.loads((root / "runner-before-2-lanes.json").read_text()), original)
+            self.assertEqual(json.loads((root / "runner.json").read_text()), expanded)
+
     def test_operator_pause_persists_across_independent_commands(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

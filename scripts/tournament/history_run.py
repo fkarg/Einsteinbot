@@ -46,6 +46,27 @@ def freeze_manifest(output, requested):
     freeze(output / "manifest.json", requested)
 
 
+def freeze_runtime(output, requested, extend_lanes):
+    path = output / "runner.json"
+    if extend_lanes and path.exists():
+        recorded = path.read_bytes()
+        previous = json.loads(recorded)
+        old_lanes = previous["lanes"]
+        new_lanes = requested["lanes"]
+        if previous != requested:
+            if (
+                previous != {**requested, "lanes": old_lanes}
+                or len(new_lanes) <= len(old_lanes)
+                or new_lanes[:len(old_lanes)] != old_lanes
+                or any(len(lane) != len(old_lanes[0]) for lane in new_lanes[len(old_lanes):])
+            ):
+                raise RuntimeError("lane extension must preserve the existing runtime and append equal-sized CPU lanes")
+            freeze(output / f"runner-before-{len(old_lanes)}-lanes.json", recorded)
+            save(path, requested)
+            return
+    freeze(path, (json.dumps(requested, indent=2, sort_keys=True) + "\n").encode())
+
+
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
@@ -380,7 +401,7 @@ def run_locked(output, args):
         "host": args.host, "base_port": args.base_port, "display_base": args.display_base,
         "http_base": args.http_base,
     }
-    freeze(output / "runner.json", (json.dumps(runtime, indent=2, sort_keys=True) + "\n").encode())
+    freeze_runtime(output, runtime, args.extend_cpu_lanes)
 
     pending = iter(pending_games(output, manifest["games"]))
     interrupted = threading.Event()
@@ -435,6 +456,7 @@ def main():
     run.add_argument("--server-dir", required=True, type=Path)
     run.add_argument("--bindshim", required=True, type=Path)
     run.add_argument("--cpu-lanes", required=True)
+    run.add_argument("--extend-cpu-lanes", action="store_true", help="append equal-sized lanes when restarting a drained run")
     run.add_argument("--cores-active", type=int, default=1)
     run.add_argument("--host", default="127.0.0.2")
     run.add_argument("--base-port", type=int, default=4820)
