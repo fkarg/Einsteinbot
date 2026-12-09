@@ -375,6 +375,11 @@ python3 runner/history_run.py resume pilot
 python3 runner/history_score.py pilot > pilot-score.json
 ```
 
+Status shows when each active game began setup, when the referee started its scored
+round, and its expected finish in UTC. The estimate appears once scoring starts and
+uses the configured round duration. The latest completed game shows its actual
+referee finish time, including after the tournament ends.
+
 Pause stops scheduling and drains active games, which can take up to the remainder of a five-minute round plus cleanup. Check that status reaches `paused` or `complete` before suspending Jolly. Resume clears the persistent marker. If the supervisor exited, rerun the same `run-pilot` recipe in tmux to continue with the frozen manifest and build hashes. Completed games stay completed, and interrupted or failed attempts remain visible in availability. Use the drain command for routine interruption.
 
 A drained supervisor can restart with `--extend-cpu-lanes` and an expanded `--cpu-lanes` list. Keep the existing lanes in order and append lanes of the same size on unused physical cores. The runner preserves the previous runtime in `runner-before-N-lanes.json` and verifies that the manifest, binaries, and other runtime settings still match. Each game's result records its own CPU assignment.

@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -379,6 +380,44 @@ def state_counts(output, games):
     return counts
 
 
+def utc_timestamp(wall_ms):
+    return datetime.fromtimestamp(wall_ms / 1000, timezone.utc).isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
+
+
+def round_timing(result):
+    timing = {"game_started_at": utc_timestamp(result["started_ms"])}
+    if "scored_start_ms" in result:
+        start = result["scored_start_ms"]
+        timing["round_started_at"] = utc_timestamp(start)
+        if "scored_end_ms" in result:
+            timing["round_ended_at"] = utc_timestamp(result["scored_end_ms"])
+        elif result["state"] == "running":
+            duration_ms = int(result["game"]["settings"]["roundtime"]) * 1000
+            timing["expected_round_end_at"] = utc_timestamp(start + duration_ms)
+    return timing
+
+
+def add_status_timing(output, status):
+    manifest = json.loads((output / "manifest.json").read_text())
+    active = {entry["game"]: entry for entry in status.get("active", [])}
+    latest = None
+    for game in manifest["games"]:
+        game_id = game["id"]
+        result = read_result(output, game_id)
+        if result is None:
+            continue
+        if game_id in active:
+            active[game_id].update(round_timing(result))
+        if result["state"] == "complete" and (
+            latest is None or result["scored_end_ms"] > latest["scored_end_ms"]
+        ):
+            latest = result
+    if latest is not None:
+        status["last_completed"] = {"game": latest["game"]["id"], **round_timing(latest)}
+
+
 def supervisor(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -500,6 +539,7 @@ def main():
                     status["supervisor_active"] = False
                 except BlockingIOError:
                     status["supervisor_active"] = True
+            add_status_timing(args.output, status)
             print(json.dumps(status, indent=2))
     except (RuntimeError, OSError, KeyError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

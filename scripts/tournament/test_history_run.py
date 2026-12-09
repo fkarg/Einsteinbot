@@ -52,6 +52,50 @@ class RefereeProgressTest(unittest.TestCase):
 
 
 class PersistenceTest(unittest.TestCase):
+    def test_status_reports_active_timing_and_keeps_last_completed_round(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            games = [
+                {"id": game_id, "settings": {"roundtime": duration}}
+                for game_id, duration in [("scoring", "75"), ("joining", "300"), ("older", "120")]
+            ]
+            (root / "manifest.json").write_text(json.dumps({"version": 1, "games": games}))
+            for game, fields in zip(games, [
+                {"state": "running", "started_ms": 1796831994000, "scored_start_ms": 1796831999500},
+                {"state": "running", "started_ms": 1796831998000},
+                {"state": "complete", "started_ms": 1796831700000,
+                 "scored_start_ms": 1796831705000, "scored_end_ms": 1796831825010},
+            ]):
+                folder = root / game["id"]
+                folder.mkdir()
+                (folder / "result.json").write_text(json.dumps({"game": game, **fields}))
+
+            def status(state, active):
+                (root / "state.json").write_text(json.dumps({"state": state, "active": active}))
+                return json.loads(subprocess.check_output(
+                    [sys.executable, runner.__file__, "status", str(root)], text=True
+                ))
+
+            active = [{"game": "scoring", "lane": 0}, {"game": "joining", "lane": 1}]
+            snapshot = status("running", active)
+            self.assertEqual(snapshot["active"], [
+                {**active[0], "game_started_at": "2026-12-09T15:59:54.000Z",
+                 "round_started_at": "2026-12-09T15:59:59.500Z",
+                 "expected_round_end_at": "2026-12-09T16:01:14.500Z"},
+                {**active[1], "game_started_at": "2026-12-09T15:59:58.000Z"},
+            ])
+            self.assertEqual(snapshot["last_completed"]["game"], "older")
+
+            path = root / "scoring" / "result.json"
+            finished = json.loads(path.read_text())
+            finished.update(state="complete", scored_end_ms=1796832074510)
+            path.write_text(json.dumps(finished))
+            self.assertEqual(status("complete", [])["last_completed"], {
+                "game": "scoring", "game_started_at": "2026-12-09T15:59:54.000Z",
+                "round_started_at": "2026-12-09T15:59:59.500Z",
+                "round_ended_at": "2026-12-09T16:01:14.510Z",
+            })
+
     def test_completed_and_failed_games_are_not_rescheduled(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
