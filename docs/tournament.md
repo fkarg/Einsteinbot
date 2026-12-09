@@ -1,5 +1,7 @@
 # Bot tournament: opponents, rating and plan
 
+The [next tournament protocol](#9-history-and-strength-tournament-protocol) covers the Git history ladder, flex modes, passive targets, and compute limits. Execution is deferred until the main session's optimization experiments finish.
+
 Status 2026-11-28: research and proposal; the harness (P27) is implemented (section 6), the pilot ran (section 7), work is paused (section 8).
 
 Pilot announcement (P27, 2026-11-28 01:40 local): main league 2 parallel servers x 2 blocks x
@@ -307,3 +309,51 @@ Left to do, in order:
    and compresses every other score) or run the variants in a separate lobby with baselines
    and keep NewtonBot for an open league.
 4. Push the fork branch after review; then `setup.sh` could clone it instead of the rsync.
+
+## 9. History and strength tournament protocol
+
+The tournament should answer three questions. How strong are current and historical Einsteinbot builds against other capable bots? Which ideas raised strength when they landed? How do flex rules and reduced compute change those results?
+
+### Match formats
+
+| Format | Role | Setup |
+|---|---|---|
+| 2v2 with passive targets | Primary format for strength and history | Start with two passive targets and compare two, three, and four in the pilot. Use one focal bot and one fixed partner per side to compare individual entries. Test same-build pairs separately. |
+| 1v1 with passive targets | Secondary format for individual strength | Start with two passive targets. Check whether a larger count improves repeatability before expanding this panel. |
+| 1v1 without passive targets | Sensitivity check | Use a smaller panel. A spawn or early energy advantage can compound through kills and respawns, so report how often the margin changes across layouts. |
+| Open FFA | Multiplayer placement | Start with six active seats, two instances each from three entries, and at least two passive targets. Everyone plays for their own score. Rotate the entries and balance the seats. |
+
+The working hypothesis is that **2v2 with passive targets gives the most stable margins**. Passive targets provide alternate shots and energy opportunities when an active opponent is hard to reach. They may also reward fast target farming, so compare both the full referee score and points and kills against active opponents. Passive targets drain input, never fire, and respawn under the normal rules. Use the same passive client throughout.
+
+Define 2v2 before scoring it. Check how allies are identified, whether participants can use that information, and what happens to energy, bounties, and respawns on friendly hits. If the harness only groups FFA scores after the match, label the result **team-summed FFA** and keep it separate from team play.
+
+### Format and duration pilot
+
+1. Use current Einsteinbot, one older Einsteinbot anchor, and the two external candidates in `../NewtonBots`. At planning time the local checkouts were `savo-bot` at `90f07b9` and `Gravitoast` at `1e92d73`. Record the exact revisions and binary hashes when building. Hold the referee, hidden planets, network rules, energy settings, and nominal compute constant.
+2. Compare passive counts on the same initial planet layouts and seat assignments. Start with about 12 independent layouts of 300 seconds, with seats mirrored within each layout. Record margins at 60, 120, 180, and 300 seconds. A mirror, repeat, or second capture of a game belongs to the same layout block.
+3. Choose the reference count and duration using both precision and discrimination. Compare how accurately early margins predict final margins, how often matches reverse order across layouts, and how well the format separates the anchors per host-hour. Check that the stable format still distinguishes active-opponent strength. If shorter games look competitive on these measures, confirm with actual shorter rounds before changing the reference duration.
+4. Use the pilot to choose the smallest worthwhile point difference and the sample size for the main ladder. Freeze the scoring rules, configurations, and fresh evaluation layouts before the confirmatory games.
+
+Recent captures with roughly five to seven minutes between observed boundaries motivate the longer starting duration. Multiple recordings can refer to the same game, and opponent mix, flex settings, penalties, and Low Power Mode can differ. Use those captures to choose pilot conditions. Estimate comparative variance from controlled referee games. [Earlier roster and penalty comparisons](brainstorms/2026-12-03-performance-architecture.md#closed-loop-and-fresh-replay-results)
+
+### Score share and predicted margins
+
+Keep authoritative points, kills, deaths, and the active/passive target split. For duels and team formats, fit an offline strength rating from each side's share of combined referee points. Anchor a pinned reference build at zero. In the reference format a 100-point rating gap doubles the expected scoring odds, corresponding to two-thirds of the combined points. Fit total scoring pace separately by format and duration. For example, two-thirds of 120 combined points implies a predicted score of 80–40. Keep scoreless matches in pace and draw summaries.
+
+Fit on whole layout blocks and check on held-out layouts and at least one opponent pairing. Allow format-specific calibration and check for persistent matchup effects. Publish the expected point margin, a prediction interval for one fresh match, and an interval for the mean over a stated number of fresh layouts. Report separate ratings if the shared scale consistently mispredicts a format. Keep the existing Plackett–Luce placement leaderboard for open FFA.
+
+### Git history and flex
+
+1. Walk first-parent history and group commits by idea. Use code and design notes to identify the last build before an idea and the first build with the complete, runnable implementation. Keep the commit range and reason for each selection. Skip documentation-only commits as entrants while retaining their evidence in the milestone record.
+2. Screen roughly 8–12 milestones spanning estimator, targeting, firing, and wave changes. Give each the same opponent anchors and starting layouts. Compare every milestone to a common reference so that changes in later match schedules cannot move the whole scale.
+3. Add before/after points where the coarse curve jumps, reverses, or is too uncertain. Sample within some flat intervals to check for gains that were undone before the next checkpoint. Confirm important differences on fresh layouts. Historical improvements can depend on what was already implemented, so report the observed change on that branch of history. Use targeted ablations on a modern build to measure whether the idea still helps, and test combinations only where there is evidence of an interaction.
+4. Measure flex on matched games with the same build and opponents, starting with unrestricted play, the full preset, and each individual rule. Compare historical flex-capable builds only under the same effective rule definitions and activation conditions. Record the exact flags and rule version, points, and qualifying kills wherever they can be independently verified. Prior replay screens estimated opportunities under frozen game state. [Flex rules and replay](usage.md#flex-mode)
+
+### Compute sensitivity and harness checks
+
+- Start with a small compute sweep of the current build, the nearest external anchors, and one older milestone. Compare three candidate budgets, such as one, two, and four pinned logical CPUs per bot, subject to Jolly's CPU topology. Report the exact affinity, explicit thread cap if available, observed CPU use, host load, and server tick pace. Keep competing processes on disjoint CPU sets or run sequentially. Treat Low Power Mode as its own condition.
+- Run equal-budget matches to compare entries under a common constraint. In a separate comparison, lower just the focal bot's budget against fixed opponents to measure its own degradation. Report the change in points and rating, plus receive lag and missed or late actions where measured. Keep compute sensitivity out of the reference rating unless the reference budget changes.
+- Extend the referee-based harness with a versioned match manifest for entrant builds, roles, seats, passive count, seed, duration, energy and bounty settings, flags, and compute allocation. Verify mirrored planet and spawn layouts, all expected joins, round completeness, referee score reconciliation, and server pace. Record disconnects and timeouts with explicit reasons. Publish availability failures alongside scores.
+- Keep the working-strength panel separate from experiments with energy penalties, flex rules, or low power. Archive the manifest, referee logs, and per-layout results so the same panel can be rerun after future changes.
+
+The execution order is format and duration pilot, coarse history ladder, targeted before/after confirmations, then flex and compute follow-ups. This is a draft protocol. Wait for the main session's optimization experiments to finish before launching a tournament.
