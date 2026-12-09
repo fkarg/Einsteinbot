@@ -7,6 +7,8 @@ debris excluded), and fire lateness from its `shot_fired` diagnostics (builds wi
 controller only). Only the played rounds 1..R count; every rate is per minute of playing time
 (the configured round length). Shots still in flight at a round end get no `shot_fin`, so long
 late flights are missing from `flight_ticks`. A game where a player left during play is skipped.
+`kills_per_deliberate_launch` includes all referee-credited kills in its numerator, including
+debris kills. It measures scoring yield per deliberate launch.
 
 Each metric is reported for the whole game and per phase: `--phases 0,20,60` splits every round
 by seconds since its start into 0-20 and 20-60 (keys `kills_per_min@0-20`, ...), and the rounds
@@ -166,7 +168,7 @@ def game_row(game_dir, bounds):
         out[f"points_per_min{suffix}"] = sum(k) / minutes
         out[f"deaths_per_min{suffix}"] = sum(1 for at in deaths if inside(at)) / minutes
         out[f"shots_per_min{suffix}"] = len(s) / minutes
-        out[f"hits_per_shot{suffix}"] = len(k) / len(s) if s else None
+        out[f"kills_per_deliberate_launch{suffix}"] = len(k) / len(s) if s else None
         out[f"energy_per_shot{suffix}"] = st.fmean(s) if s else None
         out[f"flight_ticks{suffix}"] = st.fmean(fl) if fl else None
         out[f"late_ticks{suffix}"] = st.fmean(lt) if lt else None

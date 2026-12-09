@@ -5,6 +5,7 @@
 use crate::estimator::{CountLimit, EstimatorSummary, LearnedCount, UpdateReport};
 use crate::field_score::score_field;
 use crate::map::PlanetMap;
+use crate::players::is_debris;
 use crate::protocol::{Planet, Point, ServerEvent};
 use crate::simulation::{ShotObservation, WorldParameters};
 use crate::strategy::MapBelief;
@@ -17,10 +18,14 @@ const PLAYER_HIT_DISTANCE: f64 = 4.1;
 /// Map epochs reported ("the last couple of games").
 pub const RECENT_MAPS: usize = 3;
 
-/// One session's own finished shots in one map epoch.
+/// One session's deliberate shots in one map epoch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShotTally {
+    /// Deliberate launches observed in this epoch.
     pub shots: u32,
+    /// Deliberate finishes observed in this epoch, including misses.
+    pub finished: u32,
+    /// Finishes inferred to have hit another player.
     pub hits: u32,
     /// Energy spent: the server deducts a shot's velocity from its player's energy.
     pub energy: f64,
@@ -96,15 +101,23 @@ impl SessionTally {
         players: &BTreeMap<u32, Point>,
     ) {
         match event {
-            ServerEvent::ShotFin {
+            ServerEvent::ShotBegin {
                 player_id,
+                angle,
                 velocity,
-                points,
-                ..
-            } if Some(*player_id) == own_id => {
+            } if Some(*player_id) == own_id && !is_debris(*angle, *velocity) => {
                 let tally = self.games.entry(self.epoch).or_default();
                 tally.shots += 1;
                 tally.energy += velocity;
+            }
+            ServerEvent::ShotFin {
+                player_id,
+                angle,
+                velocity,
+                points,
+            } if Some(*player_id) == own_id && !is_debris(*angle, *velocity) => {
+                let tally = self.games.entry(self.epoch).or_default();
+                tally.finished += 1;
                 let hit = points.last().is_some_and(|end| {
                     players.iter().any(|(id, p)| {
                         id != player_id
@@ -431,7 +444,7 @@ fn tally_lines(out: &mut String, style: Style, epoch: u64, sessions: &[SessionTa
         let Some(tally) = session.games.get(&epoch) else {
             continue;
         };
-        let rate = percent(f64::from(tally.hits), f64::from(tally.shots));
+        let rate = percent(f64::from(tally.hits), f64::from(tally.finished));
         let per_energy = optional(
             (tally.energy > 0.0).then(|| 100.0 * f64::from(tally.hits) / tally.energy),
             1,
@@ -441,10 +454,12 @@ fn tally_lines(out: &mut String, style: Style, epoch: u64, sessions: &[SessionTa
             style,
             &session.name,
             &format!(
-                "{} hit rate ({}/{}) · {} hits per 100 energy",
+                "{} inferred hit rate ({}/{} finished) · {} launched · {:.1} energy spent · {} hits per 100 energy",
                 style.good(&rate),
                 tally.hits,
+                tally.finished,
                 tally.shots,
+                tally.energy,
                 per_energy
             ),
         );
@@ -619,26 +634,45 @@ mod tests {
     }
 
     #[test]
-    fn session_tally_counts_own_shots_hits_and_energy_per_map_epoch() {
+    fn session_tally_counts_deliberate_launches_spend_and_finishes_per_map() {
         let mut tally = SessionTally::new("Curie");
         let players = BTreeMap::from([
             (1, Point { x: 0.0, y: 0.0 }),
             (2, Point { x: 100.0, y: 0.0 }),
         ]);
-        let shot = |player_id, end: f32| ServerEvent::ShotFin {
+        let launch = |player_id, angle, velocity| ServerEvent::ShotBegin {
             player_id,
-            angle: 0.0,
-            velocity: 12.0,
+            angle,
+            velocity,
+        };
+        let finish = |player_id, angle, velocity, end| ServerEvent::ShotFin {
+            player_id,
+            angle,
+            velocity,
             points: vec![Point { x: 0.0, y: 0.0 }, Point { x: end, y: 0.0 }],
         };
-        tally.observe(&shot(1, 50.0), Some(1), &players);
+        tally.observe(&launch(1, 0.0, 12.0), Some(1), &players);
+        assert_eq!(
+            tally.current_game().energy,
+            12.0,
+            "spend is recorded at launch"
+        );
+        tally.observe(&finish(1, 0.0, 12.0, 50.0), Some(1), &players);
         tally.new_map();
-        tally.observe(&shot(1, 98.0), Some(1), &players);
-        tally.observe(&shot(2, 0.0), Some(1), &players);
+        tally.observe(&launch(1, 0.0, 12.0), Some(1), &players);
+        tally.observe(&finish(1, 0.0, 12.0, 98.0), Some(1), &players);
+        // An integer-angle speed-3 launch is deliberate even if it is still in flight.
+        tally.observe(&launch(1, 90.0, 3.0), Some(1), &players);
+        // Free debris would otherwise look like a second hit at this endpoint.
+        tally.observe(&launch(1, 0.5, 3.0), Some(1), &players);
+        tally.observe(&finish(1, 0.5, 3.0, 98.0), Some(1), &players);
+        tally.observe(&launch(2, 0.0, 12.0), Some(1), &players);
+        tally.observe(&finish(2, 0.0, 12.0, 0.0), Some(1), &players);
         assert_eq!(
             tally.games[&0],
             ShotTally {
                 shots: 1,
+                finished: 1,
                 hits: 0,
                 energy: 12.0
             }
@@ -646,9 +680,10 @@ mod tests {
         assert_eq!(
             tally.games[&1],
             ShotTally {
-                shots: 1,
+                shots: 2,
+                finished: 1,
                 hits: 1,
-                energy: 12.0
+                energy: 15.0
             }
         );
     }
@@ -697,7 +732,8 @@ mod tests {
         session.games.insert(
             4,
             ShotTally {
-                shots: 3,
+                shots: 4,
+                finished: 3,
                 hits: 1,
                 energy: 50.0,
             },
@@ -706,7 +742,9 @@ mod tests {
         let text = format_immediate_report(&maps, &[session], Style(false));
         assert!(!text.contains("map 1 "), "only the last {RECENT_MAPS} maps");
         assert!(text.contains("━ map 2 · now · 1 planets disclosed"));
-        assert!(text.contains("33% hit rate (1/3) · 2.0 hits per 100 energy"));
+        assert!(text.contains(
+            "33% inferred hit rate (1/3 finished) · 4 launched · 50.0 energy spent · 2.0 hits per 100 energy"
+        ));
         assert!(text.contains("(fixed 22)"));
         assert!(text.contains("covariance n/a (NotComputed)"));
         let settled = Settled {

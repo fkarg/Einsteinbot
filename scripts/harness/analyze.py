@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import paired_compare  # noqa: E402  (scripts/paired_compare.py)
 
-METRICS = ["kills_per_min", "deaths_per_min", "points_per_min", "shots_per_min", "hits_per_shot",
+METRICS = ["kills_per_min", "deaths_per_min", "points_per_min", "shots_per_min", "kills_per_deliberate_launch",
            "energy_per_shot", "flight_ticks", "late_ticks", "late_share", "shot_bytes_per_command",
            "shot_and_poll_bytes_per_min", "hit_deferrals_per_min"]
 
@@ -104,7 +104,12 @@ def main():
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     rows = [r for r in paired_compare.load(args.files) if r["arm"] in (args.base, args.arm)]
-
+    # Older result rows used a different name for the same referee-kill ratio.
+    for row in rows:
+        for key in list(row):
+            name, sep, phase = key.partition("@")
+            if name == "hits_per_shot":
+                row.setdefault(f"kills_per_deliberate_launch{sep}{phase}", row[key])
     results = []
     for w in windows(rows):
         for m in args.metric or METRICS:

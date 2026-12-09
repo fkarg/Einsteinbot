@@ -3026,7 +3026,7 @@ mod tests {
         }
         socket.write_all(&packet).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while tally.lock().unwrap().current_game().shots == 0 {
+        while tally.lock().unwrap().current_game().finished == 0 {
             assert!(
                 Instant::now() < deadline,
                 "receive loop stalled during aiming"

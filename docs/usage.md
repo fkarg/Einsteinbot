@@ -207,7 +207,7 @@ Not tested: real servers with other counts than 24, and more than one map per se
 
 When stdout is a terminal, the client shows a live terminal view instead of the scrolling log:
 
-- **Per bot:** last reported energy, activity, completed shots, hits, hit percentage, and energy spent on completed shots in the current map. Shots and hits use the stop report's counts.
+- **Per bot:** last reported energy, activity, deliberate launches and their energy cost, and inferred hits among deliberate shots that finished in the current map. The hit percentage uses those finished shots. The stop report uses the same counts.
 - **Current map:** map age, capture ID and belief revision, estimated and disclosed planet counts, estimated unseen planets, paths seen and searched, queue and publication lag. The last published update shows its evaluation count, local refit and polish times when available, and any timing overruns. The count-limit warning and learned count appear when applicable.
 - **Recent events:** up to five map, end-card, or connection messages. The complete log goes to disk.
 

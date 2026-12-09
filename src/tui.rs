@@ -479,19 +479,19 @@ fn status_lines(view: &View, available_rows: usize) -> Vec<Line<'static>> {
     lines.truncate(1 + map_rows);
     lines.push(Line::styled(
         format!(
-            "{:<15} {:>7} {:>6} {:>5}  {:<18} {:>6} {:>8}",
-            "Bot", "Energy", "Shots", "Hits", "State", "Hit %", "Spent"
+            "{:<15} {:>7} {:>6} {:>5}  {:<18} {:>8} {:>8}",
+            "Bot", "Energy", "Fired", "Hits", "State", "Fin Hit%", "Spent"
         ),
         heading,
     ));
     for bot in bots {
         let game = &bot.tally;
-        let hit_rate = if game.shots == 0 {
+        let hit_rate = if game.finished == 0 {
             "-".to_owned()
         } else {
             format!(
                 "{:.0}%",
-                100.0 * f64::from(game.hits) / f64::from(game.shots)
+                100.0 * f64::from(game.hits) / f64::from(game.finished)
             )
         };
         let activity_style = match bot.activity {
@@ -510,7 +510,7 @@ fn status_lines(view: &View, available_rows: usize) -> Vec<Line<'static>> {
                 game.hits
             )),
             Span::styled(format!("{:<18}", bot.activity.as_str()), activity_style),
-            Span::raw(format!(" {hit_rate:>6} {:>8.1}", game.energy)),
+            Span::raw(format!(" {hit_rate:>8} {:>8.1}", game.energy)),
         ]));
     }
     lines
@@ -575,6 +575,7 @@ mod tests {
                     energy: Some(12.34),
                     tally: ShotTally {
                         shots: 8,
+                        finished: 5,
                         hits: 2,
                         energy: 47.0,
                     },
@@ -644,7 +645,7 @@ mod tests {
         let counters = |index: usize| lines[index].split_whitespace().collect::<Vec<_>>();
         assert_eq!(
             counters(8),
-            ["Einstein", "12.3", "8", "2", "aiming", "25%", "47.0"]
+            ["Einstein", "12.3", "8", "2", "aiming", "40%", "47.0"]
         );
         assert_eq!(
             counters(9),
