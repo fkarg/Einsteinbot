@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import history_run as runner
 
@@ -94,6 +95,33 @@ class PersistenceTest(unittest.TestCase):
             runner.freeze_runtime(root, expanded, False)
             self.assertEqual(json.loads((root / "runner-before-2-lanes.json").read_text()), original)
             self.assertEqual(json.loads((root / "runner.json").read_text()), expanded)
+
+    def test_smt_can_be_enabled_only_with_an_extension(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            original = {"lanes": [[0, 1]], "cores_active": 1}
+            runner.freeze_runtime(root, original, False)
+            with self.assertRaises(RuntimeError):
+                runner.freeze_runtime(root, {**original, "allow_smt": True}, True)
+            expanded = {**original, "lanes": [[0, 1], [4, 5]], "allow_smt": True}
+            runner.freeze_runtime(root, expanded, True)
+            self.assertEqual(json.loads((root / "runner.json").read_text()), expanded)
+
+    def test_smt_shares_cores_across_lanes_but_never_reuses_a_cpu(self):
+        def topology(path):
+            if path.name == "physical_package_id":
+                return "0"
+            return str(int(path.parent.parent.name.removeprefix("cpu")) % 4)
+
+        with patch.object(runner.os, "sched_getaffinity", return_value=set(range(8)), create=True), \
+             patch.object(runner.Path, "read_text", topology):
+            with self.assertRaisesRegex(RuntimeError, "aliases"):
+                runner.cpu_lanes("0,1;4,5")
+            self.assertEqual(runner.cpu_lanes("0,1;4,5", allow_smt=True), [[0, 1], [4, 5]])
+            with self.assertRaisesRegex(RuntimeError, "already assigned"):
+                runner.cpu_lanes("0,1;0,5", allow_smt=True)
+            with self.assertRaisesRegex(RuntimeError, "aliases"):
+                runner.cpu_lanes("0,4;1,5", allow_smt=True)
 
     def test_operator_pause_persists_across_independent_commands(self):
         with tempfile.TemporaryDirectory() as work:

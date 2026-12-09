@@ -54,8 +54,11 @@ def freeze_runtime(output, requested, extend_lanes):
         old_lanes = previous["lanes"]
         new_lanes = requested["lanes"]
         if previous != requested:
+            expected = {**requested, "lanes": old_lanes}
+            if "allow_smt" not in previous:
+                expected.pop("allow_smt", None)
             if (
-                previous != {**requested, "lanes": old_lanes}
+                previous != expected
                 or len(new_lanes) <= len(old_lanes)
                 or new_lanes[:len(old_lanes)] != old_lanes
                 or any(len(lane) != len(old_lanes[0]) for lane in new_lanes[len(old_lanes):])
@@ -152,20 +155,27 @@ class RefereeProgress:
             self.scored.add(slot)
 
 
-def cpu_lanes(raw):
+def cpu_lanes(raw, *, allow_smt=False):
     lanes = [[int(cpu) for cpu in lane.split(",")] for lane in raw.split(";")]
     if len(lanes) > 245 or any(len(lane) < 2 for lane in lanes):
         raise RuntimeError("each CPU lane needs active CPUs and one infrastructure CPU")
     allowed = os.sched_getaffinity(0)
+    logical = set()
     physical = set()
-    for cpu in (cpu for lane in lanes for cpu in lane):
-        if cpu not in allowed:
-            raise RuntimeError(f"CPU {cpu} is outside the supervisor's affinity")
-        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        core = tuple((topology / name).read_text().strip() for name in ("physical_package_id", "core_id"))
-        if core in physical:
-            raise RuntimeError(f"CPU {cpu} aliases a physical core already assigned to a lane")
-        physical.add(core)
+    for lane in lanes:
+        lane_cores = set()
+        for cpu in lane:
+            if cpu not in allowed:
+                raise RuntimeError(f"CPU {cpu} is outside the supervisor's affinity")
+            if cpu in logical:
+                raise RuntimeError(f"logical CPU {cpu} is already assigned to a lane")
+            topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+            core = tuple((topology / name).read_text().strip() for name in ("physical_package_id", "core_id"))
+            if core in lane_cores or (not allow_smt and core in physical):
+                raise RuntimeError(f"CPU {cpu} aliases a physical core already assigned to a lane")
+            logical.add(cpu)
+            lane_cores.add(core)
+        physical.update(lane_cores)
     return lanes
 
 
@@ -383,7 +393,7 @@ def supervisor(args):
 def run_locked(output, args):
     raw = args.manifest.read_bytes()
     manifest = json.loads(raw)
-    lanes = cpu_lanes(args.cpu_lanes)
+    lanes = cpu_lanes(args.cpu_lanes, allow_smt=args.allow_smt)
     if args.cores_active < 1:
         raise RuntimeError("each active seat needs at least one CPU")
     validate(manifest, lanes, args.cores_active)
@@ -401,6 +411,8 @@ def run_locked(output, args):
         "host": args.host, "base_port": args.base_port, "display_base": args.display_base,
         "http_base": args.http_base,
     }
+    if args.allow_smt:
+        runtime["allow_smt"] = True
     freeze_runtime(output, runtime, args.extend_cpu_lanes)
 
     pending = iter(pending_games(output, manifest["games"]))
@@ -456,6 +468,7 @@ def main():
     run.add_argument("--server-dir", required=True, type=Path)
     run.add_argument("--bindshim", required=True, type=Path)
     run.add_argument("--cpu-lanes", required=True)
+    run.add_argument("--allow-smt", action="store_true", help="let separate games use sibling logical CPUs")
     run.add_argument("--extend-cpu-lanes", action="store_true", help="append equal-sized lanes when restarting a drained run")
     run.add_argument("--cores-active", type=int, default=1)
     run.add_argument("--host", default="127.0.0.2")
