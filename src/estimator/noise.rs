@@ -482,13 +482,31 @@ impl Gains {
         missing: &[bool],
     ) -> Self {
         let n = floor.arc.len();
-        let tick = |t: usize| floor.ticks.as_ref().map_or(0.0, |v| v[axis][t]);
         let mut out = Gains {
             transition: Vec::with_capacity(n),
             gain: Vec::with_capacity(n),
             inverse_sd: Vec::with_capacity(n),
             log_det: 0.0,
         };
+        out.log_det = Self::gain_rows(floor, axis, shape, excess, missing, |_, a, k, sd| {
+            out.transition.push(a);
+            out.gain.push(k);
+            out.inverse_sd.push(sd);
+        });
+        out
+    }
+
+    fn gain_rows(
+        floor: &Floor,
+        axis: usize,
+        shape: &[(f64, f64)],
+        excess: f64,
+        missing: &[bool],
+        mut row: impl FnMut(usize, [f64; 4], [f64; 5], f64),
+    ) -> f64 {
+        let n = floor.arc.len();
+        let tick = |t: usize| floor.ticks.as_ref().map_or(0.0, |v| v[axis][t]);
+        let mut log_det = 0.0;
         let mut p = [[0.0; 5]; 5];
         for t in 0..n {
             let (sd, length) = shape[t];
@@ -551,9 +569,7 @@ impl Gains {
                 p[4][4] += tick(t + 2);
             }
             if missing.get(t).copied().unwrap_or(false) {
-                out.transition.push(transition);
-                out.gain.push([0.0; 5]);
-                out.inverse_sd.push(0.0);
+                row(t, transition, [0.0; 5], 0.0);
                 continue;
             }
             let ph: [f64; 5] = std::array::from_fn(|i| (0..5).map(|j| p[i][j] * H[j]).sum());
@@ -564,36 +580,50 @@ impl Gains {
                     p[i][j] -= gain[i] * ph[j];
                 }
             }
-            out.transition.push(transition);
-            out.gain.push(gain);
-            out.inverse_sd.push(s.sqrt().recip());
-            out.log_det += s.ln();
+            row(t, transition, gain, s.sqrt().recip());
+            log_det += s.ln();
         }
-        out
+        log_det
     }
 
     /// Replace `v` (one value per row) by its normalized innovations.
     pub fn whiten(&self, v: &mut [f64]) {
         let mut m = [0.0; 5];
         for (t, value) in v.iter_mut().enumerate() {
-            if t > 0 {
-                let a = &self.transition[t];
-                m = [
-                    a[0] * m[0] + a[1] * m[1],
-                    a[2] * m[0] + a[3] * m[1],
-                    m[3],
-                    m[4],
-                    0.0,
-                ];
-            }
-            let innovation = *value - (m[0] + m[2] - 2.0 * m[3] + m[4]);
-            *value = innovation * self.inverse_sd[t];
-            let k = &self.gain[t];
-            for i in 0..5 {
-                m[i] += k[i] * innovation;
-            }
+            *value = whiten_row(
+                &mut m,
+                t,
+                &self.transition[t],
+                &self.gain[t],
+                self.inverse_sd[t],
+                *value,
+            );
         }
     }
+}
+
+fn whiten_row(
+    m: &mut [f64; 5],
+    t: usize,
+    a: &[f64; 4],
+    gain: &[f64; 5],
+    inverse_sd: f64,
+    raw: f64,
+) -> f64 {
+    if t > 0 {
+        *m = [
+            a[0] * m[0] + a[1] * m[1],
+            a[2] * m[0] + a[3] * m[1],
+            m[3],
+            m[4],
+            0.0,
+        ];
+    }
+    let innovation = raw - (m[0] + m[2] - 2.0 * m[3] + m[4]);
+    for i in 0..5 {
+        m[i] += gain[i] * innovation;
+    }
+    innovation * inverse_sd
 }
 
 /// One path's prequential residuals: its raw residuals against the maintained map before the
@@ -648,17 +678,47 @@ impl Series {
         if let Some(value) = self.cache.borrow().get(&key) {
             return *value;
         }
-        let value = self
-            .innovations(model)
-            .into_iter()
-            .map(|(v, log_det)| -0.5 * (v.iter().map(|x| x * x).sum::<f64>() + log_det))
-            .sum();
+        let value = self.evaluate_log_likelihood(model);
         self.cache.borrow_mut().insert(key, value);
         value
     }
 
+    /// Accumulate the likelihood as each gain is computed. A likelihood
+    /// evaluation only needs the summed innovations and log-determinant.
+    fn evaluate_log_likelihood(&self, model: ModelError) -> f64 {
+        let shape: Vec<_> = self.distance.iter().map(|d| model.shape(*d)).collect();
+        [0, 1]
+            .map(|axis| {
+                let mut m = [0.0; 5];
+                // Match the identity used by the stored innovations' f64 sum.
+                let mut sum = -0.0;
+                let log_det = Gains::gain_rows(
+                    &self.floor,
+                    axis,
+                    &shape,
+                    model.white * model.white,
+                    &self.missing,
+                    |t, transition, gain, inverse_sd| {
+                        let v = whiten_row(
+                            &mut m,
+                            t,
+                            &transition,
+                            &gain,
+                            inverse_sd,
+                            self.raw[axis][t],
+                        );
+                        sum += v * v;
+                    },
+                );
+                -0.5 * (sum + log_det)
+            })
+            .into_iter()
+            .sum()
+    }
+
     /// Normalized innovations of each axis under `model` (0 at missing rows) and their
     /// log-determinant.
+    #[cfg(test)]
     pub fn innovations(&self, model: ModelError) -> [(Vec<f64>, f64); 2] {
         let shape: Vec<(f64, f64)> = self.distance.iter().map(|d| model.shape(*d)).collect();
         [0, 1].map(|axis| {
@@ -785,6 +845,42 @@ mod tests {
             })
             .collect();
         PathData::new(&points, 0.0, 3.0, WorldParameters::default()).unwrap()
+    }
+
+    #[test]
+    fn streaming_likelihood_matches_stored_gains_bit_for_bit() {
+        let path = path();
+        let world = WorldParameters::default();
+        let mut series = Series::new(
+            &path,
+            &[],
+            &Noise::with_mask(ModelError::PRIOR, &[], &TickMask::new(world), None),
+        );
+        let skip = (0..series.missing().len())
+            .map(|i| i % 7 == 1)
+            .collect::<Vec<_>>();
+        series.drop_rows(&skip);
+        for scale in [0.0, 0.0001, 0.04, 0.7] {
+            for length in [20.0, 900.0, 1e5] {
+                for white in [1e-9, 0.002] {
+                    let model = ModelError {
+                        scale,
+                        length,
+                        white,
+                    };
+                    assert_eq!(
+                        series
+                            .innovations(model)
+                            .into_iter()
+                            .map(|(v, log_det)| -0.5
+                                * (v.iter().map(|x| x * x).sum::<f64>() + log_det))
+                            .sum::<f64>()
+                            .to_bits(),
+                        series.log_likelihood(model).to_bits()
+                    );
+                }
+            }
+        }
     }
 
     /// The banded floor covariance of one axis plus `diagonal` on the diagonal.

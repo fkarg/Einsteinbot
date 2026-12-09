@@ -760,3 +760,20 @@ the refund, were not measured. An independent review (Codex) agreed with the
 direction and raised the trade against the three sustained wins. That led to
 the refund-only paced check and the sensitivity numbers above. Data are in
 `/tmp/einstein-rejudge/` (not kept).
+
+## December 9 noise fit follow-up
+
+Profiled the current three-scalar likelihood fit on two disclosed maps (captures 55 and 186) and synthetic seed 35412. The optimized M4 build was based on `43dfdde`. Each arm replayed the first 96 paths at 85 ms per arrival with six estimator threads. The fit itself accounted for 92% of timed noise work over the 288 baseline paths. The admissible raster and residual-series prep made up the rest. The median/p95 per-path fit time was 4.22/9.85 ms cold, 2.37/7.75 ms from the previous estimate, and 2.31/8.38 ms from the previous estimate with a smaller first step. Both warm arms keep the same prior and use the same second-stage white-noise fit.
+
+The ordinary warm arm improved p90 publication lag on the three pilot layouts (19.1 → 16.9, 20.1 → 17.1, and 35.3 → 29.7 ms). In a separate deterministic replay on eight layouts (captures 179, 185, 187 and synthetic 37211–37215), most explored-field errors were similar. Capture 187 had 2.75× the baseline explored-field RMSE and localized 19 vs 20 planets at 64 paths. Keep the prior-based start. A faster likelihood search can change the next estimate's residuals and subsequent map if it converges to different parameters.
+
+The exact alternative computes the same likelihood while forming the Kalman gains, accumulating squared innovations as they arrive. It still stores gains for later residual and Jacobian calculations that reuse them. The bitwise test covers the stored and streaming likelihood over multiple noise scales, lengths, and white levels with missing rows. Three deterministic 64-path replays (capture 187, synthetic 37211, and W1 37215) produced the same noise parameters and checkpoint metrics.
+
+| Optimized M4 release replay | Paths | Median fit (ms) | p95 fit (ms) | p90 publication lag (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Capture 55, first run | 384 | 7.72 → 6.31 | 31.81 → 29.26 | 43.14 → 40.11 |
+| Capture 187 | 128 | 3.75 → 3.50 | 9.79 → 12.53 | 24.38 → 27.20 |
+| Synthetic 37211 | 128 | 9.23 → 7.44 | 34.99 → 27.60 | 38.49 → 33.25 |
+| Capture 55, reversed order | 384 | 8.10 → 6.37 | 34.13 → 26.75 | 43.89 → 39.75 |
+
+The repeated capture 55 is one independent map. Past path 96 there, median fit time fell from 11.82 to 8.89 ms and 11.42 to 8.86 ms. The pace was 85 ms with six estimator threads. These times isolate the noise fit and estimator publication. They include no targeting or socket work, and the wall-clock search can take different slices. Raw commands, traces and quality comparisons are in `/private/tmp/einstein-noise.FtqNc1/` on the Mac.
