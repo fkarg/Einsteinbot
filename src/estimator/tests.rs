@@ -902,8 +902,7 @@ fn a_preempted_step_keeps_its_work_for_the_next_one() {
     assert!(fit(&never) != stopped);
 }
 
-// A steady stream of paths cannot starve the full-row refit: once `POLISH_STARVED_PATHS` paths
-// have arrived since the last one, the refit goes before the owed slices (and is not pre-empted).
+// Under either schedule, a due refit eventually takes priority over remaining search slices.
 #[test]
 fn a_starved_full_row_refit_goes_before_the_slices() {
     let truth = world_of(vec![planet(800.0, 500.0, 30.0)]);
@@ -917,27 +916,38 @@ fn a_starved_full_row_refit_goes_before_the_slices() {
             )
         })
         .collect();
-    let (mut estimator, cancelled) = estimator();
-    estimator.settings.slice_ceiling = None;
-    let polished = |belief: Option<MapBelief>| {
-        belief.is_some_and(|b| {
-            b.covariance_unavailable_reason != Some(CovarianceUnavailableReason::NotComputed)
-        })
-    };
-    estimator.observe(&events[0], &cancelled).unwrap();
-    assert!(!polished(estimator.step(&cancelled)), "a slice first");
-    for event in &events[1..] {
-        estimator.observe(event, &cancelled).unwrap();
+    for pressure in [false, true] {
+        let (mut estimator, cancelled) = estimator();
+        estimator.settings.slice_ceiling = None;
+        let polished = |belief: Option<MapBelief>| {
+            belief.is_some_and(|b| {
+                b.covariance_unavailable_reason != Some(CovarianceUnavailableReason::NotComputed)
+            })
+        };
+        estimator.observe(&events[0], &cancelled).unwrap();
+        assert!(!polished(estimator.step(&cancelled)), "a slice first");
+        for event in &events[1..] {
+            estimator.observe(event, &cancelled).unwrap();
+        }
+        assert!(estimator.slices_left > 0 && !estimator.search.idle());
+        if pressure {
+            let never = AtomicBool::new(false);
+            assert!(!polished(
+                estimator.step_with_pressure(&cancelled, &never, true)
+            ));
+            assert!(estimator.polish_due);
+            estimator.paths_since_polish = 32;
+            assert!(estimator.slices_left > 0 && !estimator.search.idle());
+        }
+        assert!(
+            polished(estimator.step_with_pressure(&cancelled, &AtomicBool::new(false), pressure)),
+            "the starved refit first"
+        );
+        assert!(
+            !polished(estimator.step(&cancelled)),
+            "then the slices again"
+        );
     }
-    assert!(estimator.slices_left > 0 && !estimator.search.idle());
-    assert!(
-        polished(estimator.step(&cancelled)),
-        "the starved refit first"
-    );
-    assert!(
-        !polished(estimator.step(&cancelled)),
-        "then the slices again"
-    );
 }
 
 // A full-row refit cut by its wall ceiling publishes nothing and continues at the next step

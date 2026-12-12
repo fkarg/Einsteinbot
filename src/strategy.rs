@@ -1123,6 +1123,7 @@ struct CandidateExperiment<'a> {
 }
 
 pub struct TargetingPolicy {
+    pub(crate) aim_pressure: bool,
     settings: TargetingSettings,
     world: WorldParameters,
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -1144,6 +1145,7 @@ impl TargetingPolicy {
             settings,
             world: WorldParameters::default(),
             pool: None,
+            aim_pressure: false,
             recorded_hits: RECORDED_HITS,
             ranker: Ranker::default(),
             prepared_route_samples: prepared::MAX_TICKS + 1,
@@ -1910,13 +1912,14 @@ impl TargetingPolicy {
                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
             }
         };
+        let screen_after = if self.aim_pressure { 16 } else { 96 };
         if !flex_path
             && !map.planets.is_empty()
             && state
                 .map_belief
                 .as_ref()
                 .and_then(|belief| belief.paths_fitted)
-                .is_some_and(|paths| paths >= 96)
+                .is_some_and(|paths| paths >= screen_after)
         {
             let targets = eligible_targets
                 .iter()
@@ -3230,7 +3233,7 @@ mod tests {
             },
             None,
         );
-        belief.paths_fitted = Some(192);
+        belief.paths_fitted = Some(96);
         state.set_map_belief(Some(belief));
         let decision = TargetingPolicy::default().decide(&state, 25.0);
         assert_eq!(decision.choice.unwrap().predicted_victim, Some(2));

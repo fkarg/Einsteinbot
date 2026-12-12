@@ -32,6 +32,7 @@ fn is_path(event: &ServerEvent) -> bool {
 #[derive(Default)]
 struct Published {
     epoch: u64,
+    slow_aim: Option<Instant>,
     submitted: u64,
     processed: u64,
     belief: Option<MapBelief>,
@@ -84,6 +85,7 @@ const BOOST_MAX_PATH_AGE: Duration = Duration::from_millis(250);
 const RECLAIM_PENDING_PATHS: usize = 8;
 const RECLAIM_PATH_AGE: Duration = Duration::from_millis(500);
 const AIM_QUEUE_PRESSURE: Duration = Duration::from_millis(10);
+const SLOW_AIM_MS: u128 = 250;
 const AIM_DEMAND_WINDOW: Duration = Duration::from_secs(3);
 
 /// Only work already queued is batched. This caps the number of local refits between publications.
@@ -208,6 +210,7 @@ pub(crate) struct LiveMap {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MapProgress {
     pub epoch: u64,
+    pub aim_pressure: bool,
     pub submitted: u64,
     pub processed: u64,
     pub pending: usize,
@@ -422,13 +425,14 @@ impl LiveMap {
                 } else if estimator.search_pending() {
                     // Clear the flag and look at the queue under the lock `observe` holds while it
                     // sends and sets the flag: a path sent after the look always pre-empts.
-                    let (next, epoch, cancelled) = {
+                    let (next, epoch, cancelled, pressure) = {
                         let state = worker_state.lock().unwrap();
                         worker_preempt.store(false, Ordering::SeqCst);
                         (
                             receiver.try_recv(),
                             state.epoch,
                             Arc::clone(&state.fit_cancel),
+                            state.aim_pressure(),
                         )
                     };
                     match next {
@@ -444,7 +448,8 @@ impl LiveMap {
                                 continue;
                             }
                             update_threads(&mut estimator);
-                            let belief = estimator.step_until(&cancelled, &worker_preempt);
+                            let belief =
+                                estimator.step_with_pressure(&cancelled, &worker_preempt, pressure);
                             let mut state = worker_state.lock().unwrap();
                             if let (true, Some(belief)) = (state.epoch == epoch, belief) {
                                 state.publish(belief, &estimator);
@@ -573,6 +578,7 @@ impl LiveMap {
         state.fit_cancel.store(true, Ordering::SeqCst);
         state.fit_cancel = Arc::new(AtomicBool::new(false));
         state.epoch += 1;
+        state.slow_aim = None;
         state.boundary_anchor = positions
             .first()
             .map(|&(id, x, y)| (id, x.to_bits(), y.to_bits()));
@@ -584,6 +590,16 @@ impl LiveMap {
         state.pending = 0;
         state.pending_path_arrivals.clear();
         state.current();
+    }
+
+    /// Use elapsed search time so CPU contention and throttling count on any host.
+    pub(crate) fn record_aim(&self, epoch: u64, search_ms: u128) {
+        if search_ms >= SLOW_AIM_MS {
+            let mut state = self.published.lock().unwrap();
+            if state.epoch == epoch {
+                state.slow_aim = Some(Instant::now());
+            }
+        }
     }
 
     /// The disclosed planets of the current map epoch (statistics only, never estimator input).
@@ -721,9 +737,15 @@ impl LiveMap {
 }
 
 impl Published {
+    fn aim_pressure(&self) -> bool {
+        self.slow_aim
+            .is_some_and(|t| t.elapsed() < AIM_DEMAND_WINDOW)
+    }
+
     fn progress(&self) -> MapProgress {
         MapProgress {
             epoch: self.epoch,
+            aim_pressure: self.aim_pressure(),
             submitted: self.submitted,
             processed: self.processed,
             pending: self.pending,
@@ -1010,6 +1032,7 @@ mod tests {
             feed.progress(),
             MapProgress {
                 epoch: 0,
+                aim_pressure: false,
                 submitted: 2,
                 processed: 0,
                 pending: 2,
@@ -1035,6 +1058,26 @@ mod tests {
         assert_eq!(feed.progress().belief_version, None);
         drop(feed);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn slow_aim_pressure_expires_and_cannot_cross_map_boundaries() {
+        let (feed, _) = LiveMap::spawn(false, Settings::default(), None);
+        feed.record_aim(0, 249);
+        assert!(!feed.progress().aim_pressure);
+        feed.record_aim(0, 250);
+        feed.record_aim(0, 5);
+        assert!(feed.progress().aim_pressure);
+        feed.published.lock().unwrap().slow_aim = Some(Instant::now() - AIM_DEMAND_WINDOW);
+        assert!(!feed.progress().aim_pressure);
+
+        feed.record_aim(0, 300);
+        feed.reset(&[]);
+        assert!(!feed.progress().aim_pressure);
+        feed.record_aim(0, 300);
+        assert!(!feed.progress().aim_pressure);
+        feed.record_aim(1, 300);
+        assert!(feed.progress().aim_pressure);
     }
 
     #[test]

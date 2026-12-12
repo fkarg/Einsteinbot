@@ -80,11 +80,11 @@ pub const DEFAULT_SLICE_CEILING: Duration = Duration::from_millis(250);
 pub const DEFAULT_SLICES_PER_PATH: usize = 6;
 /// Evaluations of the full-row refit of the published map.
 const POLISH_EVALUATIONS: u64 = 600;
-/// Once this many paths have arrived since the last completed full-row refit, the next refit goes
-/// before the search slices and is not pre-empted, so a steady stream of paths cannot starve the
-/// covariance and the count-limit warning (about a second at 9 paths per second). It delays at
-/// most one path by one refit at that interval.
+/// When the live queue drains, a due refit gets priority over discovery after this
+/// many paths. Slow aims allow more discovery at the cost of less frequent covariance
+/// and count-limit updates. Both schedules retain the wall ceiling.
 const POLISH_STARVED_PATHS: usize = 8;
+const PRESSURED_POLISH_STARVED_PATHS: usize = 32;
 /// Count-limit warning (P23): a polished map at the planet cap whose residual correction still
 /// reaches this acceleration somewhere is evidence of a planet the cap leaves out. Measured: at
 /// most 0.015 (the third largest of five) on correct counts at the cap, at least 0.094 with two
@@ -685,6 +685,15 @@ impl Estimator {
         cancelled: &AtomicBool,
         preempt: &AtomicBool,
     ) -> Option<MapBelief> {
+        self.step_with_pressure(cancelled, preempt, false)
+    }
+
+    pub(crate) fn step_with_pressure(
+        &mut self,
+        cancelled: &AtomicBool,
+        preempt: &AtomicBool,
+        aim_pressure: bool,
+    ) -> Option<MapBelief> {
         if preempt.load(Ordering::Relaxed) {
             return None;
         }
@@ -694,7 +703,14 @@ impl Estimator {
             }
         }
         let polish_ready = self.polish_due;
-        let starved = polish_ready && self.paths_since_polish >= POLISH_STARVED_PATHS;
+        // Under pressure give discovery more chances before forcing a full refit.
+        // An idle search still polishes immediately.
+        let force_after = if aim_pressure {
+            PRESSURED_POLISH_STARVED_PATHS
+        } else {
+            POLISH_STARVED_PATHS
+        };
+        let starved = polish_ready && self.paths_since_polish >= force_after;
         if !starved && !self.search.idle() && self.slices_left > 0 {
             self.slices_left -= 1;
             let noise = self.noise();

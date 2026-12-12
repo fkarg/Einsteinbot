@@ -962,6 +962,9 @@ fn run_session(
         if let Some(aim) = &mut aim {
             if let Some(mut result) = aim.try_result()? {
                 let now = Instant::now();
+                if !result.cancelled && result.verified.is_none() {
+                    map_feed.record_aim(result.job.progress.epoch, result.search_duration_ms);
+                }
                 let prepared_rejection = result.verified.as_ref().and_then(|verified| {
                     if prepared_state_changed(&result.job, map_feed, local_boundary.as_deref()) {
                         return Some("prepared_state_changed");
@@ -1456,12 +1459,12 @@ struct TargetWorker {
 
 impl TargetWorker {
     fn spawn(
-        policy: TargetingPolicy,
+        mut policy: TargetingPolicy,
         settings: TargetingSettings,
         boost: Option<Arc<TargetBoost>>,
         mut notify: std::os::unix::net::UnixStream,
     ) -> io::Result<Self> {
-        let boosted_policy = boost
+        let mut boosted_policy = boost
             .as_ref()
             .map(|boost| TargetingPolicy::new(settings).with_pool(Arc::clone(&boost.pool)));
         let (requests, jobs) = mpsc::sync_channel::<(TargetJob, Arc<AtomicBool>)>(1);
@@ -1511,11 +1514,12 @@ impl TargetWorker {
                         let lease = boost.as_ref().map(|boost| boost.lease());
                         let policy = if lease.as_deref() == Some(&true) {
                             boosted_policy
-                                .as_ref()
+                                .as_mut()
                                 .expect("boosted policy accompanies lease")
                         } else {
-                            &policy
+                            &mut policy
                         };
+                        policy.aim_pressure = job.progress.aim_pressure;
                         let queued_for_pool_at = Instant::now();
                         let on_start = || {
                             queue_delay = job.dispatched_at.elapsed();
@@ -2259,6 +2263,65 @@ mod tests {
         let result = run_with_startup(&config, None, Some(spacing));
         server.join().unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn worker_uses_the_current_jobs_pressure_for_early_screening() {
+        let settings = TargetingSettings::default();
+        let (_wake, notify) = TargetWake::pair().unwrap();
+        let mut worker =
+            TargetWorker::spawn(TargetingPolicy::new(settings), settings, None, notify).unwrap();
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 450.0, y: 100.0 });
+        let mut belief = MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 900.0,
+                    y: 650.0,
+                    radius: 30.0,
+                    mass: 2700.0,
+                }],
+            },
+            None,
+        );
+        for (paths, aim_pressure, screened) in [
+            (15, true, false),
+            (16, false, false),
+            (16, true, true),
+            (16, false, false),
+        ] {
+            belief.paths_fitted = Some(paths);
+            state.set_map_belief(Some(belief.clone()));
+            let now = Instant::now();
+            worker
+                .start(TargetJob {
+                    budget_preview: None,
+                    state: state.clone(),
+                    history: state.history_prefix(),
+                    dispatched_at: now,
+                    requested_at: now,
+                    world_revision: 0,
+                    route_input: None,
+                    belief: Some(belief.clone()),
+                    report: None,
+                    progress: MapProgress {
+                        aim_pressure,
+                        ..MapProgress::default()
+                    },
+                    energy: 25.0,
+                    outlook: None,
+                    trigger: Trigger::Start,
+                    map_source: "online",
+                    capture_id: None,
+                })
+                .unwrap();
+            let result = worker.results.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.active.take();
+            assert_eq!(result.outcome.choice.unwrap().predicted_victim, Some(2));
+            assert_eq!(result.outcome.candidates <= 8, screened);
+        }
     }
 
     #[test]
