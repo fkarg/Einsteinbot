@@ -50,6 +50,48 @@ evaluation counts. Worker count limits estimator parallelism. These replays let
 each fit finish and do not measure live targeting contention on a pinned core
 or kills per minute.
 
+### CPU limits in live games
+
+The same three synthetic worlds took 17.60 CPU seconds to fit on Jolly
+(Ryzen 9 9950X3D, Linux, one pinned worker) before the change and 15.04 after
+it. Both builds agreed on evaluation counts, accuracy and targeting results
+(`--mode both --situations 8`). The optimized build took 11.33 CPU seconds on
+Caeli (M4, macOS) in the same trial. The two platforms performed slightly
+different numbers of evaluations, so compare builds within each platform.
+
+On Jolly we also ran the two release builds against three sample bots at rate
+8. Each pair used the same 24 planets, initial spawns and random focal seat for
+one 60-second round. The bots had dedicated physical cores with unused SMT
+siblings. Servers and sample bots ran on separate cores. The half-core trial
+limited each focal process to 5 ms every 10 ms on one core.
+
+| CPU budget | Baseline kills/min | Optimized kills/min | Paired difference (95% t interval) |
+|---|---:|---:|---:|
+| Half | 17.0 | 19.2 | +2.2 (−2.5 to +6.8) |
+| One | 33.0 | 44.0 | +11.0 (+0.6 to +21.4) |
+| Two | 41.3 | 47.0 | +5.7 (−10.2 to +21.5) |
+| Four | 46.0 | 50.7 | +4.7 (−3.4 to +12.7) |
+
+All four pilot rows reuse the same six seeds (482130–482135). We repeated
+the one-core comparison on 18 fresh seeds (482240–482257). The optimized
+build scored more on 15 layouts, with 708 kills versus 598 over 18 minutes
+per build. That is **39.3 versus 33.2 kills/min** (paired difference +6.11,
+95% t interval +2.94 to +9.28). Both used about 54 CPU seconds per round.
+Mean pending paths at decision time went from 1.70 to 1.79 (difference
++0.09, interval −0.08 to +0.26).
+
+The one-minute host load ranged from 1.7 to 9.7 for the whole-core pilots,
+4.0 to 13.5 for the half-core and priority trials, and 10.4 to 18.9 for
+confirmation. All rounds took 59.99–60.00 seconds rounded to hundredths.
+Compare builds within a CPU budget. The trials used different core groups
+and concurrency, and the sample opponents do not represent a tournament lobby.
+
+Lowering just the estimator thread’s Linux priority (nice +10) on one core
+reduced mean aim time from 164 to 110 ms on the optimized build. The mean
+number of pending paths at decision time rose from 1.84 to 2.08. Scoring
+went from 41.2 to 37.0 kills/min on the six pilot seeds (paired difference
+−4.2, 95% t interval −11.0 to +2.7). We kept normal scheduling.
+
 ## Full records
 
 The links above point to the evidence for each decision. Use the

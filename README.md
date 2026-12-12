@@ -38,6 +38,10 @@ single-worker estimator took 11.96 seconds in total on arm64 macOS, down from
 14.68 seconds in the baseline build (`3332b0a` → `cb06497`). All reported
 accuracy metrics matched. [Results with one, two and four workers](docs/experiment-guide.md#estimator-cpu-time)
 
+In [live games pinned to one core](docs/experiment-guide.md#cpu-limits-in-live-games),
+the same change raised scoring from 33.2 to 39.3 kills/min against three sample
+bots at rate 8. The optimized build scored more on 15 of 18 fresh paired layouts.
+
 ## Where to go next
 
 - [Run the bot or replay a capture](docs/usage.md) for setup, options, recording, and offline tools.
