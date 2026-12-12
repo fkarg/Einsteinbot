@@ -59,6 +59,7 @@ pub(super) struct PathData {
     pub nodes: Vec<V2>,
     /// Regular tick positions.
     pub ticks: Vec<V2>,
+    tick_bounds: [(f64, f64); 2],
     /// Row `r` is the second difference at tick `r + 1`; its nodes start at `r * n + 1`.
     kernel: Vec<f64>,
     substeps: usize,
@@ -174,6 +175,13 @@ impl PathData {
         let whitener = [0, 1].map(|axis| Gains::new(&floor, axis, &shape, 0.0));
         Some(Self {
             nodes,
+            tick_bounds: [0, 1].map(|axis| {
+                ticks
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(p[axis]), hi.max(p[axis]))
+                    })
+            }),
             ticks,
             kernel,
             substeps: n,
@@ -230,6 +238,7 @@ impl PathData {
         Some(Self {
             nodes,
             ticks: self.ticks.clone(),
+            tick_bounds: self.tick_bounds,
             kernel: self.kernel.clone(),
             substeps: n,
             y: [0, 1].map(|axis| keep.iter().map(|&r| self.y[axis][r]).collect()),
@@ -242,6 +251,12 @@ impl PathData {
             quad: keep.iter().map(|&r| self.quad[r]).collect(),
             quad_weights: self.quad_weights,
         })
+    }
+
+    /// All chords lie inside the full tick bounds, even when fitting thinned rows.
+    pub fn may_cross_planet(&self, [x, y, radius]: [f64; 3]) -> bool {
+        let [(left, right), (bottom, top)] = self.tick_bounds;
+        x + radius >= left && x - radius <= right && y + radius >= bottom && y - radius <= top
     }
 
     fn first_node(&self, r: usize) -> usize {
@@ -385,6 +400,12 @@ impl PathData {
         }
     }
 
+    pub fn whiten_derivatives(&self, columns: &mut [Vec<f64>; 6]) {
+        let [xx, xy, yx, yy, rx, ry] = columns;
+        self.whitener[0].whiten_columns([xx, yx, rx]);
+        self.whitener[1].whiten_columns([xy, yy, ry]);
+    }
+
     /// Replace one axis's per-row values `v` by their normalized innovations (linear in `v`).
     pub fn whiten(&self, axis: usize, v: &mut [f64]) {
         self.whitener[axis].whiten(v);
@@ -483,6 +504,38 @@ mod tests {
         let error = interpolation_error(&ticks);
         assert_eq!(error.len(), ticks.len() - 1);
         assert!(error.iter().all(|e| *e > 0.0), "{error:?}");
+    }
+
+    #[test]
+    fn penalty_bounds_include_chords_and_ticks_dropped_by_thinning() {
+        let points = [0., 10., 20., 30., 40., 100.].map(|x| Point { x, y: 8. });
+        let path = PathData::new(&points, 0., 10., WorldParameters::default()).unwrap();
+        let thin = path.thinned(&[0]).unwrap();
+        for data in [&path, &thin] {
+            assert!(data.may_cross_planet([35., 8., 1.]));
+            assert!(data.may_cross_planet([42., 8., 2.]));
+            assert!(!data.may_cross_planet([43., 8., 2.]));
+            assert!(!data.may_cross_planet([20., 5., 2.]));
+        }
+    }
+
+    #[test]
+    fn joint_derivative_whitening_matches_each_column_alone() {
+        let points: Vec<_> = (0..15)
+            .map(|i| Point {
+                x: 1000. + i as f32 * 4.,
+                y: 20. + (i * i) as f32,
+            })
+            .collect();
+        let path = PathData::new(&points, 0., 4., WorldParameters::default()).unwrap();
+        let mut columns: [Vec<f64>; 6] =
+            std::array::from_fn(|i| (0..path.row_count()).map(|r| (r + 3 * i) as f64).collect());
+        let mut expected = columns.clone();
+        for (i, column) in expected.iter_mut().enumerate() {
+            path.whiten(i % 2, column);
+        }
+        path.whiten_derivatives(&mut columns);
+        assert_eq!(columns, expected);
     }
 
     /// A thinned path (neighbouring kept rows share nodes) reads the same field values as the full

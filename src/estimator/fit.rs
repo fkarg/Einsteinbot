@@ -350,26 +350,28 @@ impl<'a> Fit<'a> {
         }
         let mut jacobian = want_jacobian.then(|| vec![0.0; rows * 3 * k]);
         if let Some(block) = jacobian.as_mut() {
-            let mut scratch = vec![0.0; r];
             let mut derivative: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0; r]);
             for (j, th) in theta.iter().enumerate() {
                 let mass = MASS_PER_RADIUS_CUBED * th[2].powi(3);
                 let dmass = 3.0 * MASS_PER_RADIUS_CUBED * th[2].powi(2);
                 derivative.iter_mut().for_each(|d| d.fill(0.0));
                 path.add_planet_derivatives(*th, mass, dmass, &mut derivative);
+                path.whiten_derivatives(&mut derivative);
                 for param in 0..3 {
                     let column = &mut block[(3 * j + param) * rows..][..rows];
                     for axis in 0..2 {
-                        scratch.copy_from_slice(&derivative[param * 2 + axis]);
-                        path.whiten(axis, &mut scratch);
-                        for (out, v) in column[axis * r..(axis + 1) * r].iter_mut().zip(&scratch) {
-                            *out = -v;
+                        let values = &derivative[param * 2 + axis];
+                        for (out, v) in column[axis * r..(axis + 1) * r].iter_mut().zip(values) {
+                            *out = -*v;
                         }
                     }
                 }
             }
         }
         for (j, th) in theta.iter().enumerate() {
+            if !path.may_cross_planet(*th) {
+                continue;
+            }
             // Closest point of the path (the chords between ticks: at high speed a planet can sit
             // between two ticks).
             let (_, px, py) = path
@@ -1062,6 +1064,19 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn interior_penalty_is_zero_outside_and_at_tangency_but_detects_a_chord_crossing() {
+        let cancelled = AtomicBool::new(false);
+        let shots = shots(vec![], &[((350.0, 500.0), 0.0)]);
+        let fit = Fit::new(&shots, WorldParameters::default(), &cancelled, true, vec![]);
+        // The first chord goes from x=350 to 356. Neither endpoint enters the planet.
+        for (y, depth, slope) in [(503.0, 0.0, 0.0), (502.0, 0.0, 0.0), (501.5, 0.5, 1.0)] {
+            let (res, jac) = fit.path_block(0, &[[353.0, y, 2.0]], true);
+            assert_eq!(res[res.len() - 1], depth / PENALTY_SIGMA);
+            assert_eq!(*jac.unwrap().last().unwrap(), slope / PENALTY_SIGMA);
+        }
     }
 
     fn three_planets() -> Vec<Shot> {

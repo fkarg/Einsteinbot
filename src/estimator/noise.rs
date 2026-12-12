@@ -588,16 +588,24 @@ impl Gains {
 
     /// Replace `v` (one value per row) by its normalized innovations.
     pub fn whiten(&self, v: &mut [f64]) {
-        let mut m = [0.0; 5];
-        for (t, value) in v.iter_mut().enumerate() {
-            *value = whiten_row(
-                &mut m,
-                t,
-                &self.transition[t],
-                &self.gain[t],
-                self.inverse_sd[t],
-                *value,
-            );
+        self.whiten_columns([v]);
+    }
+
+    /// Independent columns share the same gains. Advance them together so the CPU
+    /// can overlap the otherwise serial filter updates.
+    pub fn whiten_columns<const N: usize>(&self, mut columns: [&mut [f64]; N]) {
+        let mut states = [[0.0; 5]; N];
+        for t in 0..columns[0].len() {
+            for (m, column) in states.iter_mut().zip(&mut columns) {
+                column[t] = whiten_row(
+                    m,
+                    t,
+                    &self.transition[t],
+                    &self.gain[t],
+                    self.inverse_sd[t],
+                    column[t],
+                );
+            }
         }
     }
 }
