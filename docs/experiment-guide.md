@@ -28,6 +28,28 @@ experiment's revision. For current tools, start with [Usage](usage.md#offline-to
 | Poll sooner for energy confirmation | Shorter waits helped in some layouts. In the byte-accounted canary it reduced some held-shot delays, but the improvement across layouts missed the all-launch timing target. The existing cadence stayed. [Byte-accounted canary](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/brainstorms/2026-12-03-performance-architecture.md#december-9-confirmation-poll-canary-with-referee-byte-accounting) |
 | Move the coarse screen to the GPU | Kernel timings alone missed the cost of staging and reading results back. The measured CPU screen remained faster in the opening batches tested on M4. [GPU trials](benchmarks.md#gpu-screening-experiments) |
 
+## Estimator CPU time
+
+The estimator skips the interior penalty scan when the planet cannot reach the
+bounding box of a path’s tick segments. It also filters three derivative columns
+per axis together, sharing the filter coefficients and keeping separate states.
+
+We compared release builds of `devtool` on arm64 macOS. Each cell sums three
+independent synthetic worlds (seeds 7001–7003), with one run per world and build.
+We alternated build order and ran each replay separately.
+
+| Workers | Wall seconds before (`3332b0a`) | Wall seconds after (`cb06497`) | CPU seconds before | CPU seconds after |
+|---:|---:|---:|---:|---:|
+| 1 | 14.68 | 11.96 | 14.68 | 11.94 |
+| 2 | 9.89 | 8.18 | 15.03 | 12.36 |
+| 4 | 7.38 | 6.20 | 16.51 | 13.53 |
+
+Run `devtool eval --mode estimator --world synth:7001:24 --paths 32 --threads 1 --no-cache`
+with each seed and worker count. All nine pairs matched on reported accuracy and
+evaluation counts. Worker count limits estimator parallelism. These replays let
+each fit finish and do not measure live targeting contention on a pinned core
+or kills per minute.
+
 ## Full records
 
 The links above point to the evidence for each decision. Use the

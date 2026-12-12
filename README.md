@@ -33,6 +33,11 @@ In one timed replay, the estimator found all 24 planets within 2 units after
 wave candidates to ordinary search raised kills per minute from 35.1 to 45.1
 across eight paired layouts. [Estimator workload and results](docs/benchmarks.md#estimator-keeping-up-in-real-time) · [Live targeting comparison](docs/benchmarks.md#live-targeting)
 
+On three synthetic 24-planet worlds (seeds 7001–7003, 32 paths each), the
+single-worker estimator took 11.96 seconds in total on arm64 macOS, down from
+14.68 seconds in the baseline build (`3332b0a` → `cb06497`). All reported
+accuracy metrics matched. [Results with one, two and four workers](docs/experiment-guide.md#estimator-cpu-time)
+
 ## Where to go next
 
 - [Run the bot or replay a capture](docs/usage.md) for setup, options, recording, and offline tools.
