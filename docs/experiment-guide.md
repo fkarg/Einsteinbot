@@ -92,6 +92,72 @@ number of pending paths at decision time rose from 1.84 to 2.08. Scoring
 went from 41.2 to 37.0 kills/min on the six pilot seeds (paired difference
 −4.2, 95% t interval −11.0 to +2.7). We kept normal scheduling.
 
+### Measured aim pressure
+
+Live clients share a [three-second pressure signal](runtime-contracts.md#aim-dispatch-and-background-work)
+after a search takes at least 250 ms. During the opening this lets targeting
+screen candidates from 16 fitted paths and gives the estimator more chances
+to find missing planets before a forced full refit. Exact hit verification,
+full fallback and local fitting still run. Once the map has 96 paths both
+schedules use the same targeting screen. Larger pools can still lend a worker
+to targeting when the estimator has caught up and aims queue.
+
+We compared release builds `cb06497` and `d32cf12` on Jolly with the same
+rate-8 setup above. Both budgets used the **same 18 layouts** (483000–483017).
+We matched planets, initial spawns and seat within each pair. The one-minute
+load ranged from 1.9 to 18.2. Aim times average per-game means for decisions
+with a map belief. Intervals are paired 95% t intervals for kills/min.
+
+| CPU budget | Kills/min before → after | Difference | Mean aim (ms) | Kills/min in first 20 s |
+|---|---:|---:|---:|---:|
+| Half | 21.44 → 23.00 | +1.56 (−2.76 to +5.87) | 333 → 280 | 13.00 → 17.00 |
+| One | 40.72 → 43.39 | +2.67 (+0.45 to +4.88) | 192 → 171 | 21.17 → 24.33 |
+
+Most of the aim savings came in the first 20 seconds. Mean aim time fell
+from 464 to 242 ms at half a core and from 222 to 148 ms on one core. Later
+it changed from 286 to 297 ms and 183 to 178 ms respectively. The share of
+opening decisions with covariance on the published map dropped from 29% to
+23% and from 35% to 30%. These are per-game averages over decisions with a
+belief, grouped by the time the decision was recorded.
+
+The median per-game 95th percentile across all recorded aims fell from 789
+to 725 ms at half a core and from 423 to 382 ms on one core. The bot used
+roughly the same CPU time. The targeting worker used about one CPU second
+less per round at each budget.
+
+We scored the inferred planets against referee truth offline at the last
+decision before each checkpoint. At half a core, median explored field RMSE
+relative to a flat field fell from 0.475 to 0.395 at 20 seconds and from
+0.457 to 0.415 at 60 seconds. On one core it fell from 0.105 to 0.033 at
+20 seconds and finished near 0.0002 in both builds. The worst two one-core
+games averaged 0.34 → 0.58 at 40 seconds and 0.60 → 0.34 at 60 seconds.
+Each game explores its own cells, so these live scores include changes in
+play. On a separate 40-world paced replay with identical arrivals, extending
+the refit interval alone improved time-averaged explored error by at least
+0.005 on 12 worlds and worsened it by that much on two.
+
+A separate two-core pilot (483200–483205) went from 42.3 to 37.2 kills/min
+(95% interval for the difference −13.8 to +3.4). This leaves a possible
+regression unresolved. A follow-up had a port conflict and is excluded.
+
+#### Work we tried dropping
+
+Stopping background estimation at 96 paths cost map accuracy in a six-layout
+half-core pilot. On 18 different one-core layouts, parking optional estimation
+after 96 paths only when residuals were low also showed no strength gain
+(37.1 → 36.4 kills/min). Delaying background route proposals until 48 paths
+showed no improvement in the pilot. We retained both kinds of background work.
+
+On top of the adaptive build, excluding debris from opponent forecasts at
+half a core saved 9 ms per aim on average, with an interval spanning zero.
+Scoring changed from 25.4 to 22.9 kills/min (18 layouts, 483100–483117).
+Excluding debris from estimation on the first 12 of those layouts reduced
+the average fitted path count from 393 to 186. Mean final planet recall
+within two units rose from 19.7 to 22.2 of 24, but aims took 15 ms longer.
+The scoring change was +2.7 kills/min (95% interval −3.7 to +9.1).
+The bot still used about 28 CPU seconds in a minute. A smaller path count
+does not measure available CPU time.
+
 ## Full records
 
 The links above point to the evidence for each decision. Use the

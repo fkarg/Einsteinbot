@@ -42,6 +42,11 @@ In [live games pinned to one core](docs/experiment-guide.md#cpu-limits-in-live-g
 the same change raised scoring from 33.2 to 39.3 kills/min against three sample
 bots at rate 8. The optimized build scored more on 15 of 18 fresh paired layouts.
 
+With [adaptive search and refit timing](docs/experiment-guide.md#measured-aim-pressure)
+(`cb06497` → `d32cf12`), one-core scoring rose from 40.7 to 43.4 kills/min on
+18 other paired layouts. On the same layouts at half a core, mean aim time
+fell from 333 to 280 ms. The half-core scoring difference was inconclusive.
+
 ## Where to go next
 
 - [Run the bot or replay a capture](docs/usage.md) for setup, options, recording, and offline tools.
