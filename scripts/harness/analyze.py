@@ -2,9 +2,10 @@
 """Paired analysis of metrics.py rows: ARM minus BASE per pair (seed), per metric and phase.
 
 For each metric it prints the arm means, the mean within-pair difference with a 95% t interval
-and a pair-bootstrap interval (scripts/paired_compare.py), the sd of the differences, and how
-many pairs went up, down or stayed equal. It first checks the pairing: for every pair and round,
-whether both games had the same planets and the same initial spawns.
+and a pair-bootstrap interval (scripts/paired_compare.py), the median, extremes, sample variance
+and standard deviation of paired differences, the standard error of their mean, and win counts.
+Each seed contributes one difference after averaging repeats within each arm. The pairing
+check compares planets and initial spawns for every pair and round.
 
     python3 analyze.py pilot.jsonl --base old --arm new [--load runs/pilot/load.jsonl]
     python3 analyze.py pilot.jsonl --base old --arm new --plan kills_per_min --effect 2
@@ -77,12 +78,18 @@ def compare(rows, metric, base, arm, boot):
     d = [p["diff"] for p in res["per_layout"]]
     n = len(d)
     sd = st.stdev(d) if n > 1 else math.nan
-    half = t_quantile(0.975, n - 1) * sd / math.sqrt(n) if n > 1 else math.nan
+    se = sd / math.sqrt(n) if n > 1 else None
+    half = t_quantile(0.975, n - 1) * se if se is not None else math.nan
+    low = min(res["per_layout"], key=lambda p: p["diff"])
+    high = max(res["per_layout"], key=lambda p: p["diff"])
     return {"metric": metric, "pairs": n,
             "base_mean": st.fmean(st.fmean(p["base"]) for p in res["per_layout"]),
             "arm_mean": st.fmean(st.fmean(p["arm"]) for p in res["per_layout"]),
             "mean_diff": res["mean_diff"], "t_ci": (res["mean_diff"] - half, res["mean_diff"] + half),
             "boot_ci": res["mean_ci"], "sd_diff": sd,
+            "median_diff": res["median_diff"], "variance_diff": st.variance(d) if n > 1 else None,
+            "se_mean_diff": se, "min_diff": low["diff"], "min_world": low["world"],
+            "max_diff": high["diff"], "max_world": high["world"],
             "up": sum(x > 0 for x in d), "down": sum(x < 0 for x in d), "equal": sum(x == 0 for x in d),
             "sign_test_p": paired_compare.sign_test_p(sum(x > 0 for x in d), sum(x < 0 for x in d))}
 
@@ -138,7 +145,8 @@ def main():
             cpu[r["arm"]].append(r["focal_cpu_s"])
     print("focal CPU s per game: " + ", ".join(f"{a} {st.fmean(v):.0f}" for a, v in cpu.items()))
     print()
-    print(f"| metric | pairs | {args.base} | {args.arm} | diff | 95% t CI | 95% bootstrap CI | sd diff | up/down/equal |")
+    print(f"| metric | seeds | {args.base} | {args.arm} | mean Δ | SE of mean Δ | "
+          "95% t CI | 95% bootstrap CI | up/down/equal |")
     print("|---|---|---|---|---|---|---|---|---|")
     for r in results:
         if not r["pairs"]:
@@ -146,9 +154,17 @@ def main():
             print(f"| {r['metric']} | 0 | | | | | | | only one arm: {only} |")
             continue
         print(f"| {r['metric']} | {r['pairs']} | {fmt(r['base_mean'])} | {fmt(r['arm_mean'])} | "
-              f"{r['mean_diff']:+.3g} | [{r['t_ci'][0]:+.3g}, {r['t_ci'][1]:+.3g}] | "
-              f"[{r['boot_ci'][0]:+.3g}, {r['boot_ci'][1]:+.3g}] | {fmt(r['sd_diff'])} | "
+              f"{r['mean_diff']:+.3g} | {fmt(r['se_mean_diff'])} | [{r['t_ci'][0]:+.3g}, {r['t_ci'][1]:+.3g}] | "
+              f"[{r['boot_ci'][0]:+.3g}, {r['boot_ci'][1]:+.3g}] | "
               f"{r['up']}/{r['down']}/{r['equal']} |")
+    print("\nPaired differences across seeds (repeats averaged within each arm)")
+    print("| metric | median Δ | variance | SD | minimum Δ (seed) | maximum Δ (seed) |")
+    print("|---|---|---|---|---|---|")
+    for r in results:
+        if r["pairs"]:
+            print(f"| {r['metric']} | {r['median_diff']:+.3g} | {fmt(r['variance_diff'])} | "
+                  f"{fmt(r['sd_diff'])} | {r['min_diff']:+.3g} ({r['min_world']}) | "
+                  f"{r['max_diff']:+.3g} ({r['max_world']}) |")
     if args.plan:
         sd = next(r["sd_diff"] for r in results if r["metric"] == args.plan and r["pairs"])
         z = paired_compare.Z_ALPHA + paired_compare.Z_POWER
