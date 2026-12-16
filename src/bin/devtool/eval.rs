@@ -116,6 +116,9 @@ pub fn revision() -> (String, bool) {
 
 pub fn run(args: Args) -> Result<(), String> {
     let config = Config::load(args.config.as_deref())?;
+    if config.estimator.removal_after_slices.is_some() {
+        return Err("early removal needs a quiet recovery control in devtool schedule".into());
+    }
     let (revision, dirty) = revision();
     // A capture world depends on the database it is read from (and on its size while recording).
     let source = if args.world.starts_with("capture:") {
@@ -331,10 +334,9 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
         estimator.settle(&never);
         let ms = started.elapsed().as_secs_f64() * 1e3;
         observed.push(obs.clone());
-        if let Some(r) = estimator.last_report() {
-            evaluations += r.evaluations;
-            violations += usize::from(!r.violations.is_empty());
-        }
+        let report = estimator.current_update_report();
+        evaluations += report.evaluations;
+        violations += usize::from(!report.violations.is_empty());
         let belief = estimator.belief();
         time_cuts +=
             usize::from(belief.is_some_and(|b| b.search_limit == Some(SearchLimit::TimeBudget)));
@@ -362,6 +364,8 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
     let n = out.after_path.len().min(args.paths).max(1);
     out.work = json!({
         "paths": out.after_path.len(),
+        "rays": estimator.ray_work(),
+        "slice_stops": estimator.slice_stops(),
         "evaluations": evaluations,
         "evaluations_per_path": evaluations as f64 / n as f64,
         "cpu_s": cpu_seconds() - cpu0,

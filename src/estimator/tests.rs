@@ -1360,3 +1360,24 @@ fn spawn_contradiction_can_nominate_a_disk_without_crossing_it() {
     theta[0][2] = 25.;
     assert_eq!(est.contradicted_planet(&theta), None);
 }
+
+#[test]
+fn early_removal_borrows_one_recovery_slice_and_preserves_ordinary_work() {
+    let (mut est, stop) = estimator();
+    est.observe_settled(&contact_event(), &stop);
+    let point = &est.shots[0].obs.points[5];
+    let theta = vec![[500., 500., 30.], [point.x.into(), point.y.into(), 20.]];
+    est.search.adopt(theta.clone());
+    est.publish(&theta, None, false);
+    est.slices_left = est.settings.slices_per_path;
+    est.settings.removal_after_slices = Some(0);
+    est.settings.recovery_slices = 1;
+    est.step_until(&stop, &AtomicBool::new(true));
+    assert_eq!(est.slice_stops().removal_trials, 0);
+    let recovered = est.step(&stop).unwrap();
+    assert_eq!(recovered.map.planets.len(), 1);
+    assert_eq!(est.slice_stops().removal_accepted, 1);
+    assert_eq!(est.slices_left, est.settings.slices_per_path);
+    assert_eq!(est.recovery_used, 1);
+    assert!(est.search_pending());
+}

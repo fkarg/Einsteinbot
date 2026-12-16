@@ -817,6 +817,91 @@ proposal passed the guard in the 16 Jolly games. These offline tests
 restore published maps as search inputs. Adjacent windows overlap and
 live scheduling may never reach the same trial.
 
+### Discovery under continuous arrivals
+
+[Replay commands and arms](usage.md#discovery-replay-panel). These are
+screening runs using the dev profile on Caeli with four estimator workers
+and historical captures 55, 61, 70, 78, 97, 186, 187 and 185. The panel
+includes known failure cases. There are no concurrent aims. Use the
+[full comparison protocol](estimator-evaluation.md#comparing-variants-in-replay)
+before selecting a default.
+
+**Earlier contradiction checks.** At 45 ms per path over 96 paths per
+capture, all three arms allowed both deep crossings and spawn clearance.
+Each check used one of the same 24 recovery slices. Moving the check from
+after settlement to before ordinary discovery raised checks from 9 to 55.
+Only one check reached a paired refit (97), which rejected the removal.
+Waiting for two ordinary slices yielded only one early check and nine
+quiet checks. No arm accepted a removal. This experiment measures access
+to the trial. It does not show whether a repaired map would last.
+
+In the quiet control 575 of 760 arrivals after the first path found
+ordinary work pending. At 469 arrivals there were outstanding joint fits
+or comparisons, including death trials. A total of 182 previously finished
+fits were reopened. Joint birth fitting took 12.93 seconds across the
+eight replays, compared with 0.64 for individual candidates and 0.032
+for proposing them. After arrivals stopped, ordinary settlement took a
+median 975 ms and raised the total number of true centres localized within
+two units from 125 to 157. This includes work for the final path.
+Deadline cuts, preemptions and the per-path slice cap are separate.
+Finishing the ordinary budget does not guarantee discovery is complete.
+
+**Birth proposals.** The current search guesses three radii along each
+strong residual direction. The experimental start intersects two forward
+directions from different paths and estimates mass from both magnitudes.
+It ranks pairs by the weaker significance and mass agreement, and can
+exclude starts covering a surviving tick or a confirmed spawn. These are
+proposal filters only. The solver can move the disk, and the same joint
+evidence test applies. A new start replaces a nearby raw seed or the last
+seed. Deduplication can still change the number of fits.
+
+With both screens, settled replay made 17 proposals, recorded 11 shortlist
+placements and accepted three births through path 32. Mean explored field
+RMSE relative to flat matched the baseline through checkpoints 8, 12 and
+16. At 32 it went from 0.10824 to 0.10598 (paired median difference zero,
+SD 0.00430). Only 55 and 186 materially changed. Whole-field error relative
+to flat fell from 2.70 to 1.30 and unexplored error from 2.90 to 1.39,
+dominated by 186. Recall stayed at 103 across the panel. Spurious centres
+more than 15 units from truth rose from six to eight, both extras on 55.
+The per-capture median error on the next finished path was unchanged.
+This is a fixed evidence replay, not a launch-time prediction test.
+
+**Shortlist size under pressure.** We compared the default, one joint
+birth candidate instead of three, and the two-path start with both screens.
+Each replay had 48 paths at 45 ms spacing, twice per layout, rotating arm
+order. Narrowing the shortlist cut joint birth time from 10.04 to 5.23 s
+over 16 runs. Death trials rose from 2.53 to 4.48 s and polish from 3.63
+to 4.99 s. Reopened joint fits fell from 187 to 48. CPU per path fell from
+72.5 to 69.0 ms. The median time to finish ordinary work after arrivals
+stopped fell from 496 to 164 ms.
+
+At the last arrival the narrow arm localized 1.875 more planets per map
+on average (paired median +2, 95% layout bootstrap interval for the mean
++0.94 to +3.00, Wilcoxon p=0.022, seven wins and a tie). The time-weighted
+explored error ratio on the opening region changed by −0.00393 on average
+(95% interval −0.01041 to +0.00434, paired median −0.00520, Wilcoxon
+p=0.18). Four layouts improved beyond 0.005, three tied and 61 worsened
+by 0.01992. The two-path arm changed that ratio by +0.00051 on average
+(median −0.00009, seven ties and one loss). Neither arm shifted sustained
+threshold time by even 10 ms on any layout. These samples suggest that
+joint fits compete with later discoveries. They do not establish that
+one candidate is best when more time is available.
+
+On the two selected movers (55 and 186), replaying the intersection
+proposal alone, adding either clearance screen, adding both and then
+adding the potential penalty gave the same explored scores to six decimals
+at 32 paths. This isolates the improvement to intersecting the residual
+directions in those examples. It says little about later snapshots where
+many more spawn positions are available.
+
+**Default regression check.** Release builds of `8a5d498` and the
+instrumented default matched every accuracy metric at paths 8, 12 and
+16 on 55, 61, 97 and 186 with four workers. CPU totals were 1.523 vs
+1.614 seconds on the first pass, then 6.259 vs 6.185 seconds over four
+additional interleaved passes. No consistent CPU difference emerged.
+Evaluation counts in `devtool eval` now include unfinished work since
+the last publication. Live defaults are unchanged.
+
 ### Learned BEST experiment and independent replays
 
 The [replay index](../scripts/harness/replay-panel.csv) identifies 172

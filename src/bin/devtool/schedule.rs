@@ -203,6 +203,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         (String::new(), None, "einsteinbot.sqlite3".to_owned());
     let (mut paths, mut period_ms, mut threads) = (60usize, 1000u64, 0usize);
     let mut score_opening = false;
+    let mut drain = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -212,10 +213,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--paths" => paths = value()?.parse().map_err(|e| format!("{e}"))?,
             "--period-ms" => period_ms = value()?.parse().map_err(|e| format!("{e}"))?,
             "--threads" => threads = value()?.parse().map_err(|e| format!("{e}"))?,
+            "--drain" => drain = true,
             "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
                 );
                 return Ok(());
             }
@@ -270,6 +272,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             publications.push((t0.elapsed().as_secs_f64() * 1e3, belief.map.planets));
         }
     };
+    let mut phase_ms = std::collections::BTreeMap::new();
+    let mut pending_at_arrival = 0;
+    let mut record_work = |estimator: &Estimator| {
+        for part in estimator.current_update_report().parts {
+            *phase_ms.entry(part.part).or_insert(0.0) += part.total_ms;
+        }
+    };
     let mut cursor = 0;
     for (n, &(index, _)) in shots.iter().take(total).enumerate() {
         let arrival = t0 + period * n as u32;
@@ -289,6 +298,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             } else {
                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
             }
+        }
+        if n > 0 {
+            pending_at_arrival += usize::from(estimator.search_pending());
+            record_work(&estimator);
         }
         record(observe_path(
             &mut estimator,
@@ -318,11 +331,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .copied()
     };
     let (k, hit) = recall(&estimator);
-    let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "recovery_steps": recovery_steps, "worst_publish_lag_ms": q(1.0),
+    record_work(&estimator);
+    let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "recovery_steps": recovery_steps,
+               "pending_at_arrival": pending_at_arrival, "part_ms":phase_ms,"rays":estimator.ray_work(), "worst_publish_lag_ms": q(1.0),
                "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
                "cpu_per_path_ms": cpu_per_path_ms, "polish": work, "slice_stops": estimator.slice_stops(),
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
                "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()});
+    if drain {
+        // Do not feed the extra publications into the timed opening score.
+        let start = Instant::now();
+        estimator.settle(&never);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        let (k, hit) = recall(&estimator);
+        summary["drain"] = json!({"ms":ms,"k":k,"recall2":hit,"recovery_pending":estimator.recovery_pending(),
+            "slice_stops": estimator.slice_stops()});
+    }
     if score_opening {
         let prefix: Vec<_> = shots
             .iter()

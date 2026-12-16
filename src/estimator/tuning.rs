@@ -11,6 +11,13 @@ pub struct SearchTuning {
     pub seed_significance: f64,
     /// Try a trajectory-supported seed constrained by an unmatched impact.
     pub contact_seeds: bool,
+    /// Reserve one seed for a pair of residual directions from distinct paths.
+    pub ray_seed: bool,
+    /// Screen that proposal against surviving ticks and/or spawn clearance.
+    pub ray_paths: bool,
+    pub ray_spawns: bool,
+    /// Downrank proposals that leave a wide potential spread at spawns.
+    pub ray_potential: bool,
     /// Seeds (window positions) taken per seeding round.
     pub max_seeds: usize,
     /// Candidates kept between rounds (new seeds first, then the best fitted).
@@ -40,6 +47,10 @@ impl Default for SearchTuning {
         Self {
             seed_significance: search::SEED_SIGNIFICANCE,
             contact_seeds: false,
+            ray_seed: false,
+            ray_paths: false,
+            ray_spawns: false,
+            ray_potential: false,
             max_seeds: search::MAX_SEEDS,
             max_candidates: search::MAX_CANDIDATES,
             joint_refits: search::JOINT_REFITS,

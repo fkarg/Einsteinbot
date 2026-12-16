@@ -155,6 +155,7 @@ pub(super) fn unexplained_contact() -> f64 {
 
 /// Acceleration at one observed tick that the model leaves unexplained.
 pub(super) struct Unexplained {
+    pub shot: usize,
     pub position: [f64; 2],
     pub acceleration: [f64; 2],
     /// Whitened residual (innovation) magnitude (about 1.25 on average, 1.4 rms, for a correct
@@ -917,6 +918,7 @@ impl<'a> Fit<'a> {
             }
             for i in 0..r {
                 out.push(Unexplained {
+                    shot: index,
                     position: path.center(i),
                     acceleration: [raw[0][i], raw[1][i]],
                     significance: white[0][i].hypot(white[1][i]),

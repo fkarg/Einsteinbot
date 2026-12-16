@@ -16,6 +16,7 @@
 //! jointly with every planet. Death: drop each of the weakest planets, refit the rest jointly and
 //! compare evidence. The experimental contact seed constrains a residual-based proposal to an
 //! unmatched surface contact. Its adoption still requires independent trajectory support.
+mod rays;
 use super::Shot;
 use super::contacts::Contact;
 use super::fit::{
@@ -151,14 +152,14 @@ fn overlaps_any(planet: &[f64; 3], theta: &[[f64; 3]]) -> bool {
 /// Seed planets from the largest unexplained windows of the paths under `theta`; a seed that
 /// overlaps a planet of `theta` is dropped.
 fn seeds(
-    joint: &Fit,
+    windows: &[super::fit::Unexplained],
     theta: &[[f64; 3]],
     world: WorldParameters,
     tuning: &SearchTuning,
 ) -> Vec<[f64; 3]> {
     let mut chosen: Vec<[f64; 2]> = Vec::new();
     let mut seeds = Vec::new();
-    for window in joint.unexplained(theta) {
+    for window in windows {
         let magnitude = window.acceleration[0].hypot(window.acceleration[1]);
         if window.significance < tuning.seed_significance
             || chosen.len() >= tuning.max_seeds
@@ -281,7 +282,9 @@ fn births(
     let threads = run.limits.threads;
     let theta: Vec<[f64; 3]> = parent.planets.iter().map(theta_of).collect();
     let defaults = SearchTuning::default();
-    let seeds = stats.time(Part::Seeding, || seeds(joint, &theta, world, &defaults));
+    let seeds = stats.time(Part::Seeding, || {
+        seeds(&joint.unexplained(&theta), &theta, world, &defaults)
+    });
     if seeds.is_empty() {
         return Vec::new();
     }
@@ -412,9 +415,23 @@ pub(super) fn prune(joint: &Fit, modes: &mut Vec<Mode>, run: &Run, depth: usize)
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Ordinary,
+    Contact,
+    Rays,
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct RayWork {
+    proposed: u64,
+    shortlisted: u64,
+    accepted: u64,
+}
+
 struct Candidate {
     theta: [f64; 3],
-    from_contact: bool,
+    source: Source,
     /// Chi2 of the map plus this planet when last scored; `None`: never fitted.
     chi2: Option<f64>,
 }
@@ -423,7 +440,7 @@ struct Partial {
     /// The map plus the candidate planet (last), or the map minus a weak planet (deaths), refit
     /// jointly.
     theta: Vec<[f64; 3]>,
-    from_contact: bool,
+    source: Source,
     done: bool,
     rounds: usize,
 }
@@ -437,7 +454,7 @@ fn birth_features(candidate: &Candidate, theta: &[[f64; 3]], best: f64, rank: us
         ((candidate.chi2.unwrap() - best) / best.max(1.0)).ln_1p(),
         candidate.theta[2],
         clearance,
-        f64::from(u8::from(candidate.from_contact)),
+        f64::from(u8::from(candidate.source == Source::Contact)),
     ]
 }
 
@@ -456,7 +473,7 @@ fn birth_labels(
     Some(par_map(partials, threads, |partial| {
         let (theta, _) = teacher.refine(&partial.theta, &budget)?;
         if any_overlap(&theta)
-            || (partial.from_contact
+            || (partial.source == Source::Contact
                 && teacher.trajectory_chi2(&theta[..theta.len() - 1])
                     - teacher.trajectory_chi2(&theta)
                     < 1.0)
@@ -495,6 +512,7 @@ pub(super) struct Slice<'a> {
     /// The noise of every fit of the slice.
     pub noise: &'a Noise,
     pub tuning: &'a SearchTuning,
+    pub spawns: &'a [[f32; 2]],
 }
 
 impl Slice<'_> {
@@ -507,6 +525,7 @@ impl Slice<'_> {
 /// The live map and its pending birth work.
 #[derive(Default)]
 pub(super) struct Search {
+    pub ray_work: RayWork,
     /// Every path so far (full rows, floor noise).
     paths: Vec<Shot>,
     rows: RowIndex,
@@ -545,6 +564,10 @@ impl Search {
 
     pub(super) fn idle(&self) -> bool {
         !self.pending
+    }
+
+    pub(super) fn pending_joint(&self) -> Option<usize> {
+        (!self.partials.is_empty()).then(|| self.partials.iter().filter(|p| p.done).count())
     }
 
     /// The selected paths' thinned rows under `noise`.
@@ -718,7 +741,7 @@ impl Search {
                         theta.remove(*i);
                         Partial {
                             theta,
-                            from_contact: false,
+                            source: Source::Ordinary,
                             done: false,
                             rounds: 0,
                         }
@@ -730,12 +753,26 @@ impl Search {
                 continue;
             }
             if !self.seeded && self.partials.is_empty() {
-                let (contact, new) = stats.time(Part::Seeding, || {
+                let (contact, new, ray) = stats.time(Part::Seeding, || {
+                    let windows = joint.unexplained(&self.theta);
+                    let new = seeds(&windows, &self.theta, world, slice.tuning);
+                    let ray = if slice.tuning.ray_seed && !new.is_empty() && !slice.cut() {
+                        rays::proposal(
+                            &windows,
+                            &self.theta,
+                            &self.paths,
+                            slice.spawns,
+                            slice.tuning,
+                        )
+                    } else {
+                        None
+                    };
                     (
                         self.contact_path
                             .take()
                             .and_then(|i| contact_seed(&self.paths[i], &self.theta, slice)),
-                        seeds(&joint, &self.theta, world, slice.tuning),
+                        new,
+                        ray,
                     )
                 });
                 if let Some(theta) = contact
@@ -749,9 +786,30 @@ impl Search {
                         Candidate {
                             theta,
                             chi2: None,
-                            from_contact: true,
+                            source: Source::Contact,
                         },
                     );
+                }
+                // Keep the original raw seed count and joint budget. The
+                // new start gets first choice of its basin after contacts.
+                let mut new = new;
+                if let Some(theta) = ray
+                    && !self
+                        .candidates
+                        .iter()
+                        .any(|c| distance(&c.theta, &theta) < DUPLICATE)
+                {
+                    self.ray_work.proposed += 1;
+                    self.candidates.push(Candidate {
+                        theta,
+                        source: Source::Rays,
+                        chi2: None,
+                    });
+                    let replace = new
+                        .iter()
+                        .position(|p| distance(p, &theta) < DUPLICATE)
+                        .unwrap_or(new.len() - 1);
+                    new.remove(replace);
                 }
                 for seed in new {
                     // Prefer the contact-constrained proposal within a single candidate basin.
@@ -762,7 +820,7 @@ impl Search {
                     {
                         self.candidates.push(Candidate {
                             theta: seed,
-                            from_contact: false,
+                            source: Source::Ordinary,
                             chi2: None,
                         });
                     }
@@ -879,7 +937,7 @@ impl Search {
                         theta.push(c.theta);
                         Partial {
                             theta,
-                            from_contact: c.from_contact,
+                            source: c.source,
                             done: false,
                             rounds: 0,
                         }
@@ -954,6 +1012,8 @@ impl Search {
                     }
                 }
                 partials.truncate(slice.tuning.joint_refits);
+                self.ray_work.shortlisted +=
+                    partials.iter().filter(|p| p.source == Source::Rays).count() as u64;
                 self.partials = partials;
                 self.opening_first_only = opening && self.partials.len() > 1;
                 if self.partials.is_empty() {
@@ -1020,12 +1080,12 @@ impl Search {
                 .iter()
                 .filter(|p| !any_overlap(&p.theta))
                 .filter(|p| {
-                    !p.from_contact
+                    p.source != Source::Contact
                         || joint.trajectory_chi2(&p.theta[..p.theta.len() - 1])
                             - joint.trajectory_chi2(&p.theta)
                             >= 1.0
                 })
-                .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, &p.theta)))
+                .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, p)))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             if self.opening_first_only {
                 self.opening_first_only = false;
@@ -1039,10 +1099,12 @@ impl Search {
             let deaths = self.deaths_due;
             self.deaths_due = false;
             match child {
-                Some((evidence, theta))
-                    if evidence > parent && (deaths || theta.len() <= slice.max_planets) =>
+                Some((evidence, partial))
+                    if evidence > parent
+                        && (deaths || partial.theta.len() <= slice.max_planets) =>
                 {
-                    let theta = theta.clone();
+                    self.ray_work.accepted += u64::from(partial.source == Source::Rays);
+                    let theta = partial.theta.clone();
                     self.deaths_due = !deaths;
                     if !deaths {
                         // The candidates stay as warm starts (re-scored next round); the one just
@@ -1138,6 +1200,7 @@ mod tests {
             preempt: cancelled,
             stats,
             noise,
+            spawns: &[],
             tuning: Box::leak(Box::default()),
         }
     }
@@ -1282,7 +1345,12 @@ mod tests {
             dx * w.acceleration[0] + dy * w.acceleration[1] > 0.0
         });
         assert!(towards_centre);
-        let seeds = seeds(&joint, &map, world, &SearchTuning::default());
+        let seeds = seeds(
+            &joint.unexplained(&map),
+            &map,
+            world,
+            &SearchTuning::default(),
+        );
         assert!(seeds.iter().all(|s| !overlapping(s, &map[0])), "{seeds:?}");
     }
 
@@ -1357,13 +1425,13 @@ mod tests {
         search.partials = vec![
             Partial {
                 theta: vec![parent, parent],
-                from_contact: false,
+                source: Source::Ordinary,
                 done: true,
                 rounds: 1,
             },
             Partial {
                 theta: vec![parent, [500.0, 500.0, 30.0]],
-                from_contact: false,
+                source: Source::Ordinary,
                 done: false,
                 rounds: 0,
             },
@@ -1388,13 +1456,13 @@ mod tests {
             search.partials = vec![
                 Partial {
                     theta: vec![[500.0, 500.0, 30.0]],
-                    from_contact: false,
+                    source: Source::Ordinary,
                     done: true,
                     rounds: 1,
                 },
                 Partial {
                     theta: vec![[1800.0, 1000.0, 30.0]],
-                    from_contact: false,
+                    source: Source::Ordinary,
                     done: paths > 12,
                     rounds: 0,
                 },

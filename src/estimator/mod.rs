@@ -49,6 +49,7 @@ pub use fog::{
 pub use residual::{
     GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel, ResidualPosterior,
 };
+pub use search::RayWork;
 pub use tuning::SearchTuning;
 pub use work::{CeilingViolation, Part, PartCeilings, PartReport, UpdateReport};
 
@@ -185,6 +186,28 @@ struct Shot {
 }
 
 impl Shot {
+    /// Surviving samples only. The launch can be duplicated and the last
+    /// dot can be the collision itself. Chords between samples are not ticks.
+    fn survives_inside(&self, disk: [f64; 3]) -> bool {
+        if self
+            .path
+            .as_ref()
+            .is_some_and(|path| !path.may_cross_planet(disk))
+        {
+            return false;
+        }
+        let points = window::without_duplicate_launch(&self.obs.points);
+        points
+            .iter()
+            .skip(1)
+            .take(points.len().saturating_sub(2))
+            .any(|q| {
+                let dx = f64::from(q.x) - disk[0];
+                let dy = f64::from(q.y) - disk[1];
+                dx * dx + dy * dy < disk[2] * disk[2]
+            })
+    }
+
     /// The noise of the path is the measurement floor alone (`noise::apply` adds a model error).
     fn new(
         obs: ShotObservation,
@@ -257,6 +280,9 @@ pub struct Settings {
     pub recovery_slices: usize,
     /// Allow a quiet slice to test a planet contradicted by paths or spawns.
     pub targeted_removal: bool,
+    /// Spend the first quiet check after this many ordinary slices, if possible.
+    /// None waits for settlement. The check still charges the recovery budget.
+    pub removal_after_slices: Option<usize>,
     /// Additional evidence allowed to nominate a disk for guarded recovery.
     pub spawn_removal: SpawnRemoval,
     /// Threads of the live search; the audit uses half of them.
@@ -284,6 +310,7 @@ impl Default for Settings {
             slices_per_path: DEFAULT_SLICES_PER_PATH,
             recovery_slices: 24,
             targeted_removal: true,
+            removal_after_slices: None,
             spawn_removal: SpawnRemoval::Off,
             threads: cores(),
             audit_enabled: false,
@@ -305,8 +332,10 @@ impl Settings {
         preempt: &'a AtomicBool,
         stats: &'a Stats,
         noise: &'a Noise,
+        spawns: &'a [[f32; 2]],
     ) -> Slice<'a> {
         Slice {
+            spawns,
             noise,
             evaluations: self.slice_evaluations,
             deadline: Instant::now() + self.slice_ceiling.unwrap_or(Duration::from_secs(24 * 3600)),
@@ -408,6 +437,14 @@ pub struct PolishWork {
 /// measurements (each slice or cut refit counts once).
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct SliceStops {
+    pub removal_checks: u64,
+    pub early_checks: u64,
+    pub removal_trials: u64,
+    pub removal_cut: u64,
+    pub removal_accepted: u64,
+    /// Arrivals interrupting outstanding joint work and reopening settled siblings.
+    pub arrivals_during_joint: u64,
+    pub reopened_fits: u64,
     /// The search ran out of work for the latest path.
     pub finished: u64,
     /// The slice spent its evaluation budget.
@@ -601,7 +638,13 @@ impl Estimator {
             self.stats.add(Part::Noise, started.elapsed());
             // The path's own local refit is not pre-empted (nothing new can be waiting for it).
             let never = AtomicBool::new(false);
-            let slice = self.settings.slice(cancelled, &never, &self.stats, &noise);
+            let slice = self
+                .settings
+                .slice(cancelled, &never, &self.stats, &noise, &self.spawns);
+            if let Some(done) = self.search.pending_joint() {
+                self.slice_stops.arrivals_during_joint += 1;
+                self.slice_stops.reopened_fits += done as u64;
+            }
             self.search.add_path(&self.shots[self.searched], &slice);
             if let Some(contact) = &self.shots[self.searched].contact {
                 std::sync::Arc::make_mut(&mut self.impact_contacts).insert(contact.point.clone());
@@ -681,9 +724,20 @@ impl Estimator {
         self.last_report.as_ref()
     }
 
+    /// Includes background work since the last publication. Sample before the next batch.
+    pub fn current_update_report(&self) -> UpdateReport {
+        self.stats.report(&self.settings.ceilings)
+    }
+
     /// Work of the full-row refits of the map epoch so far.
     pub fn polish_work(&self) -> PolishWork {
         self.polish_work
+    }
+
+    /// Counts shortlist placements, including reused candidates and untried backups.
+    /// Accepted births can later be removed or move under joint refits.
+    pub fn ray_work(&self) -> RayWork {
+        self.search.ray_work
     }
 
     /// Why the search slices and refits of the map epoch so far stopped.
@@ -733,25 +787,11 @@ impl Estimator {
             .iter()
             .position(|p| {
                 p[2] <= SUSPECT_RADIUS
-                    && self.shots.iter().rev().any(|shot| {
-                        if shot
-                            .path
-                            .as_ref()
-                            .is_some_and(|path| !path.may_cross_planet(*p))
-                        {
-                            return false;
-                        }
-                        let points = window::without_duplicate_launch(&shot.obs.points);
-                        points
-                            .iter()
-                            .skip(1)
-                            .take(points.len().saturating_sub(2))
-                            .any(|q| {
-                                let dx = f64::from(q.x) - p[0];
-                                let dy = f64::from(q.y) - p[1];
-                                dx * dx + dy * dy < 100.0
-                            })
-                    })
+                    && self
+                        .shots
+                        .iter()
+                        .rev()
+                        .any(|shot| shot.survives_inside([p[0], p[1], 10.]))
             })
             .or_else(|| self.spawn_suspect(theta))
     }
@@ -850,25 +890,51 @@ impl Estimator {
         let starved = polish_ready && self.paths_since_polish >= force_after;
         let recovering = !aim_pressure && self.recovery_pending();
         if recovering || (!starved && !self.search.idle() && self.slices_left > 0) {
-            let check_removal = recovering && self.removal_due();
-            if recovering {
+            // Never delay an arrival, an aim, or a starved polish. Borrow
+            // the quiet check only when ordinary work would otherwise run.
+            let early = !recovering
+                && !aim_pressure
+                && self.settings.removal_after_slices.is_some_and(|k| {
+                    self.settings
+                        .slices_per_path
+                        .saturating_sub(self.slices_left)
+                        >= k
+                })
+                && self.settings.recovery_slices > 0
+                && self.removal_due();
+            let check_removal = early || (recovering && self.removal_due());
+            if recovering || early {
                 self.recovery_used += 1;
             } else {
                 self.slices_left -= 1;
             }
             let noise = self.noise();
-            let slice = self.settings.slice(cancelled, preempt, &self.stats, &noise);
+            let slice = self
+                .settings
+                .slice(cancelled, preempt, &self.stats, &noise, &self.spawns);
             // Check the maintained map once per batch. A polish may have
             // moved the suspect without fixing the map used by the next search.
             if check_removal {
+                self.slice_stops.removal_checks += 1;
+                self.slice_stops.early_checks += u64::from(early);
                 let index = self.contradicted_planet(&self.search.theta)?;
-                let theta = self
+                self.slice_stops.removal_trials += 1;
+                let result = self
                     .stats
-                    .time(Part::Deaths, || self.search.try_removal(index, &slice))?;
+                    .time(Part::Deaths, || self.search.try_removal(index, &slice));
+                if result.is_none()
+                    && (preempt.load(Ordering::Relaxed) || Instant::now() >= slice.deadline)
+                {
+                    self.slice_stops.removal_cut += 1;
+                }
+                let theta = result?;
+                self.slice_stops.removal_accepted += 1;
+                if !early {
+                    self.slices_left = 0;
+                }
                 self.search.adopt(theta.clone());
                 self.polish = None;
                 self.polish_due = true;
-                self.slices_left = 0;
                 self.limit = Some(SearchLimit::WorkBudget);
                 return Some(self.publish(&theta, None, false));
             }
