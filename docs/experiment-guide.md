@@ -706,6 +706,41 @@ three layouts contributed accepted trials. This checks later evidence on
 a fixed capture. It cannot establish how often live scheduling reaches the
 trial, whether later actions would change, or an effect on kills/min.
 
+### Live recovery under load on Jolly
+
+We ran release builds of `9cb828c` and `e0cc82d` (with temporary recovery
+logging) on seeds 512201–08. Each simultaneous pair played 45 seconds
+at rate 4 against native Gravitoast `7aecdfe`, Einsteinbot `9cb828c`
+and `e3379be`. Each bot had two dedicated physical cores. The server
+reported identical planets, initial spawns and focal seat within each
+pair. The opponents could respond differently after the opening.
+
+The new focal build led in kills on seven layouts. Kills/min rose from
+34.33 to 39.83 (paired mean +5.50, median +6.00, variance 64.73, SD 8.05,
+SE 2.84, 95% layout bootstrap interval −0.33 to +10.00). The differences
+in seed order were +14.67, +10.67, +5.33, +2.67, −12.00, +10.67,
++5.33 and +6.67. Mean CPU per game rose from 56.53 to 57.28 seconds.
+Mean pending paths at completed decisions rose from 3.39 to 3.88.
+
+None of the eight new games published a recovery map. The worker checked
+minimum-radius planets 32 times across five games, found no deep crossing
+and ran no extra discovery slices. The score difference therefore cannot
+be attributed to recovered maps. On 512202 the new bot had processed all
+763 paths at shutdown with 18 planets. A second of ordinary settlement
+found a nineteenth and still left work pending. Recovery waits behind
+that work even when the path queue is empty.
+
+Two control games supplied a separate offline test. We restored the
+recorded map and fitted path prefix at decisions with a deep crossing,
+then ran the guarded trial in a one-thread release build on Caeli.
+On 512205 it accepted 98/108 trials, all improving explored RMSE/flat
+against referee planets. Median error across the 108 fell from 0.671 to
+0.553. On 512203 it rejected all 53 trials. The initial maps already
+exceeded the five-unit overlap tolerance by about 0.000015. Only three
+flagged decisions per layout had zero pending paths. These repeated
+snapshots measure possible repairs, not independent wins. Test whether
+checking contradictions before ordinary settlement is worth the cost.
+
 ### Spawn positions as map evidence
 
 NewtonWars `simulation.c` (`calcGPot`, `potentialEvaluation`, `initPlayer`)
