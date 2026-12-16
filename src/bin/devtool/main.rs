@@ -27,6 +27,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
+  play-reaim bearing|bracket  try short direct hits on roster-triggered aims
   play-wave        start a progressive 144-tick wave on respawn in a paired game
                    [--direct-grid | --fmm-library PATH] uses a grid after the first checkpoint
   eval            one config on one world at one fidelity: estimator and targeting metrics (JSON), cached
@@ -49,6 +50,7 @@ fn main() {
         Some("aim-pool-data") => aim_pool::run(args),
         Some("play-short-angles") => play_angle_experiment(args, true),
         Some("play-full-angles") => play_angle_experiment(args, false),
+        Some("play-reaim") => play_reaim(args),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("flex-replay") => flex::run(args),
@@ -69,6 +71,23 @@ fn main() {
         eprintln!("devtool: {error}");
         std::process::exit(2);
     }
+}
+
+fn play_reaim(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    use einsteinbot::strategy::ReaimSearch;
+    let arm = match args.next().as_deref() {
+        Some("bearing") => ReaimSearch::Bearing,
+        Some("bracket") => ReaimSearch::Bracket,
+        _ => return Err("Usage: devtool play-reaim bearing|bracket [client options]".into()),
+    };
+    let Some(mut config) = einsteinbot::config::load_args(args)? else {
+        return Ok(());
+    };
+    if !config.targeting || config.dummy || config.precompute_targets.is_some() {
+        return Err("re-aim experiments require default wave targeting".into());
+    }
+    config.targeting_settings.reaim_search = arm;
+    einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }
 
 fn play_angle_experiment(

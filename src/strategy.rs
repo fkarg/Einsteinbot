@@ -773,6 +773,15 @@ const PREFER_WHOLE_LEVEL: f64 = PREFER_TENTHS_LEVEL / 2.0;
 /// When the original fits, only trade this much predicted impact offset for a cheaper angle.
 const MAX_PROACTIVE_MISS_INCREASE: f64 = 1.0;
 
+/// Devtool's alternatives for the first pass after a live roster change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReaimSearch {
+    #[default]
+    Full,
+    Bearing,
+    Bracket,
+}
+
 /// Loadable from JSON (`devtool eval --config`): missing keys take the defaults, unknown keys are
 /// errors.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -816,6 +825,8 @@ pub struct TargetingSettings {
     /// Devtool's live comparison arm. The normal client never enables it.
     #[serde(skip)]
     pub experiment_short_angles: bool,
+    #[serde(skip)]
+    pub reaim_search: ReaimSearch,
     /// Disable the live budget fallback for devtool comparisons.
     #[serde(skip)]
     pub disable_budget_angles: bool,
@@ -841,6 +852,7 @@ impl Default for TargetingSettings {
             centre_hits: true,
             opponent_forecast: true,
             experiment_short_angles: false,
+            reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,
             flex: FlexRules::default(),
         }
@@ -1124,6 +1136,7 @@ struct CandidateExperiment<'a> {
 
 pub struct TargetingPolicy {
     pub(crate) aim_pressure: bool,
+    pub(crate) reaim_search: ReaimSearch,
     settings: TargetingSettings,
     world: WorldParameters,
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -1146,6 +1159,7 @@ impl TargetingPolicy {
             world: WorldParameters::default(),
             pool: None,
             aim_pressure: false,
+            reaim_search: settings.reaim_search,
             recorded_hits: RECORDED_HITS,
             ranker: Ranker::default(),
             prepared_route_samples: prepared::MAX_TICKS + 1,
@@ -1534,11 +1548,11 @@ impl TargetingPolicy {
             }
             !geometry || rules.accepts_path(points, &state.player_positions[&victim], &map.planets)
         };
-        let evaluate = |velocity: i32, angle: f64| -> Option<ShotChoice> {
+        let evaluate_with_limit = |velocity: i32, angle: f64, samples| -> Option<ShotChoice> {
             if rules.fixed_speed && velocity != flex::FIXED_SPEED {
                 return None;
             }
-            let trajectory = simulate(velocity, angle)?;
+            let trajectory = simulate_with(velocity, angle, &players, samples)?;
             if let Termination::PlayerCollision(victim) = trajectory.termination
                 && victim != own_id
                 && own_hit_pending(&kills, own_id, victim)
@@ -1605,6 +1619,7 @@ impl TargetingPolicy {
                 victim_bounty: None,
             })
         };
+        let evaluate = |velocity, angle| evaluate_with_limit(velocity, angle, max_samples);
         let evaluate_batch = |shots: Vec<(i32, i32)>| {
             let candidate =
                 |(velocity, angle)| running().then(|| evaluate(velocity, f64::from(angle)));
@@ -1913,6 +1928,63 @@ impl TargetingPolicy {
             }
         };
         let screen_after = if self.aim_pressure { 16 } else { 96 };
+        if self.reaim_search != ReaimSearch::Full && !flex_path {
+            const MAX_FLIGHT: usize = 45;
+            let origin = Vec2::new(f64::from(start.x), f64::from(start.y));
+            let mut short_hits = Vec::new();
+            for &(victim, target) in &eligible_targets {
+                let dx = target.x - origin.x;
+                let dy = target.y - origin.y;
+                let distance = dx.hypot(dy);
+                let bearing = fractional::wire_angle((-dy).atan2(dx).to_degrees());
+                for speed in [6, 10, 15, 20, 25] {
+                    if !running() {
+                        return decision.waiting(WaitReason::Cancelled);
+                    }
+                    if speed < min_velocity
+                        || speed > max_velocity
+                        || state.wait_ticks(speed) > 0
+                        || distance > f64::from(speed) * MAX_FLIGHT as f64
+                    {
+                        continue;
+                    }
+                    let hit_at = |angle| {
+                        if !running() || state.is_known_shot(speed, angle) {
+                            return None;
+                        }
+                        evaluate_with_limit(speed, angle, MAX_FLIGHT).filter(|shot| {
+                            shot.predicted_victim == Some(victim) && shot.flight_ticks <= MAX_FLIGHT
+                        })
+                    };
+                    let hit = hit_at(bearing).or_else(|| {
+                        if self.reaim_search != ReaimSearch::Bracket || distance == 0.0 {
+                            return None;
+                        }
+                        let forward = Vec2::new(dx / distance, dy / distance);
+                        let angle =
+                            fractional::bracket_bearing(bearing, target, forward, |angle| {
+                                running()
+                                    .then(|| simulate_with(speed, angle, &[], MAX_FLIGHT))
+                                    .flatten()
+                            })?;
+                        hit_at(angle)
+                    });
+                    short_hits.extend(hit);
+                }
+            }
+            if !short_hits.is_empty() {
+                let mut short = decision.clone();
+                if let Some(mut hit) = rank_hits(&short_hits, &mut short) {
+                    if !running() {
+                        return decision.waiting(WaitReason::Cancelled);
+                    }
+                    hit.contact_before_target = contact_for(&hit);
+                    hit.reason = ShotReason::Hit;
+                    let hit = centre_hit(hit, &mut short);
+                    return finish_hit(short, hit);
+                }
+            }
+        }
         if !flex_path
             && !map.planets.is_empty()
             && state
@@ -4090,3 +4162,18 @@ mod tests {
 mod prepared;
 pub(crate) use prepared::VERIFICATION_AGE as ROUTE_VERIFICATION_AGE;
 pub use prepared::{PreparedRoute, VerificationTiming, VerifiedRoutes};
+#[test]
+fn direct_reaim_uses_a_rounded_bearing_for_a_short_clear_hit() {
+    let mut state = BotState::default();
+    state.observe(&ServerEvent::OwnId { player_id: 1 });
+    state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+    state.set_player_position(2, Point { x: 200.0, y: 115.0 });
+    let decision = TargetingPolicy::new(TargetingSettings {
+        reaim_search: ReaimSearch::Bearing,
+        ..TargetingSettings::default()
+    })
+    .decide(&state, 10.0);
+    let shot = decision.choice.expect("clear short shot");
+    assert_eq!(shot.predicted_victim, Some(2));
+    assert!((shot.angle_degrees + 8.531).abs() <= 0.001);
+}

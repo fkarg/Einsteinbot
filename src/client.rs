@@ -1520,6 +1520,10 @@ impl TargetWorker {
                             &mut policy
                         };
                         policy.aim_pressure = job.progress.aim_pressure;
+                        policy.reaim_search = match job.trigger {
+                            Trigger::Roster | Trigger::Reaim => settings.reaim_search,
+                            _ => Default::default(),
+                        };
                         let queued_for_pool_at = Instant::now();
                         let on_start = || {
                             queue_delay = job.dispatched_at.elapsed();
