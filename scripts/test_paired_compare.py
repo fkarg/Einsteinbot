@@ -52,6 +52,15 @@ class PairedCompareTests(unittest.TestCase):
         res = compare(rows, "recall2", "a", "b", boot=100)
         self.assertEqual((res["better"], res["worse"]), (5, 0))
 
+    def test_checkpoint_counts_reward_more_matches_and_fresher_maps(self):
+        rows = [run(arm, 0, f"w{i}", 500) for i in range(5) for arm in "ab"]
+        for row in rows:
+            n = 10 + (row["arm"] == "b")
+            row["r"]["at"] = {"160": {"recall15": n, "paths_fitted": n}}
+        for field in ("recall15", "paths_fitted"):
+            res = compare(rows, "at.160." + field, "a", "b", boot=100)
+            self.assertEqual((res["better"], res["worse"]), (5, 0))
+
     def test_a_jumping_cell_is_flagged_and_kept_out_of_the_repeat_sd(self):
         rows = panel(0, layouts=8)
         rows += [run("a", 2, "synth:0", 2000.0)]

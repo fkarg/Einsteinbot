@@ -27,7 +27,7 @@ from collections import defaultdict
 
 DEFAULT_METRICS = ["sustained_field_threshold_ms", "mean_explored_rmse_ratio", "recall2",
                    "final_explored_rmse"]
-HIGHER_IS_BETTER = {"recall2", "k", "completed"}
+HIGHER_IS_BETTER = {"recall2", "recall15", "paths_fitted", "k", "completed"}
 Z_ALPHA, Z_POWER = 1.959964, 0.841621  # two-sided 5%, 80% power
 
 

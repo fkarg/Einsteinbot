@@ -12,6 +12,7 @@ ARMS = {
     "clearance": {"spawn_removal": "clearance"},
     "early": {"spawn_removal": "clearance", "removal_after_slices": 0},
     "after2": {"spawn_removal": "clearance", "removal_after_slices": 2},
+    "adaptive": {"search": {"adaptive_joint": True}},
     "one": {"search": {"joint_refits": 1}},
     "contact": {"search": {"contact_seeds": True}},
     "rays": {"search": {"ray_seed": True}},
@@ -23,7 +24,7 @@ ARMS = {
 }
 
 
-def settled_metrics(rows):
+def checkpoint_metrics(rows):
     by_path = {}
     for row in rows:
         error, flat = row["field_explored_rmse"], row["field_explored_rmse_flat"]
@@ -39,34 +40,50 @@ def main():
         f"capture:{i}" for i in [55, 61, 70, 78, 97, 186, 187, 185]])
     parser.add_argument("--bin", default="target/debug/devtool")
     parser.add_argument("--db", default="einsteinbot.sqlite3")
-    parser.add_argument("--paths", type=int, default=32)
+    parser.add_argument("--paths", type=int, default=160)
+    parser.add_argument("--checkpoints", default="8,12,13,64,112,160")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--period-ms", type=int, default=85, help="0 for settled eval")
+    parser.add_argument("--single-refit", action="store_true",
+                        help="Run all arms with one joint birth candidate")
+    parser.add_argument("--opening-quality", action="store_true")
     parser.add_argument("--reps", type=int, default=1)
     args = parser.parse_args()
     if not args.period_ms and any("removal_after_slices" in ARMS[a] or
                                   "spawn_removal" in ARMS[a] for a in args.arms):
         parser.error("removal comparisons require paced replay (positive --period-ms)")
+    checkpoints = sorted({int(n) for n in args.checkpoints.split(",") if 0 < int(n) < args.paths}
+                         | {args.paths})
+    # Paced replay needs the next arrival to close the last observation gap.
+    paths = args.paths + 1 if args.period_ms else args.paths
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
         for rep in range(args.reps):
             for i, world in enumerate(args.worlds):
                 start = (i + rep) % len(args.arms)
                 for arm in args.arms[start:] + args.arms[:start]:
-                    config.write_text(json.dumps({"estimator": ARMS[arm]}))
+                    settings = ARMS[arm].copy()
+                    if args.single_refit:
+                        settings["search"] = dict(settings.get("search", {}), joint_refits=1)
+                    config.write_text(json.dumps({"estimator": settings}))
                     cmd = [args.bin, "schedule" if args.period_ms else "eval",
                            "--config", str(config), "--world", world, "--db", args.db,
-                           "--paths", str(args.paths), "--threads", str(args.threads)]
+                           "--paths", str(paths), "--threads", str(args.threads),
+                           "--checkpoints", ",".join(map(str, checkpoints))]
                     if args.period_ms:
-                        cmd += ["--drain", "--opening-quality", "--period-ms", str(args.period_ms)]
+                        cmd += ["--drain", "--period-ms", str(args.period_ms)]
+                        if args.opening_quality:
+                            cmd.append("--opening-quality")
                     else:
-                        cmd += ["--mode", "estimator", "--no-cache", "--checkpoints", "8,12,16,32"]
+                        cmd += ["--mode", "estimator", "--no-cache"]
                     output = subprocess.check_output(cmd, text=True)
                     result = json.loads(output.splitlines()[-1] if args.period_ms else output)
-                    if not args.period_ms:
-                        result["at"] = settled_metrics(result["estimator"].pop("checkpoints"))
+                    source = result if args.period_ms else result["estimator"]
+                    result["at"] = checkpoint_metrics(source.pop("checkpoints"))
+                    if str(args.paths) not in result["at"]:
+                        raise ValueError(f"{world} has too few distinct paths for checkpoint {args.paths}")
                     print(json.dumps(dict(arm=arm, rep=rep, world_arg=world, r=result,
-                                          threads=args.threads, settings=ARMS[arm])), flush=True)
+                                          threads=args.threads, settings=settings)), flush=True)
 
 
 if __name__ == "__main__":

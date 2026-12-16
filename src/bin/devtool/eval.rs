@@ -204,7 +204,7 @@ fn distance(a: &Planet, b: &Planet) -> f64 {
 }
 
 /// Recall, spurious, chi2 ratio and field errors of `planets` after the paths `obs`.
-fn score_map(world: &World, planets: &[Planet], obs: &[ShotObservation]) -> Value {
+pub(super) fn score_map(world: &World, planets: &[Planet], obs: &[ShotObservation]) -> Value {
     let truth = &world.truth;
     let found = |t: &Planet, limit: f64| planets.iter().any(|p| distance(p, t) <= limit);
     let recall = |limit: f64| truth.iter().filter(|t| found(t, limit)).count();
@@ -365,6 +365,7 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
     out.work = json!({
         "paths": out.after_path.len(),
         "rays": estimator.ray_work(),
+        "breadth": estimator.breadth_work(),
         "slice_stops": estimator.slice_stops(),
         "evaluations": evaluations,
         "evaluations_per_path": evaluations as f64 / n as f64,

@@ -53,6 +53,12 @@ fn time_mean_error(timeline: &[(f64, Option<f64>)], flat: f64, end: f64) -> f64 
     area / end
 }
 
+type Publication = (f64, usize, Vec<Planet>);
+
+fn available(publications: &[Publication], deadline: f64) -> Option<&Publication> {
+    publications.iter().rev().find(|p| p.0 <= deadline)
+}
+
 fn opening_quality(
     truth: PlanetMap,
     prefix: &[ShotObservation],
@@ -122,6 +128,14 @@ fn observe_path<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_excludes_late_publications_and_preserves_a_lagging_prefix() {
+        let feed = vec![(20., 1, vec![]), (29., 1, vec![]), (31., 3, vec![])];
+        assert!(available(&feed, 19.).is_none());
+        assert_eq!(available(&feed, 30.).unwrap().0, 29.);
+        assert_eq!(available(&feed, 31.).unwrap().1, 3);
+    }
 
     #[test]
     fn replay_uses_only_the_roster_before_each_path() {
@@ -204,6 +218,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut paths, mut period_ms, mut threads) = (60usize, 1000u64, 0usize);
     let mut score_opening = false;
     let mut drain = false;
+    let mut checkpoints = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -213,11 +228,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--paths" => paths = value()?.parse().map_err(|e| format!("{e}"))?,
             "--period-ms" => period_ms = value()?.parse().map_err(|e| format!("{e}"))?,
             "--threads" => threads = value()?.parse().map_err(|e| format!("{e}"))?,
+            "--checkpoints" => {
+                for n in value()?.split(',') {
+                    checkpoints.push(n.parse::<usize>().map_err(|e| e.to_string())?);
+                }
+            }
             "--drain" => drain = true,
             "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain] [--checkpoints 8,12,64,112,160]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
                 );
                 return Ok(());
             }
@@ -268,8 +288,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut recovery_steps = 0;
     let mut publications = Vec::new();
     let mut record = |belief: Option<MapBelief>| {
-        if score_opening && let Some(belief) = belief {
-            publications.push((t0.elapsed().as_secs_f64() * 1e3, belief.map.planets));
+        if (score_opening || !checkpoints.is_empty())
+            && let Some(belief) = belief
+        {
+            publications.push((
+                t0.elapsed().as_secs_f64() * 1e3,
+                belief.paths_fitted.unwrap_or(0),
+                belief.map.planets,
+            ));
         }
     };
     let mut phase_ms = std::collections::BTreeMap::new();
@@ -333,7 +359,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (k, hit) = recall(&estimator);
     record_work(&estimator);
     let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "recovery_steps": recovery_steps,
-               "pending_at_arrival": pending_at_arrival, "part_ms":phase_ms,"rays":estimator.ray_work(), "worst_publish_lag_ms": q(1.0),
+               "pending_at_arrival": pending_at_arrival, "part_ms":phase_ms,"rays":estimator.ray_work(),"breadth":estimator.breadth_work(), "worst_publish_lag_ms": q(1.0),
                "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
                "cpu_per_path_ms": cpu_per_path_ms, "polish": work, "slice_stops": estimator.slice_stops(),
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
@@ -347,6 +373,27 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         summary["drain"] = json!({"ms":ms,"k":k,"recall2":hit,"recovery_pending":estimator.recovery_pending(),
             "slice_stops": estimator.slice_stops()});
     }
+    // Score the map available immediately before the following arrival,
+    // including the case where the estimator has fallen behind. Never use
+    // drain publications or the final path without a full observation gap.
+    if !checkpoints.is_empty() {
+        let observations: Vec<_> = shots
+            .iter()
+            .take(total)
+            .map(|(_, obs)| (*obs).clone())
+            .collect();
+        let mut rows = Vec::new();
+        for n in checkpoints.into_iter().filter(|&n| n > 0 && n < total) {
+            let deadline = n as f64 * period_ms as f64;
+            let (fitted, planets) = available(&publications, deadline)
+                .map_or((0, &[][..]), |(_, k, p)| (*k, p.as_slice()));
+            let mut row = crate::eval::score_map(&world, planets, &observations[..n]);
+            row["paths"] = json!(n);
+            row["paths_fitted"] = json!(fitted);
+            rows.push(row);
+        }
+        summary["checkpoints"] = json!(rows);
+    }
     if score_opening {
         let prefix: Vec<_> = shots
             .iter()
@@ -358,7 +405,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 planets: world.truth,
             },
             &prefix,
-            publications,
+            publications.into_iter().map(|(t, _, p)| (t, p)).collect(),
             (period_ms * total as u64) as f64,
         );
     }

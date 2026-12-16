@@ -429,6 +429,14 @@ pub struct RayWork {
     accepted: u64,
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct BreadthWork {
+    deferred: u64,
+    widened: u64,
+    fallbacks: u64,
+    backup_wins: u64,
+}
+
 struct Candidate {
     theta: [f64; 3],
     source: Source,
@@ -540,8 +548,13 @@ pub(super) struct Search {
     seeded: bool,
     candidates: Vec<Candidate>,
     partials: Vec<Partial>,
-    /// During an opening birth, try the first ranked start before spending work on the rest.
-    opening_first_only: bool,
+    pub breadth: BreadthWork,
+    /// The last path arrived while discovery was still pending.
+    pressured: bool,
+    /// The leading candidate failed or the next slice had spare capacity.
+    comparing_backups: bool,
+    /// Try the leading birth before spending work on the rest.
+    first_only: bool,
     /// A death trial (the two planets whose removal costs least chi2, refit jointly, kept when
     /// the evidence rises) follows every birth.
     deaths_due: bool,
@@ -580,7 +593,8 @@ impl Search {
     fn clear_pending(&mut self) {
         self.candidates.clear();
         self.partials.clear();
-        self.opening_first_only = false;
+        self.first_only = false;
+        self.comparing_backups = false;
         self.seeded = false;
         self.deaths_due = false;
     }
@@ -604,6 +618,7 @@ impl Search {
     /// fits (re-scored when the next round ranks them) and the joint partials resume from where
     /// they were.
     pub(super) fn add_path(&mut self, shot: &Shot, slice: &Slice) {
+        self.pressured = slice.tuning.adaptive_joint && self.pending;
         self.rows.append(self.paths.len(), shot);
         self.paths.push(shot.clone());
         self.contacts.extend(shot.contact.clone());
@@ -696,6 +711,14 @@ impl Search {
     pub(super) fn step(&mut self, slice: &Slice) -> SearchStep {
         let world = WorldParameters::default();
         let opening = self.paths.len() <= OPENING_BIRTH_PATHS;
+        // A second slice without another path is an opportunity to widen.
+        // Never re-arm first-only on a failed shortlist across arrivals.
+        let pressured = std::mem::take(&mut self.pressured);
+        if !opening && slice.tuning.adaptive_joint && self.first_only && !pressured {
+            self.first_only = false;
+            self.comparing_backups = true;
+            self.breadth.widened += 1;
+        }
         let (stats, cancelled) = (slice.stats, slice.cancelled);
         let first = stats.evaluations();
         let mut changed = false;
@@ -1015,7 +1038,9 @@ impl Search {
                 self.ray_work.shortlisted +=
                     partials.iter().filter(|p| p.source == Source::Rays).count() as u64;
                 self.partials = partials;
-                self.opening_first_only = opening && self.partials.len() > 1;
+                self.first_only = (opening || pressured) && self.partials.len() > 1;
+                self.comparing_backups = false;
+                self.breadth.deferred += u64::from(!opening && self.first_only);
                 if self.partials.is_empty() {
                     self.finish();
                     continue;
@@ -1027,7 +1052,7 @@ impl Search {
                 }
             }
             // Joint refits, resumed from where the last slice left them.
-            let active = if self.opening_first_only {
+            let active = if self.first_only {
                 1
             } else {
                 self.partials.len()
@@ -1087,12 +1112,16 @@ impl Search {
                 })
                 .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, p)))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
-            if self.opening_first_only {
-                self.opening_first_only = false;
+            if self.first_only {
+                self.first_only = false;
                 // Preserve the first fit. After a weak result the ordinary comparison includes
                 // it alongside its backups, which still have their original starts.
                 if !parent.is_finite() || child.is_none_or(|(evidence, _)| evidence - parent < 1.0)
                 {
+                    if !opening && slice.tuning.adaptive_joint {
+                        self.comparing_backups = true;
+                        self.breadth.fallbacks += 1;
+                    }
                     continue;
                 }
             }
@@ -1103,6 +1132,10 @@ impl Search {
                     if evidence > parent
                         && (deaths || partial.theta.len() <= slice.max_planets) =>
                 {
+                    if self.comparing_backups && !std::ptr::eq(partial, &self.partials[0]) {
+                        self.breadth.backup_wins += 1;
+                    }
+                    self.comparing_backups = false;
                     self.ray_work.accepted += u64::from(partial.source == Source::Rays);
                     let theta = partial.theta.clone();
                     self.deaths_due = !deaths;
@@ -1421,7 +1454,7 @@ mod tests {
         search.add_path(&shots[1], &slice);
         let parent = [1200.0, 700.0, 30.0];
         search.theta = vec![parent];
-        search.opening_first_only = true;
+        search.first_only = true;
         search.partials = vec![
             Partial {
                 theta: vec![parent, parent],
@@ -1442,6 +1475,90 @@ mod tests {
     }
 
     #[test]
+    fn only_a_busy_arrival_defers_the_late_shortlist_until_the_next_slice() {
+        let shots = shots();
+        let stop = AtomicBool::new(false);
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots, Some(24));
+        for (adaptive, busy) in [(true, true), (false, true), (true, false)] {
+            let stats = Stats::default();
+            let tuning = SearchTuning {
+                adaptive_joint: adaptive,
+                ..Default::default()
+            };
+            let mut slice = slice(&stop, &stats, &noise, 1);
+            slice.tuning = &tuning;
+            let mut search = Search::new();
+            for _ in 0..12 {
+                search.add_path(&shots[0], &slice);
+            }
+            if !busy {
+                search.finish();
+            }
+            search.add_path(&shots[1], &slice);
+            search.seeded = true;
+            search.candidates = [[500., 500., 30.], [1200., 700., 30.]]
+                .into_iter()
+                .map(|theta| Candidate {
+                    theta,
+                    source: Source::Ordinary,
+                    chi2: Some(0.),
+                })
+                .collect();
+            search.step(&slice);
+            assert_eq!(search.partials.len(), 2);
+            assert_eq!(search.first_only, adaptive && busy);
+            search.step(&slice);
+            assert!(!search.first_only);
+            assert_eq!(search.breadth.widened, u64::from(adaptive && busy));
+        }
+    }
+
+    #[test]
+    fn late_pressure_defers_backups_once_but_does_not_discard_them() {
+        let shots = shots();
+        let (stop, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots[..1], Some(24));
+        let mut slice = slice(&stop, &stats, &noise, 1);
+        let tuning = SearchTuning {
+            adaptive_joint: true,
+            ..Default::default()
+        };
+        slice.tuning = &tuning;
+        let mut search = Search::new();
+        for _ in 0..13 {
+            search.add_path(&shots[0], &slice);
+        }
+        // An overlapping start is unambiguously invalid, unlike a distant
+        // planet that may still improve evidence over an incomplete parent.
+        let parent = [1200., 700., 30.];
+        search.theta = vec![parent];
+        search.partials = vec![
+            Partial {
+                theta: vec![parent, parent],
+                source: Source::Ordinary,
+                done: true,
+                rounds: 1,
+            },
+            Partial {
+                theta: vec![parent, [500., 500., 30.]],
+                source: Source::Ordinary,
+                done: true,
+                rounds: 1,
+            },
+        ];
+        search.first_only = true;
+        assert!(search.pressured);
+        // Scoring the parent consumes this one-evaluation slice. The
+        // fallback must survive the cut and resume with the full menu.
+        assert_eq!(search.step(&slice), SearchStep::Unchanged);
+        assert_eq!(search.breadth.fallbacks, 1);
+        assert_eq!(search.step(&slice), SearchStep::Changed);
+        assert_eq!(search.theta, vec![parent, [500., 500., 30.]]);
+        assert_eq!(search.breadth.fallbacks, 1);
+        assert_eq!(search.breadth.backup_wins, 1);
+    }
+
+    #[test]
     fn default_birth_search_yields_through_path_twelve() {
         let shots = shots();
         let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
@@ -1452,7 +1569,7 @@ mod tests {
             for _ in 0..paths {
                 search.add_path(&shots[0], &slice);
             }
-            search.opening_first_only = paths == 12;
+            search.first_only = paths == 12;
             search.partials = vec![
                 Partial {
                     theta: vec![[500.0, 500.0, 30.0]],
