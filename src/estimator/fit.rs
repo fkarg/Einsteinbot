@@ -790,7 +790,7 @@ impl<'a> Fit<'a> {
     pub fn refine_once(&self, start: &[[f64; 3]], budget: &Budget) -> Option<Refined> {
         let mut refinement = Refinement::new(self, start);
         self.advance(&mut refinement, budget);
-        let theta = refinement.theta(self);
+        let theta = refinement.theta(self, start);
         let chi2 = self.chi2(&theta)?;
         Some(Refined {
             theta,
@@ -962,9 +962,18 @@ impl Refinement {
         self.lm.finished()
     }
 
-    /// The best point evaluated on the current rows, else the solver's.
-    pub fn theta(&self, fit: &Fit) -> Vec<[f64; 3]> {
-        fit.decode(self.best.as_ref().map_or(&self.lm.x, |(_, u)| u))
+    /// With no accepted evaluation, even roundoff can put the decoded
+    /// start across the hard overlap limit. Keep the known feasible map.
+    pub fn theta(&self, fit: &Fit, fallback: &[[f64; 3]]) -> Vec<[f64; 3]> {
+        if let Some((_, u)) = &self.best {
+            return fit.decode(u);
+        }
+        let theta = fit.decode(&self.lm.x);
+        if fit.feasible(&theta) {
+            theta
+        } else {
+            fallback.to_vec()
+        }
     }
 
     /// The rows changed: the refinement continues from `start` (its planet `j` the old planet
@@ -1219,6 +1228,26 @@ mod tests {
         assert!((r.tr_mul(&qtb) - &gradient).amax() < 1e-10 * gradient.amax());
     }
 
+    #[test]
+    fn bounded_coordinates_cannot_turn_a_legal_start_into_an_overlap() {
+        let cancelled = AtomicBool::new(false);
+        let shots = one_large_planet();
+        let start = [[800., 500., 20.], [835.000001, 500., 20.]];
+        for free in [1, 2] {
+            let fixed = start[free..].iter().copied().map(planet_at).collect();
+            let fit = Fit::new(&shots, WorldParameters::default(), &cancelled, false, fixed);
+            let input = &start[..free];
+            assert!(fit.feasible(input));
+            // The logistic clamp can expand a radius of 20 to 20.00002.
+            // Neither a cut before evaluation nor a finished fit may publish
+            // an illegal point, even when there was no feasible solver step.
+            let initial = Refinement::new(&fit, input);
+            assert!(fit.feasible(&initial.theta(&fit, input)));
+            let (fitted, _) = fit.refine(input, &Budget::UNLIMITED).unwrap();
+            assert!(fit.feasible(&fitted), "{fitted:?}");
+        }
+    }
+
     // One true planet and two estimated ones beside it: the data pull both to the true centre
     // (P18's concentric split, masses adding up to the true one), the fit stops short of
     // overlapping. Without the step barrier (overlap penalty alone) both end at the centre.
@@ -1360,7 +1389,11 @@ mod tests {
             let mut cut = Refinement::new(&fit, &start);
             let cuts = advance_interrupted(&fit, &mut cut, every);
             assert!(cuts >= 2, "every {every}: {cuts} cuts");
-            assert_eq!(cut.theta(&fit), whole.theta(&fit), "every {every}");
+            assert_eq!(
+                cut.theta(&fit, &start),
+                whole.theta(&fit, &start),
+                "every {every}"
+            );
             assert_eq!(cut.used, whole.used, "every {every}");
         }
     }
@@ -1409,11 +1442,14 @@ mod tests {
         assert!(!cut.finished() && cut.used == 8);
         // Planet 0 of the new order is the old planet 2, and so on.
         let order = [2, 0, 1];
-        let reordered: Vec<_> = order.iter().map(|&i| cut.theta(&early)[i]).collect();
+        let reordered: Vec<_> = order
+            .iter()
+            .map(|&i| cut.theta(&early, &start)[i])
+            .collect();
         cut.rows_changed(&all, &reordered, &order);
         all.advance(&mut cut, &Budget::UNLIMITED);
         assert!(cut.finished());
-        let (theta, expected) = (cut.theta(&all), whole.theta(&all));
+        let (theta, expected) = (cut.theta(&all, &reordered), whole.theta(&all, &start));
         for (j, &i) in order.iter().enumerate() {
             let moved = (theta[j][0] - expected[i][0]).hypot(theta[j][1] - expected[i][1]);
             assert!(

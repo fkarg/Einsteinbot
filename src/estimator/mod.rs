@@ -1053,7 +1053,7 @@ impl Estimator {
                     self.polish_work.evaluations += self.stats.evaluations() - first;
                     return None;
                 }
-                let theta = refinement.theta(&full);
+                let theta = refinement.theta(&full, &map);
                 // Not pre-empted once started: a finished evidence is published, never dropped.
                 let evidence = full.evidence(&theta, self.settings.threads);
                 // The next refit starts from this one (`resume_polish`).
@@ -1293,7 +1293,7 @@ fn resume_polish(
         return refinement;
     }
     // Planet `i` of the refinement is the refined planet `i` of its key's map.
-    let (kept, old) = (refinement.theta(full), &kept_key.map);
+    let (kept, old) = (refinement.theta(full, &kept_key.map), &kept_key.map);
     let mut taken = vec![false; old.len()];
     let order: Vec<Option<usize>> = key
         .map
