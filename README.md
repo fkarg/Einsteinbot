@@ -46,6 +46,10 @@ Skipping planets outside each raster row cut [residual field construction time](
 by 43% on seven recorded games on macOS and 53% on eight others on Jolly.
 This measures the raster step alone. Full estimator CPU time changed little.
 
+Skipping empty rows in the [distance transform](docs/experiment-guide.md#distance-transform)
+saved 14% of that step on macOS and 11% on Jolly across the same three
+synthetic worlds. The 40-world paced replay showed no clear total CPU gain.
+
 With [adaptive search and refit timing](docs/experiment-guide.md#measured-aim-pressure)
 (`cb06497` → `d32cf12`), one-core scoring rose from 40.7 to 43.4 kills/min on
 18 other paired layouts. On the same layouts at half a core, mean aim time

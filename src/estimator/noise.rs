@@ -249,18 +249,25 @@ pub(super) fn nearest_free(free: &[bool], nx: usize, ny: usize) -> Vec<u32> {
     const NONE: usize = usize::MAX;
     // Pass 1, along x: the nearest free column in the same row.
     let mut column = vec![NONE; nx * ny];
+    // Empty rows (including the world margins) contribute no parabolas.
+    let mut free_rows = Vec::with_capacity(ny);
     for j in 0..ny {
+        let cells = &free[j * nx..(j + 1) * nx];
+        if !cells.contains(&true) {
+            continue;
+        }
+        free_rows.push(j);
         let row = &mut column[j * nx..(j + 1) * nx];
         let mut last = NONE;
         for i in 0..nx {
-            if free[j * nx + i] {
+            if cells[i] {
                 last = i;
             }
             row[i] = last;
         }
         let mut next = NONE;
         for i in (0..nx).rev() {
-            if free[j * nx + i] {
+            if cells[i] {
                 next = i;
             }
             if next != NONE && (row[i] == NONE || next - i < i - row[i]) {
@@ -273,21 +280,18 @@ pub(super) fn nearest_free(free: &[bool], nx: usize, ny: usize) -> Vec<u32> {
     let mut hull: Vec<usize> = Vec::with_capacity(ny);
     let mut start: Vec<f64> = Vec::with_capacity(ny + 1);
     for i in 0..nx {
-        let g = |q: usize| -> Option<f64> {
-            let c = column[q * nx + i];
-            (c != NONE).then(|| (c as f64 - i as f64).powi(2))
-        };
+        let g = |q: usize| (column[q * nx + i] as f64 - i as f64).powi(2);
         hull.clear();
         start.clear();
-        for q in 0..ny {
-            let Some(fq) = g(q) else { continue };
+        for &q in &free_rows {
+            let fq = g(q);
             loop {
                 let Some(&r) = hull.last() else {
                     hull.push(q);
                     start.push(f64::NEG_INFINITY);
                     break;
                 };
-                let fr = g(r).expect("only free columns enter the hull");
+                let fr = g(r);
                 let s = ((fq + (q * q) as f64) - (fr + (r * r) as f64)) / (2.0 * (q - r) as f64);
                 if s <= *start.last().expect("one per hull entry") {
                     hull.pop();
@@ -1203,6 +1207,19 @@ mod tests {
         assert!(mask.free != TickMask::of(&shots[..1]).free);
         mask.cover(&shots[..1]);
         assert_eq!(mask.free, TickMask::of(&shots[..1]).free);
+    }
+
+    #[test]
+    fn nearest_free_preserves_coordinates_and_ties_across_empty_rows() {
+        let mut cells = [false; 15];
+        assert_eq!(nearest_free(&cells, 3, 5), [u32::MAX; 15]);
+        cells[3] = true;
+        cells[11] = true;
+        // The middle cell is tied. The earlier row wins, even across a gap.
+        assert_eq!(
+            nearest_free(&cells, 3, 5),
+            [3, 3, 3, 3, 3, 3, 3, 3, 11, 3, 11, 11, 11, 11, 11]
+        );
     }
 
     /// The distance transform gives the brute-force distance to the nearest admissible node.

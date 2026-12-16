@@ -77,6 +77,27 @@ workers respectively. All nine pairs matched on checkpoint accuracy and
 evaluation counts. One pass per build gives little evidence of spare CPU
 for a larger search. We did not measure live scoring here.
 
+### Distance transform
+
+The estimator finds the nearest possible planet centre by searching each row,
+then combining rows. A row with no possible centres cannot win at any point.
+Skipping those rows in both passes preserves the original grid coordinates
+and tie order.
+
+In an instrumented release build, alternating the old and new transforms on
+the same input preserved every nearest-node index. Across the 716 calls for
+synthetic seeds 7001–7003 (32 paths), total transform time fell from 187 to
+161 ms on arm64 macOS and 228 to 203 ms on Jolly. Reconstructing decisions
+in captures 79, 82 and 85 on macOS took 98 → 68 ms for 201 transforms.
+
+The effect on the whole estimator was small. Against `e3379be`, all nine
+settled replay pairs matched on accuracy and evaluation count. The standard
+40-world paced panel (two workers, 32 paths at 85 ms, two repeats per build)
+had a median paired change of −0.03 ms CPU per path (95% bootstrap interval
+−1.02 to +0.79). Median time to sustained half-flat error changed by −0.48 ms
+(−1.55 to +1.01). No layout moved by over 100 ms. Time-averaged explored
+RMSE relative to flat changed by +0.00031 (−0.00028 to +0.00080).
+
 ### CPU limits in live games
 
 The same three synthetic worlds took 17.60 CPU seconds to fit on Jolly
