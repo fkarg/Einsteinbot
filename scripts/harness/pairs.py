@@ -13,6 +13,10 @@ the affinity mask), so an arm's CPU use cannot slow its own opponents. The serve
 and spawns from the seed, so both games of a pair start each round on the same layout; play then
 diverges. A game is `--rounds` full rounds; then the bots are stopped (SIGINT first).
 
+The exact preset --opponents gravitoast,einstein,anchor splits --opponent-cores equally
+between ROOT/bin/gravitoast, ROOT/bin/NAME (from --opponent NAME), and ROOT/bin/anchor.
+Each binary needs a sibling NAME.rev. Gravitoast uses a 16-byte/s action budget.
+
 Writes OUT/pNNN-ARM/ (server.log, captures and logs, einstein.* for the focal bot, game.json)
 and OUT/load.jsonl (1-minute load average every 10 s).
 
@@ -33,6 +37,22 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+# The mixed field has a dedicated CPU block per opponent. Keep their order
+# fixed across arms, including when the focal seat is drawn at random.
+MIXED = ["gravitoast", "einstein", "anchor"]
+
+
+def mixed_field(cores, current):
+    if not cores or len(cores) % 3:
+        raise ValueError("the mixed field needs three equal nonempty opponent CPU blocks")
+    n = len(cores) // 3
+    return [
+        ("Gravitoast", "gravitoast", cores[:n]),
+        ("Bohr", current, cores[n:2 * n]),
+        ("Curie", "anchor", cores[2 * n:]),
+    ]
+
 
 ROOT = Path(os.environ.get("HARNESS_ROOT", "/tmp/einstein-harness"))
 SERVER_DIR = ROOT / "server"
@@ -127,17 +147,32 @@ def run_game(args, game_dir, arm, seed, port, display, cores, seat, http_base):
 
     # (name, argv, cwd, heavy): heavy bots are pinned, logged and stopped with SIGINT first.
     entrants = []
-    seen = {kind: 0 for kind in NAMES}
-    for kind in args.opponents:
-        name = NAMES[kind][seen[kind]]
-        seen[kind] += 1
-        if kind == "sample":
-            entrants.append((name, ["python3", "-I", str(ROOT / "bots" / "nwbot.py"), "127.0.0.1",
-                                    str(port), name, str(seed * 10 + len(entrants) + 1)], game_dir, False))
-        elif kind == "newton":
-            entrants.append((name, newton_bot(name, http_base + len(entrants)), NEWTON_BOT, True))
-        else:
-            entrants.append((name, einsteinbot(args.opponent, name, opponent_cores), game_dir, True))
+    if args.opponents == MIXED:
+        field = mixed_field(opponent_cores, args.opponent)
+        meta["references"] = {}
+        for name, build, cpus in field:
+            meta["references"][name] = {
+                "binary": build, "rev": (ROOT / "bin" / f"{build}.rev").read_text().strip(),
+                "cores": cpus,
+            }
+            if name == "Gravitoast":
+                argv = pin(cpus) + [str(ROOT / "bin" / build), "127.0.0.1", "--port", str(port),
+                                    "--name", name, "--action-byte-rate", "16"]
+            else:
+                argv = einsteinbot(build, name, cpus)
+            entrants.append((name, argv, game_dir, True))
+    else:
+        seen = {kind: 0 for kind in NAMES}
+        for kind in args.opponents:
+            name = NAMES[kind][seen[kind]]
+            seen[kind] += 1
+            if kind == "sample":
+                entrants.append((name, ["python3", "-I", str(ROOT / "bots" / "nwbot.py"), "127.0.0.1",
+                                        str(port), name, str(seed * 10 + len(entrants) + 1)], game_dir, False))
+            elif kind == "newton":
+                entrants.append((name, newton_bot(name, http_base + len(entrants)), NEWTON_BOT, True))
+            else:
+                entrants.append((name, einsteinbot(args.opponent, name, opponent_cores), game_dir, True))
     entrants.insert(seat, (FOCAL, einsteinbot(binary, FOCAL, focal_cores), game_dir, True))
     meta["entrants"] = [{"slot": k, "name": n, "argv": a} for k, (n, a, _, _) in enumerate(entrants)]
     infra, bots, heavy = [], [], []
@@ -250,7 +285,7 @@ def main():
     ap.add_argument("--concurrent", type=int, default=3, help="pairs played at the same time")
     ap.add_argument("--opponents", type=lambda t: t.split(","), default=["sample"] * 3,
                     help="three or five comma-separated opponents in join order: sample, newton, einstein "
-                         "(default sample,sample,sample)")
+                         "or gravitoast,einstein,anchor for three pinned references (default sample,sample,sample)")
     ap.add_argument("--opponent", default="old", help="binary under ROOT/bin for einstein opponents")
     ap.add_argument("--random-seat", action="store_true",
                     help="draw the focal slot per pair (default: slot 0)")
@@ -263,7 +298,7 @@ def main():
                     help="cores for the Einsteinbots, one block per game, e.g. 0-17")
     ap.add_argument("--focal-cores", type=int, default=3, help="cores of the focal bot per game")
     ap.add_argument("--opponent-cores", type=int, default=0,
-                    help="cores shared by the Einsteinbot and newton-bot opponents per game")
+                    help="opponent cores per game, shared except for the mixed preset")
     ap.add_argument("--seed-base", type=int, required=True,
                     help="pair p plays seed SEED_BASE + p; use fresh seeds for a confirmatory batch")
     ap.add_argument("--base-port", type=int, default=3700)
@@ -282,9 +317,16 @@ def main():
         if a not in args.env or not key:
             sys.exit(f"bad --arm-env {spec}")
         args.env[a][key] = value
-    if len(args.opponents) not in (3, 5) or not set(args.opponents) <= set(NAMES):
+    if args.opponents == MIXED:
+        if args.focal_cores <= 0 or len(set(args.cores)) != len(args.cores):
+            ap.error("the mixed field needs a positive focal CPU count and distinct cores")
+        try:
+            mixed_field(range(args.opponent_cores), args.opponent)
+        except ValueError as error:
+            ap.error(str(error))
+    elif len(args.opponents) not in (3, 5) or not set(args.opponents) <= set(NAMES):
         sys.exit(f"--opponents needs three or five from {sorted(NAMES)}")
-    if any(args.opponents.count(kind) > len(names) for kind, names in NAMES.items()):
+    elif any(args.opponents.count(kind) > len(names) for kind, names in NAMES.items()):
         sys.exit("--opponents supports up to three opponents of each kind")
     if 2 * args.concurrent * (args.focal_cores + args.opponent_cores) > len(args.cores):
         sys.exit("not enough --cores for --concurrent pairs")
