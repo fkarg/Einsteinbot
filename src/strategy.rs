@@ -127,7 +127,7 @@ impl MapBelief {
     }
 
     pub fn set_fog(&mut self, fog: crate::estimator::Fog, paths_fitted: usize) {
-        self.fog_model = Some(fog.model);
+        self.fog_model = Some(fog.model.clone());
         self.paths_fitted = Some(paths_fitted);
         self.fog = Some(std::sync::Arc::new(fog));
     }

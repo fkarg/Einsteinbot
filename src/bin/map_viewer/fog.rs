@@ -98,7 +98,7 @@ pub fn decision_fog(
     let fog = unseen_fog(&planets_of(belief), &observations, model);
     let summary = fog.summary();
     let info = json!({
-        "model": model,
+        "model": fog.model,
         "model_source": model_source,
         "paths_fitted": fitted,
         "paths_fitted_source": fitted_source,
@@ -278,9 +278,11 @@ pub fn fog_path_request(
         beliefs.iter().take_while(|b| b.0 <= k).last().map_or(
             (
                 Vec::new(),
-                beliefs.first().map_or(FogModel::DEFAULT, |b| b.2),
+                beliefs
+                    .first()
+                    .map_or(FogModel::DEFAULT, |b| b.2.before_paths()),
             ),
-            |b| (b.1.clone(), b.2),
+            |b| (b.1.clone(), b.2.clone()),
         )
     };
     let observations: Vec<ShotObservation> = paths.iter().map(|(_, o)| o.clone()).collect();
@@ -356,6 +358,12 @@ mod tests {
         assert_eq!(
             fog_model(&recorded["map_belief"]),
             (FogModel::known(24), "recorded")
+        );
+        let mut with_spawns = recorded.clone();
+        with_spawns["map_belief"]["fog_model"]["spawns"] = json!([[100.0, 250.0]]);
+        assert_eq!(
+            fog_model(&with_spawns["map_belief"]).0.spawns,
+            [[100., 250.]]
         );
         // Before P26: the paths finished before the decision minus the recorded lag.
         let old = json!({"map_belief": {"planets": [], "residual_model": {"total_planets": 22}}});

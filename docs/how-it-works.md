@@ -70,6 +70,13 @@ into a miss. The inspector shows fit uncertainty and unseen-planet risk
 separately. The live estimator publishes one best map, and its fog and local
 fit uncertainty leave some alternative maps unexplored. [Inspect a recorded decision](map-inspector.md#inspection) · [Residual correction](estimator-and-targeting.md#6-aiming-on-an-imperfect-map)
 
+A player spawn also tells us where a planet cannot fit. When a distinct path
+finishes, the estimator remembers the current player positions for this map.
+The fog layer excludes centres too close to a spawn and allows only smaller
+planets nearby. That changes the estimated pull of unseen planets while
+leaving the fitted field and the estimated planet count alone.
+[Spawn evidence and replay results](experiment-guide.md#spawn-positions-as-map-evidence)
+
 ## Search ahead and check before firing
 
 The bot proposes angles and integer launch speeds. Faster shots cost more

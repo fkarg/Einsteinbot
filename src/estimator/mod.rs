@@ -80,6 +80,8 @@ pub const DEFAULT_SLICE_CEILING: Duration = Duration::from_millis(250);
 pub const DEFAULT_SLICES_PER_PATH: usize = 6;
 /// Evaluations of the full-row refit of the published map.
 const POLISH_EVALUATIONS: u64 = 600;
+/// Default player radius with slack for f32 position rounding.
+const SPAWN_CLEARANCE: f64 = 4.0 - 0.001;
 /// Allow for the fitted radius approaching its lower bound asymptotically.
 const SUSPECT_RADIUS: f64 = fit::RADIUS_RANGE.0 + 0.001;
 /// When the live queue drains, a due refit gets priority over discovery after this
@@ -211,6 +213,14 @@ fn observation_hash(observation: &ShotObservation) -> u64 {
     state.finish()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnRemoval {
+    Off,
+    Clearance,
+    ClearanceAndPotential,
+}
+
 /// Limits and switches of an estimator. Loadable from JSON (`devtool eval --config`): missing keys
 /// take the defaults, unknown keys are errors; `threads` and `ceilings` are not configurable there.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -245,8 +255,10 @@ pub struct Settings {
     /// Extra interruptible search slices after the normal budget and polish,
     /// only during quiet periods with unexplained contacts or a contradicted disk.
     pub recovery_slices: usize,
-    /// Allow a quiet slice to test a planet contradicted by observed paths.
+    /// Allow a quiet slice to test a planet contradicted by paths or spawns.
     pub targeted_removal: bool,
+    /// Additional evidence allowed to nominate a disk for guarded recovery.
+    pub spawn_removal: SpawnRemoval,
     /// Threads of the live search; the audit uses half of them.
     #[serde(skip)]
     pub threads: usize,
@@ -272,6 +284,7 @@ impl Default for Settings {
             slices_per_path: DEFAULT_SLICES_PER_PATH,
             recovery_slices: 24,
             targeted_removal: true,
+            spawn_removal: SpawnRemoval::Off,
             threads: cores(),
             audit_enabled: false,
             ceilings: PartCeilings::default(),
@@ -309,6 +322,7 @@ impl Settings {
 
 pub struct Estimator {
     players: BTreeMap<u32, Point>,
+    spawns: Vec<[f32; 2]>,
     /// Every path of the map epoch. Their noise is whatever the last polish set; every user sets
     /// the noise it needs (`noise::apply`, `with_noise`).
     shots: Vec<Shot>,
@@ -445,6 +459,7 @@ impl Default for Estimator {
     fn default() -> Self {
         Self {
             players: BTreeMap::new(),
+            spawns: Vec::new(),
             shots: Vec::new(),
             shots_by_hash: HashMap::new(),
             impact_contacts: Default::default(),
@@ -532,6 +547,14 @@ impl Estimator {
                     indices.push(self.shots.len());
                     let players = self.players.values().cloned().collect::<Vec<_>>();
                     let started = Instant::now();
+                    // New positions can precede the next map disclosure. Only
+                    // confirm the roster when a distinct path finishes in this epoch.
+                    for p in &players {
+                        let q = [p.x, p.y];
+                        if p.x.is_finite() && p.y.is_finite() && !self.spawns.contains(&q) {
+                            self.spawns.push(q);
+                        }
+                    }
                     let contact = contacts::classify(&obs.points, &players, world);
                     self.pending_timings
                         .push((Part::Contacts, started.elapsed()));
@@ -706,28 +729,80 @@ impl Estimator {
     /// Surviving samples deep inside a minimum-radius disk contradict it.
     /// A chord can cut a corner and the last sample may be a collision.
     fn contradicted_planet(&self, theta: &[[f64; 3]]) -> Option<usize> {
-        theta.iter().position(|p| {
-            p[2] <= SUSPECT_RADIUS
-                && self.shots.iter().rev().any(|shot| {
-                    if shot
-                        .path
-                        .as_ref()
-                        .is_some_and(|path| !path.may_cross_planet(*p))
-                    {
-                        return false;
-                    }
-                    let points = window::without_duplicate_launch(&shot.obs.points);
-                    points
-                        .iter()
-                        .skip(1)
-                        .take(points.len().saturating_sub(2))
-                        .any(|q| {
-                            let dx = f64::from(q.x) - p[0];
-                            let dy = f64::from(q.y) - p[1];
-                            dx * dx + dy * dy < 100.0
-                        })
-                })
-        })
+        theta
+            .iter()
+            .position(|p| {
+                p[2] <= SUSPECT_RADIUS
+                    && self.shots.iter().rev().any(|shot| {
+                        if shot
+                            .path
+                            .as_ref()
+                            .is_some_and(|path| !path.may_cross_planet(*p))
+                        {
+                            return false;
+                        }
+                        let points = window::without_duplicate_launch(&shot.obs.points);
+                        points
+                            .iter()
+                            .skip(1)
+                            .take(points.len().saturating_sub(2))
+                            .any(|q| {
+                                let dx = f64::from(q.x) - p[0];
+                                let dy = f64::from(q.y) - p[1];
+                                dx * dx + dy * dy < 100.0
+                            })
+                    })
+            })
+            .or_else(|| self.spawn_suspect(theta))
+    }
+
+    // All accepted spawns share a potential interval of width 40. Missing mass
+    // can also break this bound, so only nominate a suspect for the same
+    // trajectory refit as a crossing. Never delete on potential alone.
+    fn spawn_suspect(&self, theta: &[[f64; 3]]) -> Option<usize> {
+        if self.settings.spawn_removal == SpawnRemoval::Off || self.spawns.is_empty() {
+            return None;
+        }
+        let distance =
+            |p: &[f64; 3], q: &[f32; 2]| (p[0] - f64::from(q[0])).hypot(p[1] - f64::from(q[1]));
+        let suspects = theta
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[2] <= SUSPECT_RADIUS);
+        for (i, p) in suspects.clone() {
+            if self
+                .spawns
+                .iter()
+                .any(|q| distance(p, q) < p[2] + SPAWN_CLEARANCE)
+            {
+                return Some(i);
+            }
+        }
+        if self.settings.spawn_removal != SpawnRemoval::ClearanceAndPotential {
+            return None;
+        }
+        let contribution =
+            |p: &[f64; 3], q: &[f32; 2]| fit::planet_at(*p).mass / distance(p, q).max(1e-6);
+        let potentials: Vec<f64> = self
+            .spawns
+            .iter()
+            .map(|q| theta.iter().map(|p| contribution(p, q)).sum())
+            .collect();
+        let fits = |omit: Option<&[f64; 3]>| {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (q, u) in self.spawns.iter().zip(&potentials) {
+                let v = u - omit.map_or(0., |p| contribution(p, q));
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            hi - lo <= 40.001
+        };
+        if fits(None) {
+            return None;
+        }
+        let mut restoring = suspects.filter(|(_, p)| fits(Some(p)));
+        let (i, _) = restoring.next()?;
+        restoring.next().is_none().then_some(i)
     }
 
     /// One unit of background work: adopt a finished audit, else one search slice, else the exact

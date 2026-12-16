@@ -60,6 +60,12 @@ With [adaptive search and refit timing](docs/experiment-guide.md#measured-aim-pr
 18 other paired layouts. On the same layouts at half a core, mean aim time
 fell from 333 to 280 ms. The half-core scoring difference was inconclusive.
 
+Using [player spawns](docs/experiment-guide.md#spawn-positions-as-map-evidence)
+in the uncertainty map reduced mean squared error for unseen pull at those
+locations by 12.2% on 65 historical layouts and 12.1% on eight separate
+Jolly layouts. The comparison used the fog calculation from `b0c71c7` as
+baseline. Whole-map error changed by less than 0.1%.
+
 ## Where to go next
 
 - [Run the bot or replay a capture](docs/usage.md) for setup, options, recording, and offline tools.

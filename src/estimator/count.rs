@@ -562,6 +562,7 @@ impl super::Estimator {
                 prior: learner.learned.prior,
                 lower: learner.learned.floor,
                 upper: learner.upper,
+                spawns: Vec::new(),
             },
             (None, Some(count)) => FogModel::known(count),
             (None, None) => FogModel::DEFAULT,

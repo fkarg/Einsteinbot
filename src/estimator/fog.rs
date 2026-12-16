@@ -9,7 +9,9 @@
 //! tick `d` and a planet's surface (mean radius 30), centre 38 and scale 8 units. It was fitted on
 //! recorded maps (the fraction of true planets missing from the bot's map by that gap, capture 58,
 //! similar on 60/67/69; truth only scored it) and so includes the estimator's own search lag, not
-//! only where paths went. One unseen planet's centre is distributed as `pi(u) = P_miss(u) / sum`.
+//! only where paths went. For each centre multiply this weight by the fraction of radii that
+//! clear all confirmed spawns by the default player radius, then normalize to obtain `pi(u)`.
+//! The count keeps its path-only calibration. The pull uses the surviving radius interval.
 //!
 //! The number of unseen planets comes from the count posterior (`count::CountPosterior`) with the
 //! map's miss fraction `f = sum P_miss / centres`: with a known count it is `N - K` exactly, with
@@ -20,8 +22,8 @@
 //!   `= 1 - E[(1 - pi(disk))^(N - K)]` (the posterior's generating function), and
 //! - `pull_at(p)` = the root mean square of their acceleration at `p` (Campbell's second moment):
 //!   `sqrt(E[N - K] sum_u pi(u) E[m^2; r < |u - p|] / |u - p|^4)` with the radius uniform on
-//!   20-40 and mass `r^3 / 10` (the generator's), over centres within `PULL_RADIUS` (the far rest
-//!   adds a few percent).
+//!   20-40 conditioned on spawn clearance and mass `r^3 / 10` (the generator's), over centres
+//!   within `PULL_RADIUS` (the far rest adds a few percent).
 //!
 //! The location entropy is `E[N - K] H(pi)` bits (relative to the 10-unit raster); a path's
 //! information is its drop, split into the part from a planet found (`E[N - K]` falling) and the
@@ -66,7 +68,7 @@ pub fn miss_probability(distance: f64) -> f64 {
 
 /// What the fog of a belief was built with, recorded with the belief (`fog_model`) so that a
 /// recorded decision rebuilds the same fog from its planets and the paths it had fitted.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FogModel {
     /// Prior on the total count (`sd` 0: known).
     pub prior: CountPrior,
@@ -74,6 +76,9 @@ pub struct FogModel {
     /// signal lowers `upper`; dynamic count only).
     pub lower: usize,
     pub upper: usize,
+    /// Distinct roster positions confirmed by finished paths in this epoch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawns: Vec<[f32; 2]>,
 }
 
 impl FogModel {
@@ -82,13 +87,25 @@ impl FogModel {
         prior: CountPrior::DEFAULT,
         lower: 1,
         upper: COUNT_MAX,
+        spawns: Vec::new(),
     };
+
+    /// Retain the count assumptions without leaking a later roster into the opening.
+    pub fn before_paths(&self) -> Self {
+        Self {
+            prior: self.prior,
+            lower: self.lower,
+            upper: self.upper,
+            spawns: Vec::new(),
+        }
+    }
 
     pub fn known(count: usize) -> Self {
         Self {
             prior: CountPrior::known(count),
             lower: 1,
             upper: COUNT_MAX,
+            spawns: Vec::new(),
         }
     }
 }
@@ -107,6 +124,7 @@ pub struct Fog {
     columns: usize,
     rows: usize,
     probability: Vec<f64>,
+    radius_limit: Vec<f64>,
 }
 
 /// Cheap description of a fog for status and capture diagnostics (`map_belief.fog`).
@@ -126,21 +144,34 @@ impl Fog {
     pub(super) fn build(planets: &[Planet], coverage: &mut Coverage, model: FogModel) -> Self {
         let (centres, columns) = coverage.centre_distances();
         let origin = centres.first().map_or([0.0, 0.0], |c| c.0);
-        // Centres overlapping a found planet, stamped disk by disk on the centre rectangle.
-        let mut free = vec![true; centres.len()];
+        // Zero marks a found planet's exclusion disk. A limit of 20 leaves no
+        // radius mass either, but still counts toward the path-only miss fraction.
+        let mut radius_limit = vec![40.0_f64; centres.len()];
         let rows = if columns == 0 {
             0
         } else {
             centres.len() / columns
         };
-        for p in planets {
-            let reach = p.radius + CLEARANCE;
+        // Stamp small neighbourhoods only. Found planets block entire
+        // centres as before. Spawns can also exclude just the larger radii.
+        let disks = planets
+            .iter()
+            .map(|p| (p.x, p.y, p.radius + CLEARANCE, false));
+        let spawns = model.spawns.iter().map(|&[x, y]| {
+            (
+                f64::from(x),
+                f64::from(y),
+                40. + super::SPAWN_CLEARANCE,
+                true,
+            )
+        });
+        for (x, y, reach, spawn) in disks.chain(spawns) {
             let span = |c: f64, o: f64, n: usize| {
                 let lo = ((c - reach - o) / SPACING).ceil().max(0.0) as usize;
                 let hi = ((c + reach - o) / SPACING).floor().min(n as f64 - 1.0);
                 (lo, if hi < 0.0 { None } else { Some(hi as usize) })
             };
-            let ((i0, i1), (j0, j1)) = (span(p.x, origin[0], columns), span(p.y, origin[1], rows));
+            let ((i0, i1), (j0, j1)) = (span(x, origin[0], columns), span(y, origin[1], rows));
             let (Some(i1), Some(j1)) = (i1, j1) else {
                 continue;
             };
@@ -148,16 +179,28 @@ impl Fog {
                 for i in i0..=i1 {
                     let k = j * columns + i;
                     let u = centres[k].0;
-                    if (p.x - u[0]).hypot(p.y - u[1]) <= reach {
-                        free[k] = false;
+                    let d = (x - u[0]).hypot(y - u[1]);
+                    if d <= reach {
+                        let limit = if spawn {
+                            (d - super::SPAWN_CLEARANCE).max(20.)
+                        } else {
+                            0.
+                        };
+                        radius_limit[k] = radius_limit[k].min(limit);
                     }
                 }
             }
         }
         let mut weight: Vec<f64> = centres
             .iter()
-            .zip(&free)
-            .map(|(&(_, d), &free)| if free { miss_probability(d) } else { 0.0 })
+            .zip(&radius_limit)
+            .map(|(&(_, d), &limit)| {
+                if limit != 0. {
+                    miss_probability(d)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let total: f64 = weight.iter().sum();
         let miss_fraction = if centres.is_empty() {
@@ -172,10 +215,15 @@ impl Fog {
             model.lower,
             model.upper,
         );
-        if total <= 0.0 {
+        // Keep the path-calibrated count. Condition only the location
+        // distribution on the fraction of the uniform radius prior left.
+        for (w, &limit) in weight.iter_mut().zip(&radius_limit) {
+            *w *= radius_fraction(limit);
+        }
+        if !weight.iter().any(|&w| w > 0.) {
             // Nowhere a planet could still hide: if the count still needs one (a count-limit
             // floor), it could be at any free centre.
-            weight = free.iter().map(|&f| if f { 1.0 } else { 0.0 }).collect();
+            weight = radius_limit.iter().copied().map(radius_fraction).collect();
         }
         let sum: f64 = weight.iter().sum();
         let probability: Vec<f64> = weight
@@ -194,12 +242,9 @@ impl Fog {
             location_bits,
             origin,
             columns,
-            rows: if columns == 0 {
-                0
-            } else {
-                probability.len() / columns
-            },
+            rows,
             probability,
+            radius_limit,
         }
     }
 
@@ -224,7 +269,7 @@ impl Fog {
     }
 
     /// Visit the raster nodes within `radius` of `p` with their probability and squared distance.
-    fn around(&self, p: Vec2, radius: f64, mut visit: impl FnMut(f64, f64)) {
+    fn around(&self, p: Vec2, radius: f64, mut visit: impl FnMut(f64, f64, f64)) {
         if self.columns == 0 {
             return;
         }
@@ -249,7 +294,7 @@ impl Fog {
                 let dx = self.origin[0] + i as f64 * SPACING - p.x;
                 let d2 = dx * dx + dy * dy;
                 if d2 <= r2 {
-                    visit(q, d2);
+                    visit(q, d2, self.radius_limit[j * self.columns + i]);
                 }
             }
         }
@@ -258,21 +303,26 @@ impl Fog {
     /// Probability that an unseen planet's centre lies within `RISK_RADIUS` of `p`.
     pub fn risk_at(&self, p: Vec2) -> f64 {
         let mut disk = 0.0;
-        self.around(p, RISK_RADIUS, |q, _| disk += q);
+        self.around(p, RISK_RADIUS, |q, _, _| disk += q);
         (1.0 - self.posterior.generating((1.0 - disk).max(0.0))).clamp(0.0, 1.0)
     }
 
     /// Root mean square acceleration of the unseen planets at `p` (acceleration units).
     pub fn pull_at(&self, p: Vec2) -> f64 {
         let mut second = 0.0;
-        self.around(p, PULL_RADIUS, |q, d2| {
-            let m2 = mass_square_below(d2.sqrt());
+        self.around(p, PULL_RADIUS, |q, d2, limit| {
+            // q already includes the surviving fraction. Use the conditional moment.
+            let m2 = mass_square_below(d2.sqrt().min(limit)) / radius_fraction(limit);
             if m2 > 0.0 {
                 second += q * m2 / (d2 * d2);
             }
         });
         (self.expected_unseen() * second).sqrt()
     }
+}
+
+fn radius_fraction(limit: f64) -> f64 {
+    (limit - 20.).max(0.) / 20.
 }
 
 /// `E[m^2; r < d]` for a planet radius `r` uniform on 20-40 and mass `r^3 / 10`: a planet whose
@@ -292,7 +342,8 @@ impl super::Estimator {
         for shot in &self.shots[self.fog_coverage.covered()..self.searched] {
             self.fog_coverage.add_points(&shot.obs.points);
         }
-        let model = self.fog_model();
+        let mut model = self.fog_model();
+        model.spawns.clone_from(&self.spawns);
         Fog::build(planets, &mut self.fog_coverage, model)
     }
 }
@@ -349,8 +400,13 @@ pub fn timeline(
     let mut coverage = Coverage::new(WorldParameters::default());
     let belief_at = |k: usize| {
         beliefs.iter().take_while(|b| b.0 <= k).last().map_or(
-            (&[][..], beliefs.first().map_or(FogModel::DEFAULT, |b| b.2)),
-            |b| (b.1.as_slice(), b.2),
+            (
+                &[][..],
+                beliefs
+                    .first()
+                    .map_or(FogModel::DEFAULT, |b| b.2.before_paths()),
+            ),
+            |b| (b.1.as_slice(), b.2.clone()),
         )
     };
     let (planets, model) = belief_at(0);
@@ -472,6 +528,35 @@ mod tests {
     }
 
     #[test]
+    fn spawn_clearance_restricts_location_and_mass_without_changing_count() {
+        let baseline = fog(&[], &[], FogModel::DEFAULT);
+        let mut model = FogModel::DEFAULT;
+        model.spawns.push([500., 500.]);
+        let conditioned = fog(&[], &[], model.clone());
+        assert_eq!(baseline.expected_unseen(), conditioned.expected_unseen());
+        let p = Vec2::new(500., 500.);
+        assert!(conditioned.risk_at(p) < baseline.risk_at(p));
+        assert!(conditioned.pull_at(p) < baseline.pull_at(p));
+        let mut blocked = 0.;
+        conditioned.around(p, 23., |q, _, _| blocked += q);
+        assert_eq!(blocked, 0.);
+        let (start, _) = timeline(&[line(900.)], &[(1, vec![], model)]);
+        assert_eq!(start, baseline.summary());
+    }
+
+    #[test]
+    fn partial_clearance_conditions_mass_once() {
+        let mut f = fog(&[], &[], FogModel::known(1));
+        // A single centre with surviving radii uniform on 20..30.
+        f.probability.fill(0.);
+        f.probability[0] = 1.;
+        f.radius_limit[0] = 30.;
+        let p = Vec2::new(f.origin[0] + 50., f.origin[1]);
+        let second = (30_f64.powi(7) - 20_f64.powi(7)) / (7. * 100. * 10.);
+        assert!((f.pull_at(p) - second.sqrt() / 50_f64.powi(2)).abs() < 1e-12);
+    }
+
+    #[test]
     fn the_fog_model_round_trips_and_rebuilds_the_same_fog() {
         let model = FogModel {
             prior: CountPrior {
@@ -480,8 +565,9 @@ mod tests {
             },
             lower: 3,
             upper: 30,
+            spawns: vec![[1500., 900.]],
         };
-        let json = serde_json::to_value(model).unwrap();
+        let json = serde_json::to_value(&model).unwrap();
         let back: FogModel = serde_json::from_value(json).unwrap();
         assert_eq!(back, model);
         let paths = [line(400.0)];
@@ -504,6 +590,11 @@ mod tests {
             ..super::super::Settings::default()
         });
         let events = [
+            crate::protocol::ServerEvent::PlayerPosition {
+                player_id: 1,
+                x: 1500.,
+                y: 900.,
+            },
             shot_in(&truth, (100.0, 300.0), 0.0, 6.0),
             shot_in(&truth, (100.0, 800.0), 0.0, 6.0),
         ];
@@ -511,7 +602,10 @@ mod tests {
             .observe_batch(&events, &AtomicBool::new(false))
             .unwrap();
         assert_eq!(belief.paths_fitted, Some(2));
-        assert_eq!(belief.fog_model, Some(FogModel::known(5)));
+        assert_eq!(
+            belief.diagnostic_json()["fog_model"]["spawns"],
+            serde_json::json!([[1500.0, 900.0]])
+        );
         let p = Vec2::new(1500.0, 900.0);
         let live = belief.unseen_risk_at(p).unwrap();
         // The recorded belief rebuilds the same fog from its planets and the fitted paths.

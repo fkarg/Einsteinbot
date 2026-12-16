@@ -1313,3 +1313,50 @@ fn keep_a_contradicted_planet_when_a_refit_explains_the_paths() {
     assert_eq!(est.search.theta, theta);
     assert!(!est.removal_due());
 }
+
+#[test]
+fn spawn_evidence_requires_a_distinct_path_in_the_same_epoch() {
+    let mut est = Estimator::default();
+    let stop = AtomicBool::new(false);
+    est.observe_batch(
+        &[
+            position(1, 100., 200.),
+            position(2, 100., 200.),
+            good_shot(),
+            position(1, 500., 600.),
+            good_shot(),
+        ],
+        &stop,
+    );
+    assert_eq!(est.spawns, [[100., 200.]]);
+    est.reset();
+    assert!(est.spawns.is_empty());
+    est.observe_batch(&[position(2, 500., 600.), good_shot()], &stop);
+    assert_eq!(est.spawns, [[500., 600.]]);
+}
+
+#[test]
+fn spawn_contradiction_can_nominate_a_disk_without_crossing_it() {
+    let mut est = Estimator::default();
+    est.spawns = vec![[100., 100.], [1100., 100.]];
+    let mut theta = [[125., 100., 20.], [190., 100., 30.]];
+    est.settings.spawn_removal = SpawnRemoval::Clearance;
+    assert_eq!(est.contradicted_planet(&theta), None);
+    est.settings.spawn_removal = SpawnRemoval::ClearanceAndPotential;
+    // Both minimum-size disks could explain the excess, so neither is singled out.
+    assert_eq!(
+        est.contradicted_planet(&[[125., 100., 20.], [75., 100., 20.]]),
+        None
+    );
+    assert_eq!(est.contradicted_planet(&theta), Some(0));
+    theta[0][0] = 500.;
+    assert_eq!(est.contradicted_planet(&theta), None);
+    theta[0][0] = 123.;
+    est.spawns.truncate(1);
+    est.settings.spawn_removal = SpawnRemoval::Off;
+    assert_eq!(est.contradicted_planet(&theta), None);
+    est.settings.spawn_removal = SpawnRemoval::Clearance;
+    assert_eq!(est.contradicted_planet(&theta), Some(0));
+    theta[0][2] = 25.;
+    assert_eq!(est.contradicted_planet(&theta), None);
+}

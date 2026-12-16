@@ -755,8 +755,7 @@ All 6,470 distinct within-map positions before the last projectile finish
 on 65 disclosed layouts satisfied this test (maximum spread 39.9843,
 minimum clearance beyond planet radius plus 4 was 0.779). Including the
 capture tail broke the test on 28 layouts. Positions can arrive before
-the following map disclosure. Associate them with the correct epoch
-before using this as live evidence.
+the following map disclosure.
 
 On 186 all 193 flagged snapshots exceeded the band using only positions
 available before the decision. Static removal restored it in every case,
@@ -765,6 +764,58 @@ paths, the spread over 124 positions fell from 66.45 to 39.10. On 70 and
 97 both alternatives exceeded the band, and on 78 both passed. Missing
 mass can distort these differences. This is a useful diagnostic on a
 nearly complete map, with one discriminating layout so far.
+
+The estimator now confirms the active roster only when accepting a
+distinct finished path. This retained all 6,470 positions and excluded
+the rollover burst. The fog calculation assumes the server's default
+four-unit player radius with 0.001 units of rounding slack. For each
+possible centre it keeps only radii that clear all confirmed spawns.
+It weights that centre by the surviving fraction of the uniform 20–40
+radius range and conditions the mass moment on the same range. The count
+model still uses path coverage. Old recordings without `fog_model.spawns`
+retain their original fog.
+
+**Paired replay.** We compared the release fog calculation at `b0c71c7`
+with the spawn constraint on Caeli, holding fitted planets and paths fixed.
+We sampled the first available decision in path-count bands starting at
+8, 16, 32, 64, 128, 256 and 512, excluding the separate removal trials.
+Older captures with no fitted count use the available path prefix.
+We scored missing planets (no fitted centre within 10 units) against
+disclosure or referee truth. Each layout gets equal weight after averaging
+positions within snapshots, snapshots within games and games per layout.
+
+| Sample | Mean squared error of estimated RMS pull vs missing field magnitude at spawns | Layouts improved | Brier score for a missing centre within 100 units |
+| --- | --- | --- | --- |
+| 358 historical snapshots, 65 layouts | 0.01948 → 0.01710 | 61/65 | 0.04252 → 0.04212 |
+| 110 Jolly snapshots, 16 games on seeds 512201–08 | 0.01205 → 0.01059 | 8/8 | 0.01115 → 0.01080 |
+
+Historical pull error differences averaged −0.00238 (median −0.00151,
+SD 0.00279, worst +0.00020). On Jolly the mean was −0.00146 (median
+−0.00126, SD 0.00085). On a 50-unit grid outside true and fitted disks
+plus two units the historical change was small, 0.11887 → 0.11880.
+These are local magnitude scores, not tests of interval calibration.
+Median fog construction with prepared coverage rose from 97 to 106 µs
+(median of seven builds per snapshot). The serialized model grew by
+about 294 bytes on average. No targeting or kills/min effect was measured.
+
+**Guarded removal.** In `devtool schedule --config`, set
+`estimator.spawn_removal` to `clearance` or `clearance_and_potential`
+to try additional suspects after the ordinary path check. The default
+`off` retains path-only removal. Both trials require a minimum-radius
+planet and the existing paired trajectory refit. The potential arm
+requires that omitting exactly one eligible suspect restores the band.
+
+Of 12,070 sampled historical decisions, 44 offered an additional trial
+on three layouts. On 186 the one-thread release refit reduced explored
+field RMSE relative to flat on all 38 snapshots (median 0.194 → 0.00054).
+Mean per-path position RMSE over the next up to 20 paths improved on 28.
+Clearance alone caught nine, with five improving on later paths.
+On 61 one repeated fit slightly improved the field but raised later
+position error from 162 to 837. On 55 the trial failed with default
+noise because the recording lacked noise parameters. No additional
+proposal passed the guard in the 16 Jolly games. These offline tests
+restore published maps as search inputs. Adjacent windows overlap and
+live scheduling may never reach the same trial.
 
 ### Learned BEST experiment and independent replays
 
