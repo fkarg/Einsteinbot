@@ -902,6 +902,105 @@ additional interleaved passes. No consistent CPU difference emerged.
 Evaluation counts in `devtool eval` now include unfinished work since
 the last publication. Live defaults are unchanged.
 
+### How many candidates should get a joint fit?
+
+We replayed 24 distinct layouts twice per arm on Jolly, using a release
+build based on `f88c145`, two physical cores per replay, eight concurrent
+replays and a path every 45 ms. We rotated arm order across layouts and
+repeats. The panel combined captures 55, 61, 70, 78, 97, 186, 187, 185,
+59, 60, 68, 76, 84, 90, 93 and 96 with the eight recovery games from
+seeds 512201–08. The primary comparison was explored gravity RMSE
+divided by flat-field RMSE at 160 paths. Lower is better. Each row
+scores the map available before the next arrival on the same prefix
+for every arm. Coverage grows between rows, so an increase need not
+mean that the estimator forgot an area it already knew.
+
+| Paths | Three candidates | Adaptive | One candidate |
+| ---: | ---: | ---: | ---: |
+| 8 | .316 | .322 | .318 |
+| 12 | .271 | .271 | .266 |
+| 13 | .282 | .282 | .278 |
+| 32 (diagnostic) | .389 | .313 | .243 |
+| 64 | .406 | .270 | .165 |
+| 112 | .467 | .380 | .175 |
+| 160 | .491 | .349 | .194 |
+
+One candidate beat three on every layout at both 64 and 112 paths.
+At 160 paths it won on 23 layouts and lost on one (ties within .005).
+The paired mean change was −.297 (95% nested
+bootstrap interval −.380 to −.195), median −.318 (−.413 to −.247),
+layout SD .204, Wilcoxon p=.00017. On seed 512202 the two runs scored
+1.491 and .178 against .485 and .375. Even the better average policy
+can miss badly. Mean counts of true centres localized within two units
+rose from 13.83 to 20.23, but spurious centres over 15 units from truth
+also rose from .10 to .31. Whole-field error fell from .638 to .464
+and unexplored error from .744 to .597.
+
+Adaptive improved 20 layouts, tied one and lost three. Its paired mean
+change was −.142 (−.201 to −.081), median −.122 (−.245 to −.038),
+Wilcoxon p=.00042. On seed 512206 one run reached 3.844 at 112 paths.
+Across 48 replays it deferred alternatives 372 times after the opening,
+widened 14 times on a later slice and fell back 24 times after weak
+evidence. Backups won eight comparisons. Events are counted when they
+occur, so a shortlist started at path 12 can generate a later fallback.
+
+**Where the time went.** With three, adaptive and one candidate,
+respectively, mean reopened fits were 101, 53 and 19 per replay.
+Comparing three to one, joint birth work fell from 3.22 to .71 s,
+death trials rose from .22 to 1.63 s and polish from 1.36 to 2.04 s.
+CPU per path only fell from 67.7 to 65.8 ms. Mean per-run p90 publication
+lag rose from 47 to 101 ms (74 adaptive). These totals include arrival
+161. On Caeli, one pass over the first eight captures at 85 ms with three
+workers in the dev build gave .096, .028 and .0014 at 160, with p90
+lag around 73–74 ms in all arms. Several conditions changed together.
+
+**Without interruptions.** On Caeli we also gave every path its full
+search budget on seeds 512201–08, with three workers and no wall-clock
+cuts. At 160 paths seven layouts tied within .005. On 512205 the ratio
+fell from 3.407 to .501. At 64 paths one layout instead lost .141.
+Mean CPU fell from 70.9 to 61.6 s per replay. The median paired change
+in median path prediction RMSE was +.046. This suggests that avoiding
+interrupted fits accounts for much of the consistent paced gain.
+
+**Earlier contradictions and guided births.** A separate single pass
+over the same 24 layouts on Jolly held the shortlist at one. Immediate
+checks with paths alone or with spawn clearance ran 427 and 381 times.
+Each arm attempted one removal and accepted none. The intersection,
+both-screen and potential arms accepted 29, 28 and 30 trajectory seeds
+respectively. Mean errors at 160 were .123 for control, .163 and .275
+for early checks and .161, .187 and .169 for guided starts. Guided
+median differences were all below .0001 in magnitude. Even the control
+moved appreciably between panels. Timing and occasional large errors
+limit attribution. These runs give no reason to promote either change.
+
+**Live check.** Eight paired 40-second rounds on Jolly used fresh seeds
+516301–08, rate 4, two physical cores per bot and matched layouts,
+initial spawns and seats. We compared the instrumented three-candidate
+release based on `f88c145` with the same build using one. Opponents were
+native Gravitoast `7aecdfe` and Einsteinbot `9cb828c` and `e3379be`.
+Kills/min rose from 32.25 to 33.375. Paired changes were +4.5, +7.5,
++9, −1.5, −10.5, +6, −4.5 and −1.5. The mean was +1.125 (95% paired
+bootstrap interval −3.375 to +5.25), median +1.5, sample variance 45.48,
+SD 6.74 and SE 2.38. Points/min went from 39.56 to 39.75. Focal CPU
+fell from 49.25 to 45.98 s and mean pending paths per decision rose from
+3.22 to 3.48. This pilot does not establish a strength gain.
+
+The last decision by 39 seconds localized 21.75 planets on average in
+both arms. On 516307 one candidate localized 10 versus 20. At its final
+decision it had processed 423 paths with only two pending, yet 164
+contacts remained unexplained and the map had just 13 planets. This
+is a case for testing whether persistent contradictions justify widening
+the search even when the queue is short. On 516305 the narrow arm had
+all 24 by 30 seconds but fired 51 times versus 64 and scored 24 kills
+versus 31. The bots encounter different paths once play diverges.
+
+We replayed both path histories from 516307 twice at 45 ms on Jolly.
+At 160 paths the three-candidate, adaptive and single-candidate mean
+errors were .489, .400 and .654 on the control history and .620, .487
+and .544 on the narrow arm’s history. Even three candidates localized
+only 10–11 planets on that second history. Narrowing alone cannot
+explain the live gap. These are two histories of one selected layout.
+
 ### Learned BEST experiment and independent replays
 
 The [replay index](../scripts/harness/replay-panel.csv) identifies 172

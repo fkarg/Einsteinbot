@@ -353,11 +353,15 @@ Run [discovery experiments](experiment-guide.md#discovery-under-continuous-arriv
 ```sh
 cargo build --bin devtool
 python3 scripts/discovery_panel.py clearance early after2 --paths 96 --period-ms 45 > timing.jsonl
-python3 scripts/discovery_panel.py base one both --paths 48 --period-ms 45 --reps 2 > paced.jsonl
-python3 scripts/paired_compare.py paced.jsonl --base base --tie mean_explored_rmse_ratio=0.005 --tie sustained_field_threshold_ms=10
+python3 scripts/discovery_panel.py base adaptive one --threads 2 --period-ms 45 --reps 2 > paced.jsonl
+python3 scripts/paired_compare.py paced.jsonl --base base --metric at.160.explored_ratio --tie at.160.explored_ratio=0.005
 python3 scripts/discovery_panel.py base rays paths spawns both potential --period-ms 0 > births.jsonl
-python3 scripts/paired_compare.py births.jsonl --base base --metric at.32.explored_ratio
+python3 scripts/paired_compare.py births.jsonl --base base --metric at.112.explored_ratio
 ```
+
+The default checkpoints are 8, 12, 13, 64, 112 and 160 paths. Override them with `--checkpoints` and set the final checkpoint with `--paths`. Paced replay needs one extra path. At checkpoint N it scores the latest map published by N × period against coverage from the first N paths. Check `at.N.paths_fitted` for lag. Summary timing, work counters and drain include the extra arrival. Pass `--opening-quality` for the older time-weighted opening metrics. With `--period-ms 0`, each checkpoint uses a settled fit.
+
+The `adaptive` arm starts with the leading candidate when another path arrives with discovery still pending. It can compare backups after weak evidence or on a second slice without a new arrival after the opening. Use `--single-refit` to hold the shortlist at one across timing and guided discovery arms.
 
 The timing arms hold spawn clearance fixed. Use `base early_paths` for the same comparison with only path crossings. The `one` arm narrows the joint birth shortlist to one. The `rays` arm tries one centre where unexplained accelerations from distinct paths intersect. The `paths` and `spawns` arms additionally screen that proposal against surviving ticks or spawn clearance. The `both` arm uses both screens. The `potential` arm also downranks a potential spread beyond 40. The ordinary evidence comparison still decides adoption. The `rays` counters track new proposals, shortlist placements (including reuse and backups) and accepted births. A later fit may move or remove an accepted planet.
 
