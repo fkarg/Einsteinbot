@@ -54,6 +54,22 @@ pub struct PlayerLedger {
     /// mid-round).
     #[serde(default)]
     score: BTreeMap<u32, (u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    best: Option<BestRefresh>,
+}
+
+/// Experimental BEST schedule for the harness's paced 60 Hz rounds.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+struct BestRefresh {
+    start_ms: i64,
+    next_tick: i64,
+    holders: Vec<u32>,
+}
+
+impl BestRefresh {
+    fn tick(&self, now_ms: i64) -> i64 {
+        ((now_ms - self.start_ms) as f64 * 0.06).round() as i64
+    }
 }
 
 impl PlayerLedger {
@@ -83,6 +99,29 @@ impl PlayerLedger {
         Some(u32::from(leads))
     }
 
+    pub(crate) fn forecast_best(&mut self, start_ms: i64, play_ms: i64) {
+        let ticks = ((play_ms + 500) / 1000) * 60;
+        self.best = Some(BestRefresh {
+            start_ms,
+            next_tick: (ticks - 1) % 64 + 1,
+            holders: Vec::new(),
+        });
+    }
+
+    /// Assume no more kills before arrival. The current leaders take
+    /// the bonus at the next refresh. Until then the old holders keep it.
+    pub(crate) fn bounty_at(&self, player: u32, now_ms: i64, ticks: usize) -> Option<u32> {
+        if let Some(best) = &self.best
+            && best.tick(now_ms) + (ticks as i64) < best.next_tick
+        {
+            return self
+                .score
+                .get(&player)
+                .map(|_| u32::from(best.holders.contains(&player)));
+        }
+        self.bounty(player)
+    }
+
     /// Round score (kill points, deaths) of `player`; `None` when not known.
     pub fn score(&self, player: u32) -> Option<(u32, u32)> {
         self.score.get(&player).copied()
@@ -92,6 +131,7 @@ impl PlayerLedger {
     pub fn new_map(&mut self, players: impl IntoIterator<Item = u32>, now_ms: i64) {
         self.known = BTreeMap::new();
         self.score = BTreeMap::new();
+        self.best = None;
         for id in players {
             self.known.insert(id, (SPAWN_ENERGY, now_ms));
             self.score.insert(id, (0, 0));
@@ -152,7 +192,26 @@ impl PlayerLedger {
         });
         // Every death ends a shot at the victim; a move without one is a new map's respawn.
         if let Some(killer) = killer {
-            let bounty = self.bounty(player).unwrap_or(0);
+            let bounty = if let Some(mut best) = self.best.take() {
+                // Step zero finishes one tick after the boundary. Refresh
+                // before crediting this death, even across several quiet periods.
+                let step = best.tick(now_ms) - 1;
+                if step >= best.next_tick {
+                    best.holders = self
+                        .score
+                        .keys()
+                        .copied()
+                        .filter(|&p| self.bounty(p) == Some(1))
+                        .collect();
+                    best.next_tick += ((step - best.next_tick) / 64 + 1) * 64;
+                }
+                let award = u32::from(best.holders.contains(&player));
+                best.holders.retain(|&p| p != player);
+                self.best = Some(best);
+                award
+            } else {
+                self.bounty(player).unwrap_or(0)
+            };
             if killer != player
                 && let Some(score) = self.score.get_mut(&killer)
             {
@@ -178,6 +237,9 @@ impl PlayerLedger {
     pub fn player_left(&mut self, player: u32) {
         self.known.remove(&player);
         self.score.remove(&player);
+        if let Some(best) = &mut self.best {
+            best.holders.retain(|&id| id != player);
+        }
     }
 
     /// Our energy as reported by the server: exact, and a rate sample when nothing but
@@ -207,6 +269,37 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Point {
         Point { x, y }
+    }
+
+    #[test]
+    fn forecast_refreshes_before_impact_and_clears_on_death() {
+        let mut ledger = PlayerLedger::default();
+        ledger.new_map([1, 2, 3], 1000);
+        ledger.forecast_best(1000, 60_000);
+        // 3600 % 64 = 16. The kill at step 1 makes 1 the next leader.
+        ledger.shot_finished(1, Some(&at(0.0, 0.0)));
+        ledger.repositioned(2, Some(&at(0.0, 0.0)), 1033);
+        assert_eq!(ledger.bounty_at(1, 1250, 0), Some(0));
+        assert_eq!(ledger.bounty_at(1, 1250, 1), Some(1));
+        ledger.shot_finished(3, Some(&at(0.0, 0.0)));
+        ledger.repositioned(1, Some(&at(0.0, 0.0)), 1283);
+        assert_eq!(ledger.score(3), Some((2, 0)));
+        let snapshot = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(
+            snapshot["best"],
+            serde_json::json!({
+                "start_ms": 1000, "next_tick": 80, "holders": []
+            })
+        );
+        let mut ledger: PlayerLedger = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(ledger.bounty_at(1, 1283, 0), Some(0));
+        assert_eq!(ledger.bounty_at(3, 1283, 62), Some(0));
+        assert_eq!(ledger.bounty_at(3, 1283, 63), Some(1));
+        ledger.new_map([1, 2, 3], 80000);
+        ledger.shot_finished(1, Some(&at(0.0, 0.0)));
+        ledger.repositioned(2, Some(&at(0.0, 0.0)), 80033);
+        assert_eq!(ledger.bounty_at(1, 80033, 0), Some(1));
+        assert!(serde_json::to_value(&ledger).unwrap().get("best").is_none());
     }
 
     #[test]

@@ -128,7 +128,7 @@ impl VerifiedRoutes {
         let deadline = race_deadline(*hit, now_ms, ms_per_tick);
         let impact = deadline - ms_per_tick;
         hit.victim_energy = state.player_energy(victim, impact as i64);
-        hit.victim_bounty = state.player_bounty(victim);
+        hit.victim_bounty = state.impact_bounty(victim, hit, now_ms);
         hit.victim_doom = Some(doom_probability(&self.kills, victim, deadline));
     }
 

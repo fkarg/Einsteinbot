@@ -529,6 +529,111 @@ of 7–18 points. This holds the subsequent game fixed, including kills
 that could disappear under a different choice. The case for better
 bonus prediction is stronger than the case for more kills/min.
 
+### What happened to faster decisions?
+
+The [launch conversion script](../scripts/harness/launch_conversion.py)
+counts each stage in scored play. On 512105–08 the second aiming worker
+cut mean request-to-launch time after the opening from 159 to 136 ms.
+Every layout improved (paired mean −22.5 ms, median −25.4, SD 12.3,
+SE 6.17). Opening requests can include several seconds of pre-game pause.
+
+| Across four games | One aiming worker | Two |
+|---|---:|---:|
+| Completed decisions | 658 | 738 |
+| Waiting for our pending hit | 28 | 68 |
+| All hits doomed | 50 | 90 |
+| Low energy | 326 | 337 |
+| Selected commands | 254 | 243 |
+| Launches | 251 | 240 |
+
+Both kinds of wait for a predicted kill increased on every layout.
+Counts do not measure time spent waiting. More searches while the same
+shots are pending can inflate them. On the separate 512095–98 discount
+games, relative to all three controls per layout, 0.6 gained 3.89 percentage
+points in kills per launch (SE 1.84) but lost 2.75 launches/min (SE 2.37).
+Low-energy waits increased on all four layouts.
+
+### Recovery after ingesting the available paths
+
+A temporary release replay of capture 187 stopped after 165 paths. Giving
+the estimator one step per eight events exhausted its work budget with
+13 planets, 28 unmatched contacts and explored RMSE/flat of 0.498.
+Increasing the allowance from six to 64 slices allowed 28 steps, found
+23 planets, cleared all unmatched contacts and reached 0.00468 at a cost
+of 6.47 versus 1.15 seconds. Six lighter batching schedules found all 24.
+This demonstrates a budget failure. The original 3.116 outlier remains
+unexplained.
+
+A separate frozen-map check found a minimum-radius planet with an
+observed nonterminal path sample less than 10 units from its centre.
+Removing such planets improved explored field error on all 220 triggered
+snapshots out of 12,070 sampled across 65 distinct disclosed layouts.
+Only four layouts triggered (70, 78, 97 and 186), including 193 snapshots
+on 186. At 3,112 fitted paths on 186, six paths had crossed the extra
+planet. Removal reduced RMSE/flat from 0.989 to 0.00126. Simulating
+subsequent launches on the frozen planet map without residual correction
+improved predictions within 12 units at tick 60 from 25/50 to 50/50
+there. On 97 the median tick-30 error worsened from 17.94 to 18.81.
+Test a removal followed by a joint refit and evidence check before
+adopting it. A crossing alone is insufficient to delete a planet live.
+
+### Learned BEST experiment and independent replays
+
+The [replay index](../scripts/harness/replay-panel.csv) identifies 172
+distinct layouts by the planet fingerprint in `metrics.py` (x, y and
+radius at three decimals). Match by fingerprint and build, since capture
+IDs are local to a database. `time` is configured seconds, `rate` is
+energy per second, and `play_ms` is the bot's previous measured duration
+when available. Exclusions covered the 25 local training maps and 23
+possible training rounds from Jolly. The index includes older versions
+for timing checks. Only the 32 newer layouts below were used in this
+temporary four-way release replay on Caeli.
+
+For one recorded game per layout we repeated model targeting with the
+same state and energy at rate 4. We compared weight 0.6, scheduled BEST
+at impact, and both to the current policy. We reconstructed the bonus
+from preceding client deaths, used the learned duration where available
+and tried a 60-second assumption elsewhere **only in replay**. We scored
+on rounded referee planets, excluding arrivals after the round or after a
+recorded reposition. Points use the referee bonus at estimated arrival.
+Subsequent events stayed fixed. The search omitted live wave proposals.
+
+| Layouts and paired decisions | Change | Commands changed | Hits gained / lost | Estimated points Δ | Energy Δ |
+|---|---|---:|---:|---:|---:|
+| 20 screen, 2,160 | Discount | 11 | 3 / 0 | +4 | +27 |
+| | Forecast | 31 | 0 / 1 | +14 | −4 |
+| | Both | 37 | 3 / 2 | +13 | +23 |
+| 8 held out, 798 | Discount | 8 | 2 / 0 | +1 | −8 |
+| | Forecast | 13 | 1 / 1 | +4 | −46 |
+| | Both | 17 | 2 / 1 | +3 | −45 |
+| 4 new learned, 284 | Discount | 2 | 0 / 0 | 0 | +23 |
+| | Forecast | 4 | 0 / 0 | +2 | +1 |
+| | Both | 5 | 0 / 0 | +1 | +22 |
+
+The eight held-out layouts had previously been used for timing and energy
+experiments. They were new to the model comparison. A second baseline
+run reproduced all 2,958 commands on the first 28 layouts. The four
+new learned layouts came from the control arm of the following pilot.
+
+On Jolly, seeds 512133–36 used the mixed field with native Gravitoast,
+two physical cores per bot, rate 4 and two 40-second rounds. The
+`622fdba` experimental release enabled the schedule on all 488 second-round
+forecast decisions and none in the opening rounds. All four paired
+layouts and initial spawns matched in each round. Mean one-minute load
+at game boundaries ranged from 3.2 to 9.6. Second-round kills/min changed
+by +12, +12, −19.5 and −12 (mean −1.88, median 0, variance 266, SD 16.3,
+SE 8.16), points/min by −1.5. Even the unchanged first-round policy
+differed by −4.88 kills/min (SE 8.38).
+
+That pilot and the earlier audit included the launch sample in the
+flight duration. The committed `devtool play-best` and Python audit
+subtract it. This changed three forecast commands in 2,958 replays.
+The corrected version is the one in the table above. Across 80 earlier
+learned-duration maps it still made 19 errors on 2,313 matched kills
+versus 39 recorded. Within four ticks of a predicted refresh both made
+five errors on 299 kills. The replay clock assumes paced 60 Hz rounds.
+Local capture 280 ended near 44.5 Hz. Keep this arm experimental.
+
 ## Full records
 
 The links above point to the evidence for each decision. Use the

@@ -750,6 +750,21 @@ impl BotState {
         self.players.energy(player, now_ms)
     }
 
+    pub(crate) fn forecast_best(&mut self) {
+        if let (Some(start), Some(play)) = (self.clock_ms, self.round_clock.play_ms()) {
+            self.players.forecast_best(start, play);
+        }
+    }
+
+    fn impact_bounty(&self, victim: u32, shot: &ShotChoice, now_ms: i64) -> Option<u32> {
+        let latency = (FIRE_LATENCY_MS * 0.06).round() as usize;
+        self.players.bounty_at(
+            victim,
+            now_ms,
+            shot.wait_ticks + shot.flight_ticks.saturating_sub(1) + latency,
+        )
+    }
+
     /// The inferred bounty on killing `player` (`players`), `None` when unknown.
     pub fn player_bounty(&self, player: u32) -> Option<u32> {
         self.players.bounty(player)
@@ -825,6 +840,9 @@ pub struct TargetingSettings {
     /// Devtool's live comparison arm. The normal client never enables it.
     #[serde(skip)]
     pub experiment_short_angles: bool,
+    /// Devtool only, for paced 60 Hz rounds.
+    #[serde(skip)]
+    pub experiment_best: bool,
     #[serde(skip)]
     pub reaim_search: ReaimSearch,
     /// Disable the live budget fallback for devtool comparisons.
@@ -852,6 +870,7 @@ impl Default for TargetingSettings {
             centre_hits: true,
             opponent_forecast: true,
             experiment_short_angles: false,
+            experiment_best: false,
             reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,
             flex: FlexRules::default(),
@@ -1729,7 +1748,11 @@ impl TargetingPolicy {
                 }
             }
             for hit in &mut hits {
-                hit.victim_bounty = state.player_bounty(hit.predicted_victim.unwrap());
+                hit.victim_bounty = state.impact_bounty(
+                    hit.predicted_victim.unwrap(),
+                    hit,
+                    state.clock_ms.unwrap_or_default(),
+                );
             }
             hits.sort_by(|left, right| compare_hit_quality(left, right, &self.settings));
             let mut probabilities = Vec::new();
@@ -1825,7 +1848,8 @@ impl TargetingPolicy {
             {
                 return None;
             }
-            refined.victim_bounty = state.player_bounty(victim);
+            refined.victim_bounty =
+                state.impact_bounty(victim, &refined, state.clock_ms.unwrap_or_default());
             if let Some(impact) = state.clock_ms.map(|now| impact_ms(&refined, now)) {
                 refined.victim_doom = Some(doom_probability(&kills, victim, impact));
                 refined.victim_energy =
@@ -3170,6 +3194,29 @@ mod tests {
         assert!((shot.wait_ticks as f64 - expected).abs() <= 1.0);
         let decision = policy.decide(&state, 14.0);
         assert_eq!(decision.top_hits[0].wait_ticks, shot.wait_ticks);
+    }
+
+    #[test]
+    fn impact_bounty_counts_elapsed_steps_and_wait_but_not_the_launch_sample() {
+        let mut state = two_target_state();
+        state.set_clock_ms(1000);
+        state.start_new_map();
+        state.forecast_best();
+        assert_eq!(state.players.bounty_at(2, 1033, 0), Some(0));
+        state.set_round_play_ms(Some(60_000));
+        state.forecast_best();
+        let victim = Point { x: 100.0, y: 400.0 };
+        state.players.shot_finished(2, Some(&victim));
+        state.players.repositioned(3, Some(&victim), 1033);
+        // Two elapsed ticks, four ticks of launch allowance and nine
+        // flight steps put us one tick before the first refresh at 16.
+        let mut shot = ShotChoice {
+            flight_ticks: 10,
+            ..test_choice()
+        };
+        assert_eq!(state.impact_bounty(2, &shot, 1033), Some(0));
+        shot.wait_ticks = 1;
+        assert_eq!(state.impact_bounty(2, &shot, 1033), Some(1));
     }
 
     fn test_choice() -> ShotChoice {

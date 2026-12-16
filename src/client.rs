@@ -790,6 +790,9 @@ fn run_session(
                         }
                         // Shots, coverage and the belief of the old map no longer apply.
                         bot_state.start_new_map();
+                        if targeting_settings.experiment_best {
+                            bot_state.forecast_best();
+                        }
                         tally.lock().unwrap().new_map();
                         oracle_belief = None;
                         if let Some(change) = board.new_map() {
@@ -810,6 +813,11 @@ fn run_session(
                                 map_change.boundary_positions(),
                             )?;
                         }
+                    } else if targeting_settings.experiment_best
+                        && matches!(event, ServerEvent::Planets { .. })
+                    {
+                        // A second boundary notification still resets BotState's player ledger.
+                        bot_state.forecast_best();
                     } else if let ServerEvent::PlayerPosition { player_id, x, y } = &event
                         && boundary_seen_at.is_some_and(|start| {
                             received_at.duration_since(start) < BOUNDARY_POSITION_WINDOW

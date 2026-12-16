@@ -72,7 +72,8 @@ class BountyTests(unittest.TestCase):
         db.execute("INSERT INTO diagnostics VALUES (1, 1, 0, 'target_decision', ?)", (json.dumps(decision),))
         db.execute("INSERT INTO diagnostics VALUES (1, 2, 100, 'shot_fired', ?)", (json.dumps(fire),))
         event = dict(kill(16, 0, 1, 1), wall_ms=282)
-        self.assertEqual(list(matched_kills(db, 1, 0, [event], finishes)), [(0, 16, 1, 0, 1)])
+        # Ten samples include launch, so the estimate is 2 + 9 + 4 ticks.
+        self.assertEqual(list(matched_kills(db, 1, 0, [event], finishes)), [(0, 15, 1, 0, 1)])
         self.assertEqual(list(matched_kills(db, 1, 0, [event, event], finishes)), [])
 
     def test_unknown_duration_considers_all_whole_second_refresh_offsets(self):

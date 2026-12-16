@@ -82,7 +82,8 @@ def matched_kills(db, capture, start_ms, kills, finishes):
         if len(matches) == 1:
             step = round((state["clock_ms"] - start_ms) * 60 / 1000)
             # Round the bot's 60 ms launch allowance to four referee ticks.
-            duration = choice["wait_ticks"] + choice["flight_ticks"] + 4
+            # The launch position is the first sample, before any flight step.
+            duration = choice["wait_ticks"] + (choice["flight_ticks"] - 1) + 4
             yield step, duration, victim, choice["victim_bounty"], int(matches[0]["bounty"])
 
 

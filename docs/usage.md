@@ -372,6 +372,25 @@ python3 harness/pairs.py --arm control=current --arm trial=candidate \
     --pairs 4 --rounds 1 --rate 4 --seed-base 513000 --out runs/mixed
 ```
 
+For the BEST bounty experiment, wrap `devtool play-best "$@"` as the
+candidate executable with its own `.rev`. Use the 60 Hz referee with
+`--rounds 2` or more. The first map learns the playing duration. Compare
+`kills_per_min@later` on subsequent maps. At each death, the experimental
+ledger credits the scheduled bonus and removes it from the victim. For
+ranking, it projects the current standings through any refresh before
+arrival. The initial candidate screen still uses the current leader.
+Variable-speed servers and rounds of changing length can invalidate the
+phase estimate. The ordinary client retains its existing policy.
+
+To trace the time from targeting to launch, run
+`python3 scripts/harness/launch_conversion.py RUN > launches.jsonl`
+from this checkout with access to the game directories. Feed this to
+`analyze.py` with `--metric after_opening_request_to_fire_ms` and
+`--metric launch_share`. The timing excludes the first launch per round,
+whose request can include the pre-game pause. Counts cover scored play
+and describe stages independently. A wait is one decision, regardless
+of its duration.
+
 - **Setup** (`deploy.sh`). Everything lives under `/tmp/einstein-harness` on the host. The server is the referee fork of NewtonWars (wall-clock pacing at 60 steps/s, `REFEREE` log lines for joins, kills, rounds, planets) with `nw-reseed.patch`. With an explicit `seed`, the patch reseeds at every round start and ignores last round's positions when spawning, so both games of a pair get the same planets and initial spawns in every round. Kill respawns then differ, as play does. Each arm is a dev-profile build of the given commit.
 - **A pair** (`pairs.py`) is one game per arm on the same fresh seed, both played at the same time. A game is `--rounds` full rounds (default 3 of 60 s, rate 4, board 7 s, as the local server). The focal bot `Einstein` plays against `--opponents`: `sample` (the NewtonWars sample bot), `newton` ([newton-bot](https://github.com/Savo2610/newton-bot), reconstructing planets itself) or `einstein` (a pinned Einsteinbot build, `--opponent`). An arm can be a binary under another label with its own environment, so one build serves two arms that differ by a switch: `--arm base=main --arm centre=main --arm-env centre:EINSTEINBOT_CENTRE_HITS=1` (the variable reaches only that arm's focal bot). Each game writes its server log, one capture per Einsteinbot and `game.json`. The run writes the 1-minute load every 10 s to `load.jsonl`.
 - **CPU.** Each game gets its own block of `--cores`: the focal bot is pinned to `--focal-cores` of them and the Einsteinbot and newton-bot opponents share the next `--opponent-cores`, so a build that uses more CPU cannot slow its own opponents. Both bots size their thread pools from the pinned cores. A dev-build focal bot used about 0.9 cores on average against sample bots; a game with two newton-bots and two Einsteinbots about 4-5. Choose `--concurrent` so that the load stays within the share of the host you may use, and report the load with the results: play is timing-sensitive.

@@ -167,3 +167,7 @@ a7c712e12c35,screen,0eab3da,512095,control,1,2,60,4.000,,201
 92dae80027d0,screen,0eab3da,512096,control,1,2,60,4.000,,192
 cd04b83e6c86,screen,0eab3da,512097,control,1,2,60,4.000,,208
 1ee52e89192d,screen,0eab3da,512098,control,1,2,60,4.000,,217
+0540a485f138,learned,622fdba-clock-control,512133,control,2,3,40,4.000,39946,129
+bcbfdae1482d,learned,622fdba-clock-control,512134,control,2,3,40,4.000,39930,104
+c20780b53bd0,learned,622fdba-clock-control,512135,control,2,3,40,4.000,40004,146
+e6e3864bd6ee,learned,622fdba-clock-control,512136,control,2,3,40,4.000,39854,136
