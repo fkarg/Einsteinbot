@@ -2,13 +2,14 @@
 use crate::hit_probability::{self, Config, Draws, Menu};
 use crate::{
     config::fnv1a,
-    targeting::{PLAYER_RADIUS, fly},
+    targeting::{PLAYER_RADIUS, Repositions, fly, history, wasted},
     world,
 };
 use einsteinbot::estimator::{
     FogModel, ResidualCorrection, ResidualModel, belief_uncertainty, residual_correction,
     residual_posterior, unseen_fog,
 };
+use einsteinbot::in_flight::FIRE_LATENCY_MS;
 use einsteinbot::map::{PlanetMap, Vec2};
 use einsteinbot::protocol::{Point, ServerEvent};
 use einsteinbot::simulation::{ShotObservation, Termination, WorldParameters};
@@ -25,23 +26,32 @@ const USAGE: &str = "Usage: devtool aim-rank-data CAPTURE:MAP [--path-features] 
 [--hit-probability NAME=SIGMA,UNSEEN[,shape|fog|correction|posterior[,FOG]]]... [--samples N] \
 [DB]";
 
-fn hits_victim(
+/// Fly against fixed players, then check whether the recorded game moved the
+/// intended victim before impact. Older snapshots may lack a measured step rate.
+fn menu_outcome(
     truth: &PlanetMap,
     state: &BotState,
-    own: u32,
-    velocity: i32,
-    angle: f64,
-    victim: u32,
-) -> Option<bool> {
+    shot: &Candidate,
+    repos: &Repositions,
+    decided_ms: i64,
+    step_rate: Option<f64>,
+) -> Option<(bool, Option<bool>)> {
+    let own = state.own_id()?;
     let (path, _) = fly(
         truth,
         state,
         own,
-        velocity,
-        angle,
+        shot.velocity,
+        shot.angle_degrees,
         TargetingSettings::default().max_simulation_ticks,
     )?;
-    Some(path.termination == Termination::PlayerCollision(victim))
+    let hit = path.termination == Termination::PlayerCollision(shot.victim);
+    let lost = step_rate.map(|rate| {
+        let impact =
+            decided_ms as f64 + FIRE_LATENCY_MS + (path.points.len() - 1) as f64 * 1000.0 / rate;
+        hit && wasted(repos, shot.victim, own, decided_ms, decided_ms, impact)
+    });
+    Some((hit, lost))
 }
 
 #[derive(Clone, Deserialize)]
@@ -312,6 +322,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             _ => {}
         }
     }
+    let (repos, _) = history(&world);
     let truth = PlanetMap {
         planets: world.truth,
     };
@@ -459,13 +470,13 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             let candidates = candidates
                 .par_iter()
                 .filter_map(|candidate| {
-                    let hit = hits_victim(
+                    let (hit, lost) = menu_outcome(
                         &truth,
                         &state,
-                        own,
-                        candidate.velocity,
-                        candidate.angle_degrees,
-                        candidate.victim,
+                        candidate,
+                        &repos,
+                        decision.ts,
+                        data["bot_state"]["step_rate"].as_f64(),
                     )?;
                     let features = covered.as_ref().and_then(|covered| {
                         recorded_path_features(
@@ -533,6 +544,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                         "miss_distance": candidate.miss_distance,
                         "score": candidate.score,
                         "hit": hit,
+                        "wasted": lost,
                         "path": features,
                         "hit_probability": hit_probability,
                         "live_hit": live_hit,
@@ -605,7 +617,25 @@ mod tests {
         }))
         .unwrap();
         let state = roster.state();
-        assert_eq!(hits_victim(&map, &state, 1, 2, 0.0, 3), Some(true));
-        assert_eq!(hits_victim(&map, &state, 1, 2, 0.0, 2), Some(false));
+        let mut shot = Candidate {
+            velocity: 2,
+            angle_degrees: 0.0,
+            victim: 3,
+            flight_ticks: 1,
+            miss_distance: 0.0,
+            score: None,
+        };
+        // At speed 2 the actual flight from x=100 to x=116 takes eight
+        // ticks. The recorded one-tick prediction would miss the race.
+        let mut repos = Repositions::from([(3, vec![(1100, Some((2, 900)))])]);
+        let outcome = |c: &Candidate, r: &Repositions, rate| {
+            menu_outcome(&map, &state, c, r, 1000, rate).unwrap()
+        };
+        assert_eq!(outcome(&shot, &repos, Some(60.0)), (true, Some(true)));
+        assert_eq!(outcome(&shot, &repos, None), (true, None));
+        repos.insert(3, vec![(1100, Some((1, 1050)))]);
+        assert_eq!(outcome(&shot, &repos, Some(60.0)), (true, Some(false)));
+        shot.victim = 2;
+        assert_eq!(outcome(&shot, &repos, Some(60.0)), (false, Some(false)));
     }
 }

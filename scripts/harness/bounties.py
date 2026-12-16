@@ -2,7 +2,11 @@
 
 Reconstruct the server on perfect kill observations. Compare with recomputing
 the leader on each death, both with true points and with self-inferred points.
-This isolates scoring rules from client observation and dispatch errors.
+With --matches the unprefixed results use referee history. The learned_ and
+assumed_ results use client events and either a measured length or a 60-second
+guess. On those same first maps unknown_ also tests equal votes over possible
+refresh phases, breaking ties with the bot's prediction. Divide squared_error_sum
+by matched for mean squared error. The vote share is not calibrated.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -106,7 +110,11 @@ class BestScore:
 
 def forecasts(players, ticks, deaths, matches):
     """Use only the score before each decision. Keep that score fixed until impact."""
-    model = BestScore(players, ticks)
+    # Round durations are whole seconds. At 60 ticks/s, the 64-tick refresh
+    # cycle can therefore start at any multiple of gcd(60, 64) = 4. Each
+    # phase needs its own ledger because bonuses change later standings.
+    phases = range(4, 65, 4) if ticks is None else [ticks]
+    models = [BestScore(players, phase) for phase in phases]
     pending = sorted(matches, reverse=True)
     counts = Counter()
     for step, killer, victim in deaths:
@@ -114,14 +122,23 @@ def forecasts(players, ticks, deaths, matches):
             at, duration, target, recorded, award = pending.pop()
             if at < 0:
                 continue
-            current = leaders(model.scores)
-            frozen = current if model.refresh <= at else model.bonus
-            forecast = current if model.refresh <= at + duration else model.bonus
+            frozen = leading = forecast = 0
+            for model in models:
+                current = leaders(model.scores)
+                leading += target in current
+                frozen += target in (current if model.refresh <= at else model.bonus)
+                forecast += target in (current if model.refresh <= at + duration else model.bonus)
+
+            def wrong(votes):
+                margin = 2 * votes - len(models)
+                return int((recorded if margin == 0 else margin > 0) != award)
+
             counts.update(matched=1, recorded_errors=int(recorded != award),
-                          frozen_errors=int((target in frozen) != award),
-                          leader_errors=int((target in current) != award),
-                          forecast_errors=int((target in forecast) != award))
-        model.death(step, killer, victim)
+                          frozen_errors=wrong(frozen), leader_errors=wrong(leading),
+                          forecast_errors=wrong(forecast),
+                          squared_error_sum=(forecast / len(models) - award) ** 2)
+        for model in models:
+            model.death(step, killer, victim)
     return counts
 
 
@@ -186,6 +203,9 @@ def audit_game(path, db=None):
             duration = round(clock["play_ms"] / 1000) if clock["play_ms"] else 60
             wire = forecasts(roster, duration * 60, deaths, matches)
             totals.update({f"{mode}_{key}": value for key, value in wire.items()})
+            if mode == "assumed":
+                vote = forecasts(roster, None, deaths, matches)
+                totals.update({f"unknown_{key}": value for key, value in vote.items()})
         totals["rounds"] += 1
     return totals
 

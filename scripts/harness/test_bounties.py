@@ -74,3 +74,21 @@ class BountyTests(unittest.TestCase):
         event = dict(kill(16, 0, 1, 1), wall_ms=282)
         self.assertEqual(list(matched_kills(db, 1, 0, [event], finishes)), [(0, 16, 1, 0, 1)])
         self.assertEqual(list(matched_kills(db, 1, 0, [event, event], finishes)), [])
+
+    def test_unknown_duration_considers_all_whole_second_refresh_offsets(self):
+        # A first kill at step 1 makes player 0 leader, but the bonus can
+        # refresh only on multiples of four. By step 16, four of 16 possible
+        # phases have refreshed. By step 64 all have.
+        result = forecasts(range(3), None, [(1, 0, 1), (64, 2, 0)], [
+            (2, 14, 0, 0, 0), (2, 62, 0, 0, 1),
+        ])
+        self.assertEqual(result["matched"], 2)
+        self.assertEqual(result["forecast_errors"], 0)
+        self.assertAlmostEqual(result["squared_error_sum"], 0.25 ** 2)
+
+    def test_even_phase_split_retains_recorded_prediction(self):
+        result = forecasts(range(3), None, [(1, 0, 1), (32, 2, 0)], [
+            (2, 30, 0, 1, 1),
+        ])
+        self.assertEqual(result["forecast_errors"], 0)
+        self.assertAlmostEqual(result["squared_error_sum"], 0.5 ** 2)
