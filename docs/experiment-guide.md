@@ -50,6 +50,33 @@ evaluation counts. Worker count limits estimator parallelism. These replays let
 each fit finish and do not measure live targeting contention on a pinned core
 or kills per minute.
 
+### Residual raster
+
+When spreading the residual correction, skip planets whose padded disks
+cannot reach the current row. Test the remaining cells with the original
+distance formula inside each disk’s bounding box. No change to grid spacing,
+smoothing, or search budgets.
+
+We timed both versions of `spread` in one release build against `07fd8d6`,
+alternating order on identical smoothed rows from `devtool aim-pool-data`.
+The main and short-range grids and main peak magnitude compared equal on
+every rebuild. Multiple decisions can reuse a belief.
+
+| Host | Independent games | Rebuilds | Total raster wall time before → after |
+|---|---:|---:|---:|
+| arm64 macOS, captures 79–85 | 7 | 454 | 854 → 487 ms |
+| Jolly, rate 8 baseline captures from the re-aim pilot | 8 | 1,208 | 6,855 → 3,218 ms |
+
+Jolly ran one replay per pinned core concurrently. These totals measure
+reconstruction at recorded decisions. Live estimation can publish several
+times between decisions or reuse a publication across aims.
+
+Repeating the 32-path synthetic comparison above on macOS gave 11.68 → 11.64,
+12.46 → 12.30 and 14.44 → 14.44 estimator CPU seconds with one, two and four
+workers respectively. All nine pairs matched on checkpoint accuracy and
+evaluation counts. One pass per build gives little evidence of spare CPU
+for a larger search. We did not measure live scoring here.
+
 ### CPU limits in live games
 
 The same three synthetic worlds took 17.60 CPU seconds to fit on Jolly

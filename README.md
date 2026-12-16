@@ -42,6 +42,10 @@ In [live games pinned to one core](docs/experiment-guide.md#cpu-limits-in-live-g
 the same change raised scoring from 33.2 to 39.3 kills/min against three sample
 bots at rate 8. The optimized build scored more on 15 of 18 fresh paired layouts.
 
+Skipping planets outside each raster row cut [residual field construction time](docs/experiment-guide.md#residual-raster)
+by 43% on seven recorded games on macOS and 53% on eight others on Jolly.
+This measures the raster step alone. Full estimator CPU time changed little.
+
 With [adaptive search and refit timing](docs/experiment-guide.md#measured-aim-pressure)
 (`cb06497` → `d32cf12`), one-core scoring rose from 40.7 to 43.4 kills/min on
 18 other paired layouts. On the same layouts at half a core, mean aim time

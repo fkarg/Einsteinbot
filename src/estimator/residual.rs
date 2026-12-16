@@ -541,17 +541,31 @@ fn spread(
     let mut max_magnitude: f64 = 0.0;
     let mut short_max_magnitude: f64 = 0.0;
     let root3 = 3f64.sqrt();
+    // Only planets whose padded disks reach this scanline can mask a cell.
+    // Keep the original distance test at the boundary.
+    let mut masked = vec![false; nx];
     for j in 0..ny {
-        for i in 0..nx {
-            let k = j * nx + i;
-            let Some(seed) = nearest[k] else { continue };
-            let x = [origin[0] + i as f64 * cell, origin[1] + j as f64 * cell];
-            if planets
-                .iter()
-                .any(|p| (p.x - x[0]).hypot(p.y - x[1]) <= p.radius + cell)
-            {
+        masked.fill(false);
+        let y = origin[1] + j as f64 * cell;
+        for p in planets {
+            let dy = p.y - y;
+            let radius = p.radius + cell;
+            if dy.abs() > radius {
                 continue;
             }
+            for (i, blocked) in masked.iter_mut().enumerate() {
+                let dx = p.x - (origin[0] + i as f64 * cell);
+                if dx.abs() <= radius && dx.hypot(dy) <= radius {
+                    *blocked = true;
+                }
+            }
+        }
+        for (i, &blocked) in masked.iter().enumerate() {
+            if blocked {
+                continue;
+            }
+            let k = j * nx + i;
+            let Some(seed) = nearest[k] else { continue };
             let (si, sj) = (seed % nx, seed / nx);
             let d = cell * (i as f64 - si as f64).hypot(j as f64 - sj as f64);
             let z = root3 * d / length;
@@ -820,8 +834,8 @@ mod tests {
             total_planets: Some(24),
         };
         let planet = Planet {
-            x: 900.0,
-            y: 800.0,
+            x: 895.0,
+            y: 805.0,
             radius: 30.0,
             mass: 1000.0,
         };
@@ -848,6 +862,13 @@ mod tests {
         assert!(c.at(Vec2::new(700.0, 1500.0)).x.abs() < 1e-2 * 0.01);
         let inside = c.at(Vec2::new(planet.x + 10.0, planet.y));
         assert_eq!((inside.x, inside.y), (0.0, 0.0));
+        // Centre and padded radius are grid-aligned. Include both tangencies,
+        // leave the bounding-box corner and the following scanline unmasked.
+        let sample = |i: f64, j: f64| c.at(Vec2::new(planet.x + i * CELL, planet.y + j * CELL)).x;
+        assert_eq!(sample(3.0, 0.0), 0.0);
+        assert_eq!(sample(0.0, 3.0), 0.0);
+        assert!(sample(3.0, 3.0) > 0.0);
+        assert!(sample(0.0, 4.0) > 0.0);
     }
 
     /// A path past a planet the map lacks: the correction on the path points along the missing
