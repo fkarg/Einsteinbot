@@ -98,6 +98,45 @@ had a median paired change of −0.03 ms CPU per path (95% bootstrap interval
 (−1.55 to +1.01). No layout moved by over 100 ms. Time-averaged explored
 RMSE relative to flat changed by +0.00031 (−0.00028 to +0.00080).
 
+### Rate 4 on two and four cores
+
+Release builds on Jolly compared one change at a time with `e3379be`.
+Each pair played a 60-second round at energy rate 4 on the same planets,
+initial spawns and seat. Three unchanged Einsteinbots shared two other
+physical cores per game. The two-core trials ran two pairs concurrently.
+The four-core trials ran one pair at a time.
+
+| Change | Focal cores | Layouts | Baseline → variant kills/min | Paired differences |
+|---|---:|---|---:|---|
+| Wait ×1.5, flight ×0.5 in the score | 2 | 491380–83 | 35.0 → 32.0 | +4, −15, +3, −4 |
+| Same weights | 4 | 491380–82 | 39.7 → 49.7 | +4, +27, −1 |
+| Same weights, fresh seats | 4 | 491501–04 | 41.0 → 40.5 | +1, +8, −8, −3 |
+| Disable aim pressure | 2 | 491380–83 | 41.0 → 27.5 | −16, −16, −14, −8 |
+| Disable aim pressure | 4 | 491380–82 | 35.0 → 50.7 | +19, +24, +4 |
+| Second targeting worker, keep both estimator workers | 4 | 491466–69 | 35.5 → 35.5 | −3, −12, −4, +19 |
+
+These 22 pairs cover 12 independent layouts. The first four seeds all drew
+seat 3. Each fresh four-layout panel used every seat once. We excluded an
+initial build that also changed race timing and replaced two scheduling
+pairs that overlapped other work on the opponents’ cores.
+
+Keep equal weights. The fresh panel launched 75.25 → 80 shots/min but
+kills per launch fell from 0.549 to 0.503. Earlier offline rankings had
+held future observations and opponent movements fixed.
+
+Keep the adaptive thresholds. Disabling them held shortlisting at 96 paths
+and the forced refit interval at eight. The four-core score gap is hard to
+attribute to the change. The fixed build led on every layout before the
+first recorded search of at least 250 ms in either game. One adaptive game
+had no such search. The two-core results favour adaptation on these layouts,
+but even repeated baseline games on the same seeds varied substantially.
+
+The extra targeting worker cut mean aim time from 60.6 to 40.7 ms and the
+mean of per-game p95s from 150 to 94 ms, including discarded aims. The focal
+process averaged 1.81 → 1.90 cores during play. Mean pending paths at
+decisions with beliefs rose from 3.03 to 3.32. The faster search did not
+produce more kills overall, so the worker allocation stays unchanged.
+
 ### CPU limits in live games
 
 The same three synthetic worlds took 17.60 CPU seconds to fit on Jolly
