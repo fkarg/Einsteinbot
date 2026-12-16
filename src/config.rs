@@ -583,10 +583,9 @@ mod tests {
         assert_eq!(config.targeting_settings.doom_threshold, 2.0);
         assert!(!config.targeting_settings.residual_correction);
         assert!(!config.targeting_settings.disable_budget_angles);
-        assert_eq!(
-            config.targeting_settings.bounty_value,
-            TargetingSettings::default().bounty_value
-        );
+        assert_eq!(config.targeting_settings.bounty_value, 0.6);
+        let full = load(r#"{"bounty_value": 1.0}"#).unwrap();
+        assert_eq!(full.targeting_settings.bounty_value, 1.0);
         assert!(load(r#"{"doom": 2.0}"#).is_err());
         assert!(load(r#"{"disable_budget_angles": true}"#).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

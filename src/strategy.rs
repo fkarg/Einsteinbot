@@ -865,7 +865,7 @@ impl Default for TargetingSettings {
             energy_value: 0.0,
             velocity_cost_ticks: 0.0,
             flight_cost_scale: 1.0,
-            bounty_value: 1.0,
+            bounty_value: 0.6,
             residual_correction: true,
             centre_hits: true,
             opponent_forecast: true,

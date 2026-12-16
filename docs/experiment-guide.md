@@ -290,10 +290,10 @@ Across the eight discount pairs the gain was 3.75 kills/min (paired 95% t
 interval −4.58 to +12.08) and 3.88 points/min (−4.19 to +11.94). Reweighting
 safe candidates among the recorded top five where the original winner's victim
 could be reproduced changed the victim on 6/690 and 10/599 decisions. This
-misses changes to the shortlist itself. Keep weight 1. The trial changed
-only `TargetingSettings::default().bounty_value`. For offline targeting use
-`devtool eval --mode targeting --config discount.json` with
-`{"targeting":{"bounty_value":0.6}}`.
+misses changes to the shortlist itself. The trial changed
+only `TargetingSettings::default().bounty_value`. To replay the former baseline use
+`devtool eval --mode targeting --config full.json` with
+`{"targeting":{"bounty_value":1.0}}`.
 
 Treat these as screens. Two identical builds differed by 11 kills/min
 on seed 512008 over two rounds. Seed 512022 overlapped the second identical-build
@@ -339,7 +339,9 @@ Each pair ran concurrently on separate physical cores.
 The discount cost 0.19 extra energy per shot. Comparing it to the mean of
 all three weight-1 runs per layout instead gives +1.75 kills/min (SE 2.53)
 and −0.67 points/min. The sign depends on which controls we use. Only
-8 of 661 reproducible top-five decisions changed victim. Keep weight 1.
+8 of 661 reproducible top-five decisions changed victim. The provisional
+default is now 0.6 to favor earlier hits. The effect on live kills/min
+remains uncertain. Track energy per shot and launch frequency together.
 
 To compare historical heuristic menus, export one file per capture map
 and pass files from the same database together. The first usable capture
