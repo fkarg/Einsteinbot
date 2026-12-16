@@ -376,6 +376,50 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
         "time_budget_cuts": time_cuts,
         "threads": args.threads,
     });
+    // Score frozen fits only after replay. Captures can supply held-out paths
+    // beyond the requested fit prefix. Truncated horizons remain visible.
+    if config.estimator.search.trace_birth_labels {
+        let mut menus = Vec::new();
+        for menu in estimator.birth_menus() {
+            let n = menu.paths;
+            let score = |planets: &[Planet]| {
+                let mut row = score_map(world, planets, &observed[..n]);
+                let map = PlanetMap {
+                    planets: planets.to_vec(),
+                };
+                let errors: Vec<_> = paths[n..]
+                    .iter()
+                    .take(64)
+                    .map(|(_, obs)| shot_position_rmse(&map, obs, world_params).ok().flatten())
+                    .collect();
+                row["errors"] = json!(errors);
+                row
+            };
+            let labels: Vec<_> = menu
+                .trials
+                .iter()
+                .map(|trial| {
+                    trial.as_ref().map(|fit| {
+                        let distance_to_truth = fit.planets.last().and_then(|p| {
+                            world
+                                .truth
+                                .iter()
+                                .map(|q| distance(p, q))
+                                .min_by(f64::total_cmp)
+                        });
+                        json!({
+                            "gain": fit.gain, "ms": fit.ms, "result": score(&fit.planets),
+                            "new_dist": distance_to_truth
+                        })
+                    })
+                })
+                .collect();
+            menus.push(
+                json!({"n":n, "gap":menu.gap, "parent":score(&menu.parent), "labels":labels}),
+            );
+        }
+        out.work["birth_menus"] = json!(menus);
+    }
     out
 }
 
@@ -547,6 +591,43 @@ mod tests {
     use super::*;
     use crate::world::{Decision, Ev};
     use einsteinbot::protocol::Point;
+
+    #[test]
+    fn discarded_birth_trials_score_future_paths_without_changing_the_search() {
+        let args = parse(
+            ["--world", "synth:7001", "--paths", "4"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        let world = world::load(&args.world, 4, &args.db).unwrap();
+        let mut config = Config::default();
+        config.estimator.search.joint_refits = 1;
+        let plain = replay(&world, &config, &args);
+        assert!(plain.work.get("birth_menus").is_none());
+        config.estimator.search.trace_birth_labels = true;
+        let traced = replay(&world, &config, &args);
+        assert_eq!(traced.work["evaluations"], plain.work["evaluations"]);
+        for (a, b) in traced.after_path.iter().zip(&plain.after_path) {
+            assert_eq!(a.planets, b.planets);
+        }
+        let menus = traced.work["birth_menus"].as_array().unwrap();
+        assert!(
+            menus
+                .iter()
+                .any(|m| m["labels"].as_array().unwrap().len() == 3)
+        );
+        let first = &menus[0];
+        assert_eq!(first["n"], 1);
+        assert_eq!(
+            first["labels"][0]["result"]["errors"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
 
     #[test]
     fn contact_score_uses_only_paths_before_the_recorded_decision() {

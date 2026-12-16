@@ -466,12 +466,27 @@ fn birth_features(candidate: &Candidate, theta: &[[f64; 3]], best: f64, rank: us
     ]
 }
 
+/// Offline joint fit, including valid fits that lost to the parent map.
+pub struct BirthTrial {
+    pub gain: f64,
+    pub planets: Vec<Planet>,
+    pub ms: f64,
+}
+
+/// All starts from one search state. No truth or future observations enter these fits.
+pub struct BirthMenu {
+    pub paths: usize,
+    pub parent: Vec<Planet>,
+    pub gap: f64,
+    pub trials: Vec<Option<BirthTrial>>,
+}
+
 fn birth_labels(
     teacher: &Fit,
     partials: &[Partial],
     base: &[[f64; 3]],
     threads: usize,
-) -> Option<Vec<Option<f64>>> {
+) -> Option<Vec<Option<BirthTrial>>> {
     let budget = Budget {
         evaluations: 90,
         deadline: None,
@@ -479,6 +494,7 @@ fn birth_labels(
     };
     let parent = mode_at(teacher, base)?.log_evidence;
     Some(par_map(partials, threads, |partial| {
+        let started = Instant::now();
         let (theta, _) = teacher.refine(&partial.theta, &budget)?;
         if any_overlap(&theta)
             || (partial.source == Source::Contact
@@ -489,7 +505,11 @@ fn birth_labels(
             return None;
         }
         let gain = mode_at(teacher, &theta)?.log_evidence - parent;
-        (gain.is_finite() && gain > 0.0).then_some(gain)
+        gain.is_finite().then(|| BirthTrial {
+            gain,
+            planets: theta.into_iter().map(planet_at).collect(),
+            ms: started.elapsed().as_secs_f64() * 1000.,
+        })
     }))
 }
 
@@ -534,6 +554,7 @@ impl Slice<'_> {
 #[derive(Default)]
 pub(super) struct Search {
     pub ray_work: RayWork,
+    pub birth_menus: Vec<BirthMenu>,
     /// Every path so far (full rows, floor noise).
     paths: Vec<Shot>,
     rows: RowIndex,
@@ -921,11 +942,12 @@ impl Search {
                     .filter(|c| c.chi2.is_some_and(f64::is_finite))
                     .collect();
                 ranked.sort_by(|a, b| a.chi2.unwrap().total_cmp(&b.chi2.unwrap()));
-                let widen = slice.tuning.probe_joint_births
+                let shortlist_limit = if slice.tuning.probe_joint_births
                     || slice.tuning.learned_birth_weights.is_some()
-                    || slice.tuning.trace_birth_labels;
-                let shortlist_limit = if widen {
+                {
                     slice.tuning.joint_refits.saturating_mul(2)
+                } else if slice.tuning.trace_birth_labels {
+                    slice.tuning.joint_refits.saturating_mul(2).max(3)
                 } else {
                     slice.tuning.joint_refits
                 };
@@ -966,16 +988,29 @@ impl Search {
                         }
                     })
                     .collect();
-                if slice.tuning.trace_birth_labels && !features.is_empty() {
+                if slice.tuning.trace_birth_labels && features.len() >= 2 {
                     // This teacher runs only for deterministic label collection. No costs, points,
                     // or outcomes flow into the real shortlist or search statistics.
                     let teacher = Fit::new(&shots, world, cancelled, false, vec![])
                         .with_contacts(&self.contacts);
-                    let labels = birth_labels(&teacher, &partials, &self.theta, slice.threads);
+                    let trials = birth_labels(&teacher, &partials, &self.theta, slice.threads);
+                    let labels = trials.as_ref().map(|list| {
+                        list.iter()
+                            .map(|t| t.as_ref().map(|t| t.gain).filter(|g| *g > 0.))
+                            .collect::<Vec<_>>()
+                    });
                     eprintln!(
                         "birth-labels {}",
                         serde_json::json!({"features": features, "evidence_gain": labels})
                     );
+                    if let Some(trials) = trials {
+                        self.birth_menus.push(BirthMenu {
+                            paths: self.paths.len(),
+                            parent: self.theta.iter().copied().map(planet_at).collect(),
+                            gap: features[1][1],
+                            trials,
+                        });
+                    }
                 }
                 if let Some(weights) = slice.tuning.learned_birth_weights
                     && !features.is_empty()

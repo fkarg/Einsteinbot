@@ -49,7 +49,7 @@ pub use fog::{
 pub use residual::{
     GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel, ResidualPosterior,
 };
-pub use search::{BreadthWork, RayWork};
+pub use search::{BirthMenu, BirthTrial, BreadthWork, RayWork};
 pub use tuning::SearchTuning;
 pub use work::{CeilingViolation, Part, PartCeilings, PartReport, UpdateReport};
 
@@ -732,6 +732,11 @@ impl Estimator {
     /// Work of the full-row refits of the map epoch so far.
     pub fn polish_work(&self) -> PolishWork {
         self.polish_work
+    }
+
+    /// Frozen alternatives from deterministic replay with trace_birth_labels enabled.
+    pub fn birth_menus(&self) -> &[BirthMenu] {
+        &self.search.birth_menus
     }
 
     /// Post-opening first-candidate trials and backup use.
