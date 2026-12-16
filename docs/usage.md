@@ -352,6 +352,7 @@ Run [discovery experiments](experiment-guide.md#discovery-under-continuous-arriv
 
 ```sh
 cargo build --bin devtool
+python3 scripts/discovery_panel.py base one two adaptive adaptive2 probe --recorded --threads 2 > recorded.jsonl
 python3 scripts/discovery_panel.py clearance early after2 --paths 96 --period-ms 45 > timing.jsonl
 python3 scripts/discovery_panel.py base adaptive one --threads 2 --period-ms 45 --reps 2 > paced.jsonl
 python3 scripts/paired_compare.py paced.jsonl --base base --metric at.160.explored_ratio --tie at.160.explored_ratio=0.005
@@ -359,11 +360,25 @@ python3 scripts/discovery_panel.py base rays paths spawns both potential --perio
 python3 scripts/paired_compare.py births.jsonl --base base --metric at.112.explored_ratio
 ```
 
-The default checkpoints are 8, 12, 13, 64, 112 and 160 paths. Override them with `--checkpoints` and set the final checkpoint with `--paths`. Paced replay needs one extra path. At checkpoint N it scores the latest map published by N × period against coverage from the first N paths. Check `at.N.paths_fitted` for lag. Summary timing, work counters and drain include the extra arrival. Pass `--opening-quality` for the older time-weighted opening metrics. With `--period-ms 0`, each checkpoint uses a settled fit.
+The `one` arm is the live default. The historical `base` arm and the timing and guided discovery arms keep three candidates for reproducibility. Use `--single-refit` when comparing those arms at the live breadth. The `two` arm fits two. The `probe` arm ranks two with short joint fits when budget permits and fully refits one.
 
-The `adaptive` arm starts with the leading candidate when another path arrives with discovery still pending. It can compare backups after weak evidence or on a second slice without a new arrival after the opening. Use `--single-refit` to hold the shortlist at one across timing and guided discovery arms.
+The default checkpoints are 8, 12, 13, 64, 112 and 160 paths. Override them with `--checkpoints` and set the final checkpoint with `--paths`. Paced replay needs one extra path. At checkpoint N it scores the latest map published by the next arrival against coverage from the first N paths. That deadline is N × period for fixed pacing. With `--recorded` the first distinct path sets time zero, simultaneous timestamps stay together and backwards timestamps fail. Check `at.N.paths_fitted` for lag. Summary timing, work counters and drain include the extra arrival. Pass `--opening-quality` for the older time-weighted opening metrics. With `--period-ms 0`, each checkpoint uses a settled fit.
 
-The timing arms hold spawn clearance fixed. Use `base early_paths` for the same comparison with only path crossings. The `one` arm narrows the joint birth shortlist to one. The `rays` arm tries one centre where unexplained accelerations from distinct paths intersect. The `paths` and `spawns` arms additionally screen that proposal against surviving ticks or spawn clearance. The `both` arm uses both screens. The `potential` arm also downranks a potential spread beyond 40. The ordinary evidence comparison still decides adoption. The `rays` counters track new proposals, shortlist placements (including reuse and backups) and accepted births. A later fit may move or remove an accepted planet.
+The `adaptive` arm starts with the leading candidate when another path arrives with discovery still pending. It can compare backups after weak evidence or on a second slice without a new arrival after the opening. The `adaptive2` arm keeps one backup instead of two.
+
+The timing arms hold spawn clearance fixed. Use `base early_paths` for the same comparison with only path crossings. The `rays` arm tries one centre where unexplained accelerations from distinct paths intersect. The `paths` and `spawns` arms additionally screen that proposal against surviving ticks or spawn clearance. The `both` arm uses both screens. The `potential` arm also downranks a potential spread beyond 40. The ordinary evidence comparison still decides adoption. The `rays` counters track new proposals, shortlist placements (including reuse and backups) and accepted births. A later fit may move or remove an accepted planet.
+
+### Replaying decisions and discarded fits
+
+```sh
+target/debug/devtool schedule --world capture:186 --paths 161 --threads 3 --recorded --target-lags 0,1,2,4,8,16 --target-oracle > shots.jsonl
+python3 scripts/birth_alternatives.py capture:55 capture:61 --threads 2 > alternatives.jsonl
+python3 scripts/discovery_stalls.py einsteinbot.sqlite3 > stalls.jsonl
+```
+
+The last schedule row contains `target_lags.decisions` for the recorded dispatches before the last path arrival. Each lag requests the newest map at least that many fitted paths behind the latest available publication. Missing older maps omit that lag. Compare the same dispatches across lags. A null choice means the policy did not fire. The optional oracle gives targeting the disclosed map. These geometric outcomes use default targeting on a frozen roster with the recorded energy and no prepared shots, energy-wait forecast or simulated feedback. Estimator config still applies.
+
+The alternatives script scores a frozen first choice and its backups on explored gravity and up to 64 subsequent paths. Use disclosed captures with at least 64 additional paths for complete horizons. The stall screen reports the first plateau and the first infeasible map per capture, bot and epoch. See [measurements and limitations](experiment-guide.md#stalls-and-the-overlap-barrier).
 
 ## Paired games on jolly
 

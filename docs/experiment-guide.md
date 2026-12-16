@@ -1001,6 +1001,246 @@ and .544 on the narrow arm’s history. Even three candidates localized
 only 10–11 planets on that second history. Narrowing alone cannot
 explain the live gap. These are two histories of one selected layout.
 
+### One candidate in live play and recorded timing
+
+The live default changed in `773e0d1`. The independent audit still tries
+three. The main question was whether narrowing hurt kills per minute.
+The earlier eight pairs informed that choice and are excluded from the
+fresh check.
+
+**Live regression check.** We fixed the sample at 18 new paired layouts
+(seeds 517101–18) and reused the two release binaries and mixed field
+above. Each game lasted 40 seconds at rate 4. Each bot had two logical
+CPUs. Two pairs ran simultaneously on Jolly, sharing physical cores via
+SMT. Arm order and focal seat were randomized. All 18 pairs matched
+layouts, initial spawns and seats. One-minute load at game boundaries
+ranged from 0.78 to 17.95. These runs precede the overlap correction.
+
+| Mean per layout | Three | One |
+| --- | ---: | ---: |
+| Kills/min | 32.33 | 34.75 |
+| First 15 seconds, kills/min | 12.89 | 16.22 |
+| Remaining 25 seconds, kills/min | 44.00 | 45.87 |
+| Points/min | 39.67 | 40.00 |
+| Shots/min | 75.42 | 72.75 |
+| Focal CPU seconds | 51.70 | 50.89 |
+| Pending paths per decision | 3.37 | 3.76 |
+| Centres localized by 20 s | 20.06 | 22.11 |
+
+Paired kills/min changes in seed order were +22.5, −1.5, +7.5, −7.5,
++15, +9, +9, −9, 0, +16.5, +7.5, +3, −9, −6, +7.5, −16.5, −19.5
+and +15. Ten wins, seven losses and a tie. Mean +2.42, median +5.25,
+sample variance 139.54, SD 11.81, SE 2.78. The exact one-sided paired
+sign-flip test for a decrease gave p=.811. Grouping by simultaneous
+pair batches gave p=.852. The paired 95% bootstrap interval for the
+mean was −3.08 to +7.58. The one-sided 95% lower Student t bound was
+−2.43. This rules out neither a small loss nor bad individual games.
+The correlation between changes in mean queued paths and kills/min was
++.51. A busy game can create both, so this does not establish a benefit
+from staleness.
+
+**Recorded timing.** The same 24 historical layouts as the earlier
+45 ms experiment ran once per arm on Jolly with two workers on separate
+physical cores per replay. The release build based on `773e0d1`
+included the new replay tools and an experimental high-precision retry
+for infeasible starts, identical across arms. The retry was subsequently
+dropped (see below). The numbers compare breadth within that build.
+Timestamps preserve bursts, though replay processes paths individually
+and the live client may batch them. The deadline is the next recorded
+path arrival. Lower explored RMSE relative to flat is better.
+
+| Paths | Three | One | Wins / losses / ties for one (±.005) |
+| ---: | ---: | ---: | ---: |
+| 8 | .3349 | .3368 | 0 / 1 / 23 |
+| 12 | .2678 | .2624 | 2 / 2 / 20 |
+| 13 | .2541 | .2567 | 1 / 2 / 21 |
+| 24 | .1721 | .1741 | 1 / 3 / 20 |
+| 48 | .1484 | .0954 | 14 / 0 / 10 |
+| 64 | .0985 | .0440 | 14 / 1 / 9 |
+| 112 | .0337 | .0174 | 10 / 0 / 14 |
+| 160 | .0319 | .0029 | 8 / 0 / 16 |
+
+At 160 the mean change was −.0290 (95% layout bootstrap interval −.0557
+to −.0078), median −.00033 (−.00763 to −.00005), sample SD .0601,
+Wilcoxon p=.0026. Most layouts were already accurate. CPU dropped on
+all 24, averaging 108.4 to 92.0 ms/path. Reopened fits dropped from
+27.4 to 4.3. Mean p90 lag changed from 70.4 to 66.8 ms. Mean p99 fell from 182 to 162 ms. A separate
+Caeli dev pass on 55, 93, 512202 and 512208 before the overlap fix gave
+.199 vs .208 at 160, two wins each, 98.7 vs 89.6 ms CPU/path and 176
+vs 215 ms mean p90 lag. Build, load and layouts differ between hosts.
+
+**Value of backups.** A separate Caeli release experiment based on
+`e061487` used one active candidate through 64 settled paths on the 24
+layouts. We gave each distinct start up to 90 extra evaluations offline.
+The comparison covers 734 shortlists, not 734 independent layouts.
+The runner in `48bd561` reproduced the first nine comparisons on 55.
+The alternatives took 67.6 seconds of summed fit time vs 33.1 for the
+leaders, excluding invalid fits. On 97 shortlists a backup improved
+log evidence by at least one over the better of leader and parent. Rank
+two won 74 and rank three won 23. In 86 of 97 cases the leader already
+beat the parent by at least one. On eight held-out captures (59, 60, 68,
+76, 84, 90, 93, 96) a gap below .1 in log relative chi-square found
+11 of 24 such wins while consuming 47% of extra time. Neither signal
+reliably selects the valuable alternatives.
+
+Equal-weighted by layout, choosing the best evidence instead of the
+leading start changed immediate explored error by −.00085 (median
+−.00053, sample SD .00244). Median trajectory position RMSE changed by
+−.221, +.033 and +.032 on the next 8, 32 and 64 paths respectively.
+These comparisons freeze each candidate map. They exclude effects on
+subsequent discovery and the opportunity cost of fitting backups.
+
+**What stale maps cost.** On Caeli we replayed the eight control histories
+from seeds 516301–08, three workers, recorded intervals before path 161,
+rotating arm order. This used the pre-correction dev build. All 286
+dispatches matched across policies. Each re-aim used the same historical
+clock, roster and energy, default targeting, no precomputation or
+energy-wait forecast, and no feedback. These are geometric hits.
+
+| Policy | Shots | Hits | Hits per 100 energy | Median flight ticks on hits |
+| --- | ---: | ---: | ---: | ---: |
+| Three | 135 | 62 | 4.74 | 47 |
+| Adaptive | 136 | 63 | 4.86 | 47 |
+| One | 137 | 66 | 5.18 | 52 |
+| Oracle | 155 | 155 | 11.70 | 83 |
+
+One vs three gained 1.30 percentage points in hits per dispatch averaged
+by layout (95% bootstrap interval −.62 to +3.42, median 0, SD 3.15).
+Through path 15 one found 3 hits vs 32 oracle. At 16–48 it found 9 vs
+53, at 49–96 it found 23 vs 34, at 97–128 it found 18 vs 19 and at
+129–160 it found 13 vs 17. Planets caused 67 of 71 misses. Through
+48 paths, 19 of 51 obstructing disks contained a prior recorded endpoint
+within radius plus .1. Later, 14 of 16 did. An endpoint alone does not
+identify a planet, but these cases are worth checking for missed evidence.
+
+On the same 232 dispatches with enough history for every lag, holding the
+map back another 0, 1, 2, 4, 8 or 16 paths yielded 62, 67, 62, 60, 50
+and 47 hits. Eight and sixteen paths cost hits on seven layouts and tied
+on one. The one-path gain came from only three layouts. Keep targeting
+on the freshest map.
+
+**Conditional breadth.** On 55, 61, 90, 93 and seeds 512202, 512204,
+512205 and 512208 we compared one candidate with two, adaptive up to
+three, adaptive up to two, and a short joint probe of two followed by
+one full fit. At 64 paths one scored .046 against .055, .055, .053 and
+.059. At 160 paths the means were .030, .019, .042, .037 and .004.
+The probe looked promising but its median change was only −.00005.
+A separate check on Caeli with the final solver on 60, 68, 84, 96 and
+512201, 512203, 512206 and 512207 found .084 vs .036 at 64 but .0138
+vs .0145 at 160. The probe helped 96 about as much as it hurt 60.
+Keep this in devtool. Neither the mean nor the direction of a large
+change on one layout appears stable enough to tune a threshold.
+
+**Long histories.** We repeated the eight layouts from the conditional
+breadth check to 384 paths. With the experimental retry, one run on
+512205 ended at 7.220 times flat error with ten spurious planets. The
+other seven were all below .002. The table shows a fresh replay with
+the committed solver and devtool from `31d8b3b`, same host and cadence.
+At 384, one candidate localized all 24 planets on all eight histories.
+It beat three on two layouts with six ties within .005. Capture 90 was
+worse at 160 (.141 vs .0001), recovering by 256. Timing alone changes
+fit order, so one pass does not establish a cure for every late failure.
+
+| Paths | Three | One |
+| ---: | ---: | ---: |
+| 12 | .2087 | .2087 |
+| 24 | .1785 | .1820 |
+| 48 | .1825 | .1049 |
+| 64 | .0974 | .0550 |
+| 112 | .0629 | .0248 |
+| 160 | .0536 | .0375 |
+| 256 | .0904 | .0038 |
+| 384 | .0462 | .0003 |
+
+**Compute sweep.** This small screen used just 55 and 512202 at 64
+paths, one pass each. Each cell gives three candidates / one candidate
+on Jolly, release build with the final guard. Each worker group had its
+own physical cores. At 20 ms, four to eight workers only reduced the
+one-candidate error from .170 to .168 while increasing CPU per path
+from 35 to 41 ms. We have no clear crossover in favour of three.
+
+| Workers | 20 ms | 45 ms | 85 ms | 160 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | .609 / .542 | .251 / .193 | .120 / .069 | .069 / .068 |
+| 2 | .585 / .271 | .251 / .121 | .069 / .069 | .034 / .034 |
+| 4 | .301 / .170 | .121 / .087 | .069 / .069 | .069 / .034 |
+| 8 | .262 / .168 | .075 / .069 | .069 / .069 | .034 / .034 |
+
+On Caeli, the dev build with the experimental retry gave .604 / .567,
+.185 / .089 and .071 / .069 for one worker at 20, 85 and 160 ms.
+With four workers it gave .640 / .570, .141 / .088 and .069 / .034.
+Other local workloads ran concurrently. These checks do not determine
+an optimal live worker count with targeting, I/O and noise estimation.
+
+### Stalls and the overlap barrier
+
+The [stall screen](../scripts/discovery_stalls.py) flags a planet count
+unchanged over 32 paths at or beyond 96, at least 16 unmatched contacts
+and at most two pending paths. These are selection criteria for review,
+not a live trigger. It also flags pairs overlapping by at least five
+units. The latter happened in 85 of 118,578 eligible recorded decisions,
+all from the single-candidate game on seed 516307 (195 captures scanned).
+
+**Mechanism.** The bounded solver's encoding can turn a legal radius
+of 20 into 20.00002. In a regression fixture with centres 35.000001
+apart this invalidated the initial evaluation. With no valid result,
+the solver returned its invalid starting coordinates to the local fit.
+Further joint fits reject overlaps of five or more before taking a step.
+On 516307 the published pair overlapped by 5.00001846 from path 24.
+We infer the same cause from the radius, overlap and frozen search.
+In a reconstruction at 409 paths, moving one centre outward by .000020
+changed 10 localized centres to 24 and error from .618 to .0067 after
+nine discovery slices. At 99 paths moving it by .000010 was insufficient.
+
+**Correction.** In `e328c4a` an invalid decoded fallback with no feasible
+solver evaluation gives way to the original legal map. The overlap
+threshold stays unchanged. Two-worker settled release replay on Caeli
+against `773e0d1` at 160 paths gave the following explored ratios.
+
+| History | Original | Retry at machine epsilon | Keep legal map |
+| --- | ---: | ---: | ---: |
+| 516307 single | .585 | 2.070 | .234 |
+| 512205 | .501 | .00002 | .246 |
+
+The retry was too sensitive to the history. Retrying at 1e−8 gave the
+same checkpoint results as just keeping the map in these two cases.
+The simpler guard still left ten spurious planets on each of these
+selected histories at 160. It prevents this invalid update, without
+guaranteeing recovery from a poor feasible map. At 32 paths on 55, 61,
+97, 186 and 512202, 512205, 512206 and 512208 the final comparison
+used 20.02 vs 20.16 total CPU seconds. Seven layouts matched at all
+five checkpoints. Only 512205 changed, improving at 32 paths.
+
+**Recovery experiments.** We selected 12 snapshots across 10 layouts
+(179, 183, 92, 94, 97 and 516301, 516302, 516305, 516306, 516307).
+A temporary one-worker release experiment rebuilt the prefix from the
+published planets and residual noise, discarded partial fits and gave
+discovery up to 24 uninterrupted slices without a final polish. This
+approximates a restart and cannot restore the complete live solver.
+Mean error fell from .265 to .0679 with one candidate and .0672 with
+three. Stepping used 1.09 vs 2.45 CPU seconds on average. Mean median
+prediction error on the next 16 paths fell from 14.10 to 9.95 and 9.99.
+A blank restart scored .397. Resetting noise to the prior scored .064
+but worsened 516306 from .020 to .364. On the invalid 516307 snapshot,
+more seeds, more rows and widening to six did not unlock the map.
+Test restarting partial work on valid stalled maps before adding any
+automatic reset. Low unmatched counts alone can conceal a bad field.
+
+**Count and starting locations.** Giving the final estimator the known
+server count of 24 in settled replay localized all 24 without spurious
+planets at path 160 on both selected failure histories. This setting
+changes both the cap and the missing-gravity model. Assuming 24 on
+unknown servers would be unsafe. We also ran a synthetic control in the
+temporary branch harness on seeds 7001–06. Each got 96 observations at
+once, the same prior noise and up to 24 slices. Starting empty localized
+23.5 planets on average in 2.44 CPU seconds. Knowing the count alone
+gave 23.67 in 2.43 seconds. With the count and synthetic centres displaced
+by four units at angles equal to their index in radians, all starting
+radii 30, the fit found all 24 in .41 seconds. Mean error ratios were
+.0184, .0339 and .00056. This deliberately favourable synthetic start
+measures the cost of discovery. It does not show how to generate those
+starting positions from observations.
+
 ### Learned BEST experiment and independent replays
 
 The [replay index](../scripts/harness/replay-panel.csv) identifies 172

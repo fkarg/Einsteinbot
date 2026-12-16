@@ -71,7 +71,12 @@ instead of three reduced mean explored gravity error relative to a flat field
 from .491 to .194 at 160 paths on 24 distinct recorded layouts. The two-worker
 release comparison on Jolly used the three- and one-candidate builds based on
 `f88c145` at 45 ms per path. Mean p90 publication lag rose from 47 to 101 ms.
-Eight separate paired live games showed no clear change in kills/min.
+In [18 fresh paired layouts](docs/experiment-guide.md#one-candidate-in-live-play-and-recorded-timing)
+using those builds against Gravitoast and two Einsteinbot versions,
+kills/min went from 32.33 to 34.75. The paired 95% bootstrap interval for
+the difference spans −3.08 to +7.58. These games preceded the
+[overlap fix](docs/experiment-guide.md#stalls-and-the-overlap-barrier)
+in `e328c4a`.
 
 ## Where to go next
 
