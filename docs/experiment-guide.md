@@ -317,6 +317,139 @@ in the recorded game. Uniform choice among all distinct alternatives in that
 window also averaged 22 hits. These are repeated decisions across eight layouts.
 The evidence gives little reason to widen the search or veto a flagged route.
 
+### Replaying the discount across versions
+
+Repeat seeds 512079–82 gave +15, +4, −12 and −1 kills/min. Averaging
+repeats within each layout gives +1 on those four layouts and +4 including
+the original four that motivated the test (median +5.5, sample variance
+27.5, SD 5.24, SE 1.85). The worst layout averaged −5. The first four
+are a screening sample.
+
+The earlier Gravitoast build lacked the upstream native CPU flags. In a
+separate test with those flags on seeds 512095–98, each layout had one
+discount pair and one identical-build pair. All four games on a layout
+had the same planets, initial spawns and focal seat. Pair order alternated.
+Each pair ran concurrently on separate physical cores.
+
+| Trial minus paired control | Kills/min by seed | Mean | Median | Sample variance | SD | SE | Points/min |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Weight 0.6 | −7, −8, +9, −6 | −3 | −6.5 | 64.7 | 8.04 | 4.02 | −5.5 |
+| Weight 1 again | 0, +12, +8, −9 | +2.75 | +4 | 86.2 | 9.29 | 4.64 | +1.5 |
+
+The discount cost 0.19 extra energy per shot. Comparing it to the mean of
+all three weight-1 runs per layout instead gives +1.75 kills/min (SE 2.53)
+and −0.67 points/min. The sign depends on which controls we use. Only
+8 of 661 reproducible top-five decisions changed victim. Keep weight 1.
+
+To compare historical heuristic menus, export one file per capture map
+and pass files from the same database together. The first usable capture
+of each distinct planet layout counts once.
+
+```sh
+devtool aim-rank-data 80:0 > /tmp/aim-80.json
+python3 scripts/harness/bounty_replay.py --weight 0.6 --min-flight 60 /tmp/aim-80.json
+```
+
+The scorer rejects incompatible scores, model-ranked menus and missing
+winner labels. It compares immediate shots against disclosed planets with
+players fixed. The extra `wasted` label checks recorded repositions up to
+the simulated impact using the measured step rate and launch latency.
+It excludes kills from our own shots begun after the decision. Missing
+rates exclude that pair from the timing comparison. Nominal points use
+the bounty recorded at decision time.
+
+On Caeli, captures 80–84, 86–87, 89–96, 98, 183 and 185–187 covered 20
+layouts from five builds. Of 5,562 menus, 5,190 were comparable. At
+weight 1, 4,528 hit the intended player and 3,752 also arrived before a
+recorded reposition. All deltas below are totals relative to weight 1.
+
+| Weight | Minimum original flight (ticks) | Changed | Fixed hits Δ | Hits before reposition Δ | Nominal points Δ | Launch energy Δ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 458 | +8 | +131 | −107 | +434 |
+| 0.3 | 0 | 305 | +7 | +97 | −52 | +437 |
+| 0.6 | 0 | 158 | +7 | +64 | −4 | +353 |
+| 0.8 | 0 | 72 | +4 | +33 | +6 | +218 |
+| 1.2 | 0 | 48 | −1 | −15 | +9 | −130 |
+| 0.6 | 45 | 119 | +6 | +55 | +11 | +309 |
+| 0.6 | 60 | 56 | +2 | +29 | +14 | +127 |
+| 0.6 | 75 | 29 | +2 | +14 | +6 | +67 |
+
+At 0.6, 17 layouts gained and three tied, with 45 of 64 net gains from
+one revision (`a9f3876`). The flight thresholds were explored after
+seeing the aggregate results. These menus include unfired decisions and
+overlap the ranker's training data. They isolate one choice without
+simulating subsequent energy, other players' reactions or changed scores.
+
+A second, temporary release replay ran both full model searches on
+3,498 comparable decisions from the 32 Jolly discount and identical-build
+games above (12 layouts, excluding the repeat of 512079–82). It used the
+captured energy plus one second at rate 4, reconstructed beliefs and
+rounded referee planets for scoring only, without live wave proposals.
+Restore the recorded player ledger when replaying hidden maps in isolation.
+The initial events-only reconstruction missed the boundary and gave every
+victim an unknown bounty. We discarded it.
+
+Weight 0.6 changed 22 controls and 18 victims, gaining five static hits
+and nine after timing (six layouts gained, six tied), costing 23 energy.
+Limiting the change to baseline flights of at least 45 ticks kept all nine
+gains but cost 32 energy. A 60-tick threshold kept seven and cost 31.
+The flight threshold did not save energy here.
+
+### Gravitoast and worker allocation
+
+The older Jolly campaign used Gravitoast `1e92d73`. On Jolly, the
+upstream `7aecdfe` native release on loopback and a temporary build forcing
+its remote energy policy both had a 16-byte/s cap. In four rate-4 pairs
+(512084–87) the remote policy changed Gravitoast kills/min from 23.25 to
+27.50 (−5, +3, +9, +10), energy polls from 251 to 69 and CPU seconds from
+12.65 to 21.16 per minute. Launches barely moved (43.25 to 42.50).
+The two policies averaged 1 and 1.5 launches below speed 10, versus 34
+for Bohr. See the upstream [strategy](https://github.com/Xyz00777/Gravitoast/blob/7aecdfee2b3bf6685191ab0933b5a42181f46247/src/strategy.rs)
+for the speed floor. Keep the unmodified native build as the reference.
+This comparison isolates a policy on loopback. It cannot measure network
+latency or the independent effect of native compilation.
+
+On Caeli, a temporary paced release replay at `c374c0e` shared real map
+updates and targeting workers across recorded requests. It omitted transport,
+log writes, live wave proposals and cancellations. With five clients
+(captures 79–80, 142 requests, 402 incoming paths), switching from two
+estimator workers and one aiming worker to one estimator and two aiming
+workers reduced p95 aim latency from 293 to 189 ms but raised maximum
+publication lag from 98 to 282 ms. Keeping two of each gave 183 ms and
+109 ms respectively. Mean explored field RMSE relative to a zero-gravity
+prediction was 0.150, 0.188 and 0.148. The replay used rate 4 in place
+of roughly 5. On capture 90 (eight clients), adding an aiming worker cut
+p95 from 256 to 150 ms, leaving 12 paths pending instead of zero.
+One solo replay of capture 187 diverged despite no pending paths. The
+relative error jumped from 0.017 to 3.116. A reversed-order repeat and
+four further runs did not reproduce it. The cause remains unknown.
+
+We then tested one versus two aiming workers with two estimator workers
+in live four-core Jolly games. The temporary release changed only the
+four-core split in `live_compute_workers` at `0eab3da`. We ran each
+45-second game separately on the same cores, alternating order across
+seeds 512105–08. The three references had two physical cores each, with
+native Gravitoast. All planet and initial spawn fingerprints matched.
+
+| Per-game averages | One aiming worker | Two |
+|---|---:|---:|
+| p95 search plus aim queue (ms) | 178 | 99 |
+| Discarded share of completed and discarded aims | 25.2% | 20.2% |
+| p95 consecutive energy request to reply (ms) | 37.25 | 37.50 |
+| Mean pending paths at decision | 3.25 | 3.17 |
+| CPU seconds | 83 | 84 |
+| Shots/min | 83.7 | 80.0 |
+| Kills/min | 43.3 | 38.0 |
+
+Sampling published physical fields at decisions at least 800 ms apart,
+explored RMSE relative to flat averaged 0.183 versus 0.193 at 2–15 s
+and 0.0126 versus 0.0029 thereafter. The final samples averaged 0.00027
+and 0.00026. Both arms had transient errors and saw different paths.
+Latency improved on every layout. Kills/min changed by −14.7, −10.7,
+−4 and +8 (mean −5.33, median −7.33, variance 98.4, SD 9.92, SE 4.96).
+Keep the current split. Check how often faster aims are actually sent
+before spending the saved time on more search.
+
 ### Predicting the bounty at impact
 
 The server's BEST rule clears a bounty on death and refreshes the set of
@@ -362,6 +495,39 @@ original decisions, clock and award labels fixed. On the first 909 matches,
 32 draws per setting averaged 55, 62, 69 and 83 errors for N = 1, 2, 4 and 8.
 The undelayed forecast made 36 errors against 91 recorded. This isolates
 stale observations without simulating network transport or changed play.
+
+The extended Jolly archive covered 244 distinct layouts in 164 runs.
+We kept complete games with matching client and referee death sequences
+and checked the scoring rule. Among 9,140 matched kills the recorded
+prediction was wrong 250 times. The client forecast made 146 errors.
+On 2,313 matches with a learned duration it reduced errors from 39 to 19.
+On the other 6,827 it reduced errors from 211 to 127 assuming 60 seconds,
+but on 165-second rounds that guess made 19 errors versus 13 recorded.
+
+For unknown durations, `--matches` also reports `unknown_*`. It gives
+equal weight to all 16 possible refresh phases for whole seconds at 60 Hz,
+with separate scores for each and ties retaining the recorded decision.
+That made 164 errors. The fractional vote's mean squared error was 0.0167,
+versus 0.0186 for the binary 60-second guess. These weights are uncalibrated.
+
+On 512095–98 the forecast assuming 60 seconds made 23 errors versus 72
+recorded on 574 matched kills. Including misses, we checked the scheduled
+bonus at nominal arrival for 875 launches whose targets had not already
+moved. Errors fell from 97 to 34. We used the actual death time for a
+matching own kill within five ticks of expected arrival. This diagnostic
+uses recorded play after dispatch to label the forecast.
+
+We also tested the forecast in a temporary model replay on those same
+four layouts. We supplied the client forecast at the hit ranking step,
+leaving the earlier search screen unchanged. The baseline reproduced
+all 1,726 previous model choices. The forecast changed 39 controls and
+17 victims. Three hits gained and three lost after accounting for timing.
+It saved 38 energy and gained 17 estimated points (+5, +6, +4, +2 by
+layout) using the recorded referee bonus at simulated arrival. Shifting
+only that bonus lookup by −8, −4, −1, +1, +4 and +8 ticks gave gains
+of 7–18 points. This holds the subsequent game fixed, including kills
+that could disappear under a different choice. The case for better
+bonus prediction is stronger than the case for more kills/min.
 
 ## Full records
 
