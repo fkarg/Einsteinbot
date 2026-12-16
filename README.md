@@ -50,6 +50,11 @@ Skipping empty rows in the [distance transform](docs/experiment-guide.md#distanc
 saved 14% of that step on macOS and 11% on Jolly across the same three
 synthetic worlds. The 40-world paced replay showed no clear total CPU gain.
 
+[One-time gravity calibration](docs/experiment-guide.md#choosing-a-gravity-loop)
+cut replay CPU from 43.57 to 40.44 seconds on seven Mac captures. Three
+Jolly captures showed little change (76.80 → 76.32 seconds). All 1,251
+exported shot menus and choices matched the `e3379be` baseline.
+
 With [adaptive search and refit timing](docs/experiment-guide.md#measured-aim-pressure)
 (`cb06497` → `d32cf12`), one-core scoring rose from 40.7 to 43.4 kills/min on
 18 other paired layouts. On the same layouts at half a core, mean aim time

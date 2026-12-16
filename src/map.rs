@@ -101,6 +101,55 @@ impl PlanetMap {
         Ok((result, collision))
     }
 
+    pub(crate) fn paired_acceleration_sample<const CHECK_COLLISION: bool>(
+        &self,
+        position: Vec2,
+    ) -> Result<(Vec2, Option<usize>), SingularFieldError> {
+        let mut result = Vec2::default();
+        let mut collision = None;
+        // Independent square roots and divisions can overlap across planets. Accumulate
+        // in server order. Long close approaches amplify tiny rounding differences,
+        // so normalize the direction before multiplying by mass / distance squared.
+        let contribution = |planet: &Planet| {
+            let dx = planet.x - position.x;
+            let dy = planet.y - position.y;
+            let distance_squared = dx * dx + dy * dy;
+            let distance = distance_squared.sqrt();
+            let magnitude = planet.mass / (distance * distance);
+            let acceleration = Vec2::new((dx / distance) * magnitude, (dy / distance) * magnitude);
+            (
+                acceleration,
+                distance == 0.0,
+                CHECK_COLLISION && distance_squared <= planet.radius * planet.radius,
+            )
+        };
+        let mut index = 0;
+        let mut add = |(a, singular, hit): (Vec2, bool, bool)| {
+            if singular {
+                return Err(SingularFieldError {
+                    planet_index: index,
+                });
+            }
+            result.x += a.x;
+            result.y += a.y;
+            if hit && collision.is_none() {
+                collision = Some(index);
+            }
+            index += 1;
+            Ok(())
+        };
+        let (groups, rest) = self.planets.as_chunks::<2>();
+        for group in groups {
+            for term in group.each_ref().map(contribution) {
+                add(term)?;
+            }
+        }
+        for planet in rest {
+            add(contribution(planet))?;
+        }
+        Ok((result, collision))
+    }
+
     /// Spatial Jacobian of acceleration: row is output component, column is position axis.
     pub fn acceleration_jacobian(&self, position: Vec2) -> Result<Matrix2, SingularFieldError> {
         let mut result = Matrix2::default();
@@ -222,6 +271,25 @@ mod tests {
             map.acceleration_sample::<true>(Vec2::new(2.0, 0.0)),
             Err(SingularFieldError { planet_index: 1 }),
         );
+    }
+
+    #[test]
+    fn paired_gravity_matches_server_order_including_contacts_and_singularities() {
+        let mut map = PlanetMap { planets: vec![] };
+        for n in 0..=32 {
+            let bits = |(a, hit): (Vec2, Option<usize>)| (a.x.to_bits(), a.y.to_bits(), hit);
+            for p in (0..100)
+                .map(|k| Vec2::new(0.13 * k as f64, 3.9))
+                .chain(map.planets.iter().map(|p| Vec2::new(p.x, p.y)))
+            {
+                assert_eq!(
+                    map.acceleration_sample::<true>(p).map(bits),
+                    map.paired_acceleration_sample::<true>(p).map(bits),
+                );
+            }
+            map.planets
+                .push(planet((n % 11) as f64, n as f64 * 0.3, 2.0, 1.7 * n as f64));
+        }
     }
 
     fn planet(x: f64, y: f64, radius: f64, mass: f64) -> Planet {

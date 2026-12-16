@@ -98,6 +98,30 @@ had a median paired change of −0.03 ms CPU per path (95% bootstrap interval
 (−1.55 to +1.01). No layout moved by over 100 ms. Time-averaged explored
 RMSE relative to flat changed by +0.00031 (−0.00028 to +0.00080).
 
+### Choosing a gravity loop
+
+Computing two planet contributions together while adding them in server
+order cut CPU by 6.4% on seven Mac captures with heuristic ranking. Batches
+of four gave no benefit. Always using pairs with model ranking on eight
+different Jolly captures increased CPU by 0.8%. These workloads differ, so
+the results alone cannot identify the cause of the difference.
+
+We compared release builds of `devtool aim-pool-data --ranker model` against
+`e3379be`, including both the distance transform change and the
+[per-worker selector](runtime-contracts.md#target-selection-and-shot-verification).
+Each capture ran in a fresh process with one Rayon worker. We alternated
+build order. All exported values except timings matched.
+
+| Host and workload | Menus | Process CPU seconds before → after | Paired loop selected |
+|---|---:|---:|---:|
+| arm64 macOS, captures 79–85, rate 4 | 808 | 43.57 → 40.44 | 7 of 7 |
+| Jolly, first three baseline games of the re-aim pilot, rate 8, one pinned core | 443 | 76.80 → 76.32 | 2 of 3 |
+
+The selector counts came from instrumented builds, in a separate run on
+macOS. These are replay costs including calibration and export. The Jolly
+difference is too small to establish a speedup. The live rate-4 games below
+used the original loop throughout.
+
 ### Rate 4 on two and four cores
 
 Release builds on Jolly compared one change at a time with `e3379be`.

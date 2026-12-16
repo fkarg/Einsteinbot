@@ -86,6 +86,16 @@ sequenceDiagram
 
 ## Target selection and shot verification
 
+For exact shots through `simulate_shot_with_players`, each worker starts with
+the original gravity loop. Below 12 planets it always uses that loop.
+Otherwise the worker times both loops on the first eligible trajectory and
+every 128th thereafter until it has 16 pairs. It alternates order and returns
+the original result during measurement. Any trajectory disagreement locks
+the original loop immediately. The paired loop must beat the original by
+more than 3% on at least 12 samples to win. The choice lasts for the thread’s
+lifetime across rounds. Both loops normalize and accumulate in server order.
+The choice happens once per trajectory, outside the substep loop.
+
 Online residual-corrected targeting uses progressively published wave candidates by default. A single shared route worker starts at placement and publishes checkpoints for 4, 8 and 17 speed rows over a 144-tick horizon. It uses a shallow quadtree for coarse proposals and ordinary physics to confirm routes. It retains the existing nominal 10% duty schedule. Aim dispatch continues using the normal full search, command budget, race forecast, centring and send-time checks. A cache entry supplies an exact path only on the same launch point and published belief. Each path is checked against the current roster, and an unresolved path prefix needs a fresh integration. With a changed belief, the controls are proposals and are simulated again. A respawn or map boundary clears the batch. The wave uses the ordinary forecast and leaves the legacy projectile worker idle. `--no-precompute-targets` selects ordinary search alone. `devtool play-wave` also supports alternative proposal backends for measurements.
 
 The wave gives ordinary targeting more candidate shots. Each verified hit

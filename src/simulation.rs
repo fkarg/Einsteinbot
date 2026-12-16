@@ -1,3 +1,4 @@
+mod gravity;
 use crate::estimator::ResidualCorrection;
 use crate::map::{PlanetMap, Vec2};
 use crate::protocol::{Point, ServerEvent};
@@ -148,6 +149,44 @@ fn simulate_shot_with_players(
     players: &[(u32, Vec2)],
     player_radius: f64,
 ) -> Result<PredictedTrajectory, String> {
+    let single = || {
+        exact_shot::<false>(
+            map,
+            correction,
+            shot,
+            world,
+            max_samples,
+            players,
+            player_radius,
+        )
+    };
+    // Calibrate on substantial fields. Opening shots with few planets are cheap
+    // and can favour a different loop from the mature map.
+    if map.planets.len() < 12 {
+        return single();
+    }
+    gravity::select(single, || {
+        exact_shot::<true>(
+            map,
+            correction,
+            shot,
+            world,
+            max_samples,
+            players,
+            player_radius,
+        )
+    })
+}
+
+fn exact_shot<const PAIRED: bool>(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    shot: &ShotObservation,
+    world: WorldParameters,
+    max_samples: usize,
+    players: &[(u32, Vec2)],
+    player_radius: f64,
+) -> Result<PredictedTrajectory, String> {
     simulate_with_field(
         shot,
         world,
@@ -156,9 +195,9 @@ fn simulate_shot_with_players(
         player_radius,
         |position, check_collision| {
             if check_collision {
-                field::<true>(map, correction, position)
+                field::<true, PAIRED>(map, correction, position)
             } else {
-                field::<false>(map, correction, position)
+                field::<false, false>(map, correction, position)
             }
         },
     )
@@ -191,9 +230,9 @@ pub fn simulate_wave_ray(
                 }
                 Ok((gravity, None))
             } else if check_collision {
-                field::<true>(map, correction, position)
+                field::<true, false>(map, correction, position)
             } else {
-                field::<false>(map, correction, position)
+                field::<false, false>(map, correction, position)
             }
         },
     )
@@ -278,7 +317,7 @@ fn launch_state(
     shot: &ShotObservation,
 ) -> Result<(Vec2, Vec2, Vec2), String> {
     let (position, velocity) = launch_kinematics(shot)?;
-    let (acceleration, _) = field::<false>(map, correction, position)?;
+    let (acceleration, _) = field::<false, false>(map, correction, position)?;
     Ok((position, velocity, acceleration))
 }
 
@@ -588,14 +627,17 @@ fn to_point(point: Vec2) -> Point {
 }
 
 /// The planets' field at `position` plus the correction there.
-fn field<const CHECK_COLLISION: bool>(
+fn field<const CHECK_COLLISION: bool, const PAIRED: bool>(
     map: &PlanetMap,
     correction: Option<&ResidualCorrection>,
     position: Vec2,
 ) -> Result<(Vec2, Option<usize>), String> {
-    let (mut a, collision) = map
-        .acceleration_sample::<CHECK_COLLISION>(position)
-        .map_err(|error| error.to_string())?;
+    let (mut a, collision) = if PAIRED {
+        map.paired_acceleration_sample::<CHECK_COLLISION>(position)
+    } else {
+        map.acceleration_sample::<CHECK_COLLISION>(position)
+    }
+    .map_err(|error| error.to_string())?;
     if let Some(correction) = correction {
         let c = correction.at(position);
         a.x += c.x;
@@ -613,7 +655,7 @@ fn integrate_substep<const CHECK_COLLISION: bool>(
     substeps_per_tick: usize,
 ) -> Result<Option<usize>, String> {
     step_with_field(position, velocity, acceleration, substeps_per_tick, |p| {
-        field::<CHECK_COLLISION>(map, correction, p)
+        field::<CHECK_COLLISION, false>(map, correction, p)
     })
 }
 
