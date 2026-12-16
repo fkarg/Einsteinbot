@@ -26,6 +26,9 @@ class PairedCompareTests(unittest.TestCase):
     def test_reads_nested_and_flat_rows_and_censors_unreached_times(self):
         self.assertEqual(value(run("a", 1, "w", 700.0), "sustained_field_threshold_ms"), 700.0)
         self.assertEqual(value(run("a", 1, "w", None), "sustained_field_threshold_ms"), 2720.0)
+        recorded = run("a", 1, "w", None)
+        recorded["r"].update(period_ms=None, recorded_ms=2318)
+        self.assertEqual(value(recorded, "sustained_field_threshold_ms"), 2318)
         flat = {"arm": "a", "rep": "1", "world": "capture:186:0", "recall2": 9,
                 "polish": {"completed": 27}}
         self.assertEqual(value(flat, "recall2"), 9)

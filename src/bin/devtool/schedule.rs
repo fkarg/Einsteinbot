@@ -65,6 +65,7 @@ fn opening_quality(
     publications: Vec<(f64, Vec<Planet>)>,
     end_ms: f64,
 ) -> serde_json::Value {
+    let publications = &publications[..publications.partition_point(|(ms, _)| *ms <= end_ms)];
     let rmse = |planets| {
         let belief = MapBelief::new(PlanetMap { planets }, None);
         score_field(&truth, &belief, prefix, WorldParameters::default())?
@@ -130,6 +131,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorded_arrivals_preserve_bursts_and_reject_clock_reversal() {
+        assert_eq!(
+            recorded_offsets([500, 500, 531, 590].into_iter()).unwrap(),
+            [0, 0, 31, 90]
+        );
+        assert!(recorded_offsets([500, 560, 520].into_iter()).is_err());
+    }
+
+    #[test]
     fn deadline_excludes_late_publications_and_preserves_a_lagging_prefix() {
         let feed = vec![(20., 1, vec![]), (29., 1, vec![]), (31., 3, vec![])];
         assert!(available(&feed, 19.).is_none());
@@ -167,6 +177,27 @@ mod tests {
         let mut estimator = Estimator::default();
         let hit = observe_path(&mut estimator, events[..2].iter(), &path, &never).unwrap();
         assert_eq!(hit.unmatched_contacts, 0);
+    }
+
+    #[test]
+    fn opening_quality_ignores_publications_after_the_last_arrival() {
+        let late = (
+            11.,
+            vec![Planet {
+                x: 100.,
+                y: 100.,
+                mass: 1000.,
+                radius: 21.,
+            }],
+        );
+        let result = opening_quality(
+            PlanetMap { planets: vec![] },
+            &[],
+            vec![(10., vec![]), late],
+            10.,
+        );
+        assert_eq!(result["publications"], 1);
+        assert!(result["first_planet_ms"].is_null());
     }
 
     #[test]
@@ -212,6 +243,24 @@ mod tests {
     }
 }
 
+// Preserve simultaneous arrivals. No estimator time is available between them.
+fn recorded_offsets(times: impl Iterator<Item = i64>) -> Result<Vec<u64>, String> {
+    let mut offsets = Vec::new();
+    let mut first = None;
+    for ts in times {
+        let start = *first.get_or_insert(ts);
+        let offset = ts
+            .checked_sub(start)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or("invalid path timestamp")?;
+        if offsets.last().is_some_and(|&prev| offset < prev) {
+            return Err("path timestamps run backwards".into());
+        }
+        offsets.push(offset);
+    }
+    Ok(offsets)
+}
+
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut spec, mut config_path, mut db) =
         (String::new(), None, "einsteinbot.sqlite3".to_owned());
@@ -219,6 +268,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut score_opening = false;
     let mut drain = false;
     let mut checkpoints = Vec::new();
+    let mut recorded = false;
+    let mut target_lags = Vec::new();
+    let mut target_oracle = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -233,11 +285,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     checkpoints.push(n.parse::<usize>().map_err(|e| e.to_string())?);
                 }
             }
+            "--recorded" => recorded = true,
+            "--target-oracle" => target_oracle = true,
+            "--target-lags" => {
+                for n in value()?.split(',') {
+                    target_lags.push(n.parse::<usize>().map_err(|e| e.to_string())?);
+                }
+            }
             "--drain" => drain = true,
             "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000)] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain] [--checkpoints 8,12,64,112,160]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000) | --recorded] [--target-lags 0,1,2,4,8,16 [--target-oracle]] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain] [--checkpoints 8,12,64,112,160]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
                 );
                 return Ok(());
             }
@@ -256,7 +315,28 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let never = AtomicBool::new(false);
     let shots = world.paths();
     let total = shots.len().min(paths);
-    let period = Duration::from_millis(period_ms);
+    if total == 0 || (recorded && !world.is_capture()) {
+        return Err("schedule needs paths and --recorded needs a capture".into());
+    }
+    if !target_lags.is_empty() && (!recorded || threads == 0) {
+        return Err("--target-lags requires --recorded and positive --threads".into());
+    }
+    if target_oracle && target_lags.is_empty() {
+        return Err("--target-oracle requires --target-lags".into());
+    }
+    let offsets = if recorded {
+        recorded_offsets(shots[..total].iter().map(|(i, _)| world.events[*i].ts))?
+    } else {
+        (0..total).map(|i| period_ms * i as u64).collect()
+    };
+    let end_ms = if recorded {
+        offsets[total - 1]
+    } else {
+        period_ms * total as u64
+    };
+    if score_opening && end_ms == 0 {
+        return Err("opening quality requires positive duration".into());
+    }
     let recall = |e: &Estimator| {
         let planets = e.belief().map_or(vec![], |b| b.map.planets.clone());
         let hit = world
@@ -273,9 +353,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let preempt = Arc::new(AtomicBool::new(false));
     let timer = {
         let preempt = Arc::clone(&preempt);
+        let arrivals = offsets.clone();
         std::thread::spawn(move || {
-            for n in 1..total {
-                let arrival = t0 + period * n as u32;
+            for &ms in &arrivals[1..] {
+                let arrival = t0 + Duration::from_millis(ms);
                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
                 preempt.store(true, Ordering::SeqCst);
             }
@@ -287,15 +368,15 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut completed = 0;
     let mut recovery_steps = 0;
     let mut publications = Vec::new();
+    let mut timed_beliefs = Vec::new();
     let mut record = |belief: Option<MapBelief>| {
-        if (score_opening || !checkpoints.is_empty())
-            && let Some(belief) = belief
-        {
-            publications.push((
-                t0.elapsed().as_secs_f64() * 1e3,
-                belief.paths_fitted.unwrap_or(0),
-                belief.map.planets,
-            ));
+        let Some(belief) = belief else { return };
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        if !target_lags.is_empty() {
+            timed_beliefs.push((ms, belief.clone()));
+        }
+        if score_opening || !checkpoints.is_empty() {
+            publications.push((ms, belief.paths_fitted.unwrap_or(0), belief.map.planets));
         }
     };
     let mut phase_ms = std::collections::BTreeMap::new();
@@ -307,7 +388,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let mut cursor = 0;
     for (n, &(index, _)) in shots.iter().take(total).enumerate() {
-        let arrival = t0 + period * n as u32;
+        let arrival = t0 + Duration::from_millis(offsets[n]);
         loop {
             preempt.store(false, Ordering::SeqCst);
             if Instant::now() >= arrival {
@@ -360,10 +441,25 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     record_work(&estimator);
     let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "recovery_steps": recovery_steps,
                "pending_at_arrival": pending_at_arrival, "part_ms":phase_ms,"rays":estimator.ray_work(),"breadth":estimator.breadth_work(), "worst_publish_lag_ms": q(1.0),
-               "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
+               "p99_lag_ms": q(0.99), "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
                "cpu_per_path_ms": cpu_per_path_ms, "polish": work, "slice_stops": estimator.slice_stops(),
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,
                "polish_gap_ms_median": gaps.get(gaps.len() / 2), "polish_gap_ms_worst": gaps.last()});
+    if recorded {
+        summary["period_ms"] = serde_json::Value::Null;
+        summary["recorded_ms"] = json!(end_ms);
+    }
+    if !target_lags.is_empty() {
+        summary["target_lags"] = crate::counterfactual::report(
+            &world,
+            &timed_beliefs,
+            &target_lags,
+            threads,
+            &db,
+            total,
+            target_oracle,
+        )?;
+    }
     if drain {
         // Do not feed the extra publications into the timed opening score.
         let start = Instant::now();
@@ -384,11 +480,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .collect();
         let mut rows = Vec::new();
         for n in checkpoints.into_iter().filter(|&n| n > 0 && n < total) {
-            let deadline = n as f64 * period_ms as f64;
+            let deadline = offsets[n] as f64;
             let (fitted, planets) = available(&publications, deadline)
                 .map_or((0, &[][..]), |(_, k, p)| (*k, p.as_slice()));
             let mut row = crate::eval::score_map(&world, planets, &observations[..n]);
             row["paths"] = json!(n);
+            row["deadline_ms"] = json!(offsets[n]);
             row["paths_fitted"] = json!(fitted);
             rows.push(row);
         }
@@ -406,7 +503,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             },
             &prefix,
             publications.into_iter().map(|(t, _, p)| (t, p)).collect(),
-            (period_ms * total as u64) as f64,
+            end_ms as f64,
         );
     }
     println!("{summary}");

@@ -5,7 +5,7 @@ Reads JSON lines with an arm, a repeat, a world and metrics, either flat
 (`{"arm", "rep", "world", ...metrics}`, as `jq '. + {arm, rep}'` writes) or nested
 (`{"arm", "rep", "world_arg", "r": {...}}`, as scripts/paced_panel.sh writes). Metrics are looked
 up in the row, its `r`, and their `opening_quality`; dotted names index nested objects. A missing
-`*_ms` time (threshold never reached) is censored at the end of the replay (`paths * period_ms`).
+`*_ms` time (threshold never reached) is censored at the end of the replay (`recorded_ms` or `paths * period_ms`).
 
 For every metric and every arm against the base arm it reports the per-layout difference of the
 repeat means; the panel mean and median difference with a layout-level bootstrap interval
@@ -55,6 +55,8 @@ def value(row, metric):
                 v = v.get(part) if isinstance(v, dict) else None
             if v is None and metric.endswith("_ms"):
                 r = row.get("r", row)
+                if "recorded_ms" in r:
+                    return float(r["recorded_ms"])
                 if "paths" in r and "period_ms" in r:
                     return float(r["paths"] * r["period_ms"])
             return v

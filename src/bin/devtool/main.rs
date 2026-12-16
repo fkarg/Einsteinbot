@@ -6,6 +6,7 @@ mod aim_pilot;
 mod aim_pool;
 mod aim_rank;
 mod config;
+mod counterfactual;
 mod degrade;
 mod eval;
 mod firing;

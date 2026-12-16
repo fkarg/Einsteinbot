@@ -191,7 +191,7 @@ pub fn fly_choice(truth: &PlanetMap, state: &BotState, choice: Option<ShotChoice
     o
 }
 
-fn miss_distance(
+pub(super) fn miss_distance(
     points: &[Point],
     players: &[(u32, Vec2)],
     own: u32,

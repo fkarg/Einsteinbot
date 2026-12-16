@@ -7,12 +7,15 @@ import subprocess
 import tempfile
 
 ARMS = {
-    "base": {},
+    "base": {"search": {"joint_refits": 3}},
+    "two": {"search": {"joint_refits": 2}},
     "early_paths": {"removal_after_slices": 0},
     "clearance": {"spawn_removal": "clearance"},
     "early": {"spawn_removal": "clearance", "removal_after_slices": 0},
     "after2": {"spawn_removal": "clearance", "removal_after_slices": 2},
-    "adaptive": {"search": {"adaptive_joint": True}},
+    "adaptive": {"search": {"adaptive_joint": True, "joint_refits": 3}},
+    "adaptive2": {"search": {"joint_refits": 2, "adaptive_joint": True}},
+    "probe": {"search": {"joint_refits": 1, "probe_joint_births": True}},
     "one": {"search": {"joint_refits": 1}},
     "contact": {"search": {"contact_seeds": True}},
     "rays": {"search": {"ray_seed": True}},
@@ -43,12 +46,16 @@ def main():
     parser.add_argument("--paths", type=int, default=160)
     parser.add_argument("--checkpoints", default="8,12,13,64,112,160")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--period-ms", type=int, default=85, help="0 for settled eval")
+    pace = parser.add_mutually_exclusive_group()
+    pace.add_argument("--recorded", action="store_true", help="Replay original path timestamps")
+    pace.add_argument("--period-ms", type=int, default=85, help="0 for settled eval")
     parser.add_argument("--single-refit", action="store_true",
-                        help="Run all arms with one joint birth candidate")
+                        help="Use the live breadth in historical discovery arms")
     parser.add_argument("--opening-quality", action="store_true")
     parser.add_argument("--reps", type=int, default=1)
     args = parser.parse_args()
+    if args.single_refit and any(a in ("adaptive", "adaptive2", "two") for a in args.arms):
+        parser.error("--single-refit would erase the breadth comparison")
     if not args.period_ms and any("removal_after_slices" in ARMS[a] or
                                   "spawn_removal" in ARMS[a] for a in args.arms):
         parser.error("removal comparisons require paced replay (positive --period-ms)")
@@ -63,15 +70,20 @@ def main():
                 start = (i + rep) % len(args.arms)
                 for arm in args.arms[start:] + args.arms[:start]:
                     settings = ARMS[arm].copy()
+                    # Preserve the three-fit control for older timing and seed trials.
+                    search = dict(settings.get("search", {}))
+                    search.setdefault("joint_refits", 3)
                     if args.single_refit:
-                        settings["search"] = dict(settings.get("search", {}), joint_refits=1)
+                        search["joint_refits"] = 1
+                    settings["search"] = search
                     config.write_text(json.dumps({"estimator": settings}))
                     cmd = [args.bin, "schedule" if args.period_ms else "eval",
                            "--config", str(config), "--world", world, "--db", args.db,
                            "--paths", str(paths), "--threads", str(args.threads),
                            "--checkpoints", ",".join(map(str, checkpoints))]
                     if args.period_ms:
-                        cmd += ["--drain", "--period-ms", str(args.period_ms)]
+                        cmd += ["--drain"]
+                        cmd += ["--recorded"] if args.recorded else ["--period-ms", str(args.period_ms)]
                         if args.opening_quality:
                             cmd.append("--opening-quality")
                     else:
