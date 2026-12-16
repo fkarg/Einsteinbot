@@ -31,7 +31,7 @@ HOLDOUT_CAPTURES = [f"capture:{c}:0" for c in range(59, 72)]
 DEFAULTS = {
     "estimator.slices_per_path": 6, "estimator.slice_evaluations": 300,
     "search.seed_significance": 4.0, "search.max_seeds": 8, "search.max_candidates": 24,
-    "search.joint_refits": 3, "search.death_trials": 2, "search.row_cap": 1000,
+    "search.joint_refits": 1, "search.death_trials": 2, "search.row_cap": 1000,
     "search.local_radius": 100.0, "search.local_evaluations": 300,
     "targeting.doom_threshold": 0.04, "targeting.energy_value": 0.0,
     "targeting.bounty_value": 1.0,
@@ -45,7 +45,7 @@ def suggest(trial):
         "search.seed_significance": trial.suggest_float("search.seed_significance", 2.5, 6.0),
         "search.max_seeds": trial.suggest_int("search.max_seeds", 4, 12),
         "search.max_candidates": trial.suggest_int("search.max_candidates", 12, 40),
-        "search.joint_refits": trial.suggest_int("search.joint_refits", 2, 5),
+        "search.joint_refits": trial.suggest_int("search.joint_refits", 1, 5),
         "search.death_trials": trial.suggest_int("search.death_trials", 1, 4),
         "search.row_cap": trial.suggest_int("search.row_cap", 600, 2000, log=True),
         "search.local_radius": trial.suggest_float("search.local_radius", 60.0, 160.0),

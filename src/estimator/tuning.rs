@@ -55,7 +55,7 @@ impl Default for SearchTuning {
             ray_potential: false,
             max_seeds: search::MAX_SEEDS,
             max_candidates: search::MAX_CANDIDATES,
-            joint_refits: search::JOINT_REFITS,
+            joint_refits: 1,
             adaptive_joint: false,
             probe_joint_births: false,
             learned_birth_weights: None,

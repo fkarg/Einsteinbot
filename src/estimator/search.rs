@@ -38,8 +38,8 @@ pub(super) const SEED_SIGNIFICANCE: f64 = 4.0;
 const SEED_SEPARATION: f64 = 100.0;
 pub(super) const MAX_SEEDS: usize = 8;
 const SEED_RADII: [f64; 3] = [20.0, 30.0, 40.0];
-/// Seeds fitted alone that go on to a joint refit.
-pub(super) const JOINT_REFITS: usize = 3;
+/// The independent from-scratch audit keeps a wider shortlist.
+const AUDIT_JOINT_REFITS: usize = 3;
 /// During these opening paths, try the first birth start before backups and publish each birth.
 const OPENING_BIRTH_PATHS: usize = 12;
 /// Weakest planets tried as deaths per level.
@@ -303,7 +303,7 @@ fn births(
     fitted.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut distinct: Vec<[f64; 3]> = Vec::new();
     for (planet, _) in fitted {
-        if distinct.len() < JOINT_REFITS
+        if distinct.len() < AUDIT_JOINT_REFITS
             && !distinct
                 .iter()
                 .any(|other| same_planet(&planet_at(*other), &planet_at(planet)))
@@ -1475,6 +1475,11 @@ mod tests {
     }
 
     #[test]
+    fn default_live_search_jointly_refits_only_the_leader() {
+        assert_eq!(SearchTuning::default().joint_refits, 1);
+    }
+
+    #[test]
     fn only_a_busy_arrival_defers_the_late_shortlist_until_the_next_slice() {
         let shots = shots();
         let stop = AtomicBool::new(false);
@@ -1483,6 +1488,7 @@ mod tests {
             let stats = Stats::default();
             let tuning = SearchTuning {
                 adaptive_joint: adaptive,
+                joint_refits: 3,
                 ..Default::default()
             };
             let mut slice = slice(&stop, &stats, &noise, 1);
