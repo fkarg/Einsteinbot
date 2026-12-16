@@ -269,6 +269,100 @@ The scoring change was +2.7 kills/min (95% interval −3.7 to +9.1).
 The bot still used about 28 CPU seconds in a minute. A smaller path count
 does not measure available CPU time.
 
+## Mixed-field rate-4 pilots
+
+On Jolly, each paired game had a release focal build against Gravitoast
+[`7aecdfe`](https://github.com/Xyz00777/Gravitoast/tree/7aecdfee2b3bf6685191ab0933b5a42181f46247),
+current Einsteinbot `0eab3da` and earlier Einsteinbot `e3379be`. Each bot had
+two physical cores and a 16-byte/s refill cap. The server hid all 24 planets.
+The [mixed preset](usage.md#paired-games-on-jolly) ran two games concurrently.
+Each trial used four fresh 60-second layouts with one pair per focal seat.
+Planet and initial spawn fingerprints matched within each pair.
+
+| Change from `0eab3da` | Seeds | Kills/min, control → trial | Points/min | Trial minus control kills by seed |
+|---|---|---:|---:|---|
+| Expand after a disagreement | 512023–25, 512029 | 45.50 → 39.75 | 51.25 → 48.75 | −1, −5, −7, −10 |
+| Bounty weight 1 → 0.6 | 512065–68 | 39.25 → 46.25 | 48.50 → 55.75 | +7, +4, +7, +10 |
+| Same discount, fresh layouts | 512079–82 | 35.50 → 36.00 | 44.50 → 45.00 | −14, +14, +11, −9 |
+
+The mean end-of-game one-minute loads were 10.37, 9.67 and 9.15 respectively.
+Across the eight discount pairs the gain was 3.75 kills/min (paired 95% t
+interval −4.58 to +12.08) and 3.88 points/min (−4.19 to +11.94). Reweighting
+safe candidates among the recorded top five where the original winner's victim
+could be reproduced changed the victim on 6/690 and 10/599 decisions. This
+misses changes to the shortlist itself. Keep weight 1. The trial changed
+only `TargetingSettings::default().bounty_value`. For offline targeting use
+`devtool eval --mode targeting --config discount.json` with
+`{"targeting":{"bounty_value":0.6}}`.
+
+Treat these as screens. Two identical builds differed by 11 kills/min
+on seed 512008 over two rounds. Seed 512022 overlapped the second identical-build
+pair (512009) on the same cores. We replaced it with 512029 in the same seat.
+
+The expansion build rechecked the first eight candidates’ centred winner with
+the 150-unit residual correction when available. If it terminated differently
+from the predicted victim (excluding the sample limit), it checked the rest of
+the top 32, keeping the original as fallback. Of 12 logged comparisons, two
+changed the command, both in the same game. Both were sent. Timing and divergent
+play make the other three losses hard to interpret.
+
+A separate Caeli replay of 1,716 predicted hits from the identical-build and
+expansion games scored centred choices against rounded referee planets with
+players fixed. The replay reconstructed decisions without live wave proposals.
+Among the first eight ranked safe hits, 51 choices with a contact flag or a
+residual disagreement had a clear alternative within 15 extra ticks of wait
+plus flight. We allowed unavailable residual checks. Both the original and the
+first clear alternative hit 22 times, with 16 each after excluding races lost
+in the recorded game. Uniform choice among all distinct alternatives in that
+window also averaged 22 hits. These are repeated decisions across eight layouts.
+The evidence gives little reason to widen the search or veto a flagged route.
+
+### Predicting the bounty at impact
+
+The server's BEST rule clears a bounty on death and refreshes the set of
+leaders whenever the remaining time is divisible by 64 ticks. Einsteinbot
+recomputes leaders after each kill. This affects both the points it credits
+and the bonus it expects for its next kill.
+
+Run `python3 scripts/harness/bounties.py --matches RUN/p*/server.log` on
+complete 60 Hz games with adjacent focal captures. Without `--matches` it
+checks just the referee history. The scheduled reconstruction uses each death
+to infer the award. The forecast keeps the current bounty if impact precedes
+the next refresh. Otherwise it projects the current standings to that refresh,
+assuming no intervening kills. Estimated arrival uses recorded wait and flight
+plus four launch ticks. The client replay infers deaths from shot endpoints and
+respawns, with step zero ending one tick after the recorded map start.
+
+We matched a fired velocity and angle to the first corresponding finish, then
+required a unique referee kill of the predicted victim within 8 ms. This
+selects successful shots and can misattribute reused controls. It measures
+bonus prediction on those kills and says little about routes lost in races.
+
+| Panel | Matched kills | Recorded errors | Freeze referee bounty at decision | Forecast from referee history | Forecast from client events |
+|---|---:|---:|---:|---:|---:|
+| Identical builds and expansion | 597 | 57 | 78 | 25 | 25 |
+| Bounty weight pilot | 312 | 34 | 45 | 11 | 11 |
+| Fresh discount layouts | 256 | 23 | 43 | 11 | 11 |
+
+Across the 32 rounds (16 layouts) the periodic rule reproduced all 4,557
+non-self kill awards. Recomputing the leader after each event with inferred
+scores disagreed 565 times. The recorded client events reproduced the
+referee's killer and victim sequence in every round.
+
+Only four second maps supplied a learned duration, rounded to the nearest
+second. Client forecasts made 7 errors there versus 16 recorded on 141 kills.
+The remaining maps assumed a 60-second round. On the first panel, sweeping
+all 64 offsets of the referee refresh schedule averaged 57.7 errors. Getting
+the phase right matters. Check the client clock under realistic network delay
+and measure how many choices actually change before testing a live forecast.
+
+A sensitivity check delayed each inferred death independently by a uniform
+integer from zero to N ticks while preserving event order, keeping the
+original decisions, clock and award labels fixed. On the first 909 matches,
+32 draws per setting averaged 55, 62, 69 and 83 errors for N = 1, 2, 4 and 8.
+The undelayed forecast made 36 errors against 91 recorded. This isolates
+stale observations without simulating network transport or changed play.
+
 ## Full records
 
 The links above point to the evidence for each decision. Use the
