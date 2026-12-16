@@ -80,6 +80,8 @@ pub const DEFAULT_SLICE_CEILING: Duration = Duration::from_millis(250);
 pub const DEFAULT_SLICES_PER_PATH: usize = 6;
 /// Evaluations of the full-row refit of the published map.
 const POLISH_EVALUATIONS: u64 = 600;
+/// Allow for the fitted radius approaching its lower bound asymptotically.
+const SUSPECT_RADIUS: f64 = fit::RADIUS_RANGE.0 + 0.001;
 /// When the live queue drains, a due refit gets priority over discovery after this
 /// many paths. Slow aims allow more discovery at the cost of less frequent covariance
 /// and count-limit updates. Both schedules retain the wall ceiling.
@@ -240,6 +242,11 @@ pub struct Settings {
     pub slice_ceiling: Option<Duration>,
     /// Slices owed after each new path.
     pub slices_per_path: usize,
+    /// Extra interruptible search slices after the normal budget and polish,
+    /// only during quiet periods with unexplained contacts or a contradicted disk.
+    pub recovery_slices: usize,
+    /// Allow a quiet slice to test a planet contradicted by observed paths.
+    pub targeted_removal: bool,
     /// Threads of the live search; the audit uses half of them.
     #[serde(skip)]
     pub threads: usize,
@@ -263,6 +270,8 @@ impl Default for Settings {
             slice_evaluations: DEFAULT_SLICE_EVALUATIONS,
             slice_ceiling: Some(DEFAULT_SLICE_CEILING),
             slices_per_path: DEFAULT_SLICES_PER_PATH,
+            recovery_slices: 24,
+            targeted_removal: true,
             threads: cores(),
             audit_enabled: false,
             ceilings: PartCeilings::default(),
@@ -320,6 +329,7 @@ pub struct Estimator {
     belief: Option<MapBelief>,
     /// Search slices still owed for the latest path.
     slices_left: usize,
+    recovery_used: usize,
     /// The published map has not been polished since the latest search change.
     polish_due: bool,
     /// Paths given to the search since the last completed polish.
@@ -446,6 +456,7 @@ impl Default for Estimator {
             audit: None,
             belief: None,
             slices_left: 0,
+            recovery_used: 0,
             polish_due: false,
             paths_since_polish: 0,
             limit: None,
@@ -579,6 +590,7 @@ impl Estimator {
             }
         }
         self.slices_left = self.settings.slices_per_path;
+        self.recovery_used = 0;
         self.polish_due = true;
         self.limit = (!self.search.idle()).then_some(SearchLimit::WorkBudget);
         if self.audit.is_none()
@@ -668,6 +680,56 @@ impl Estimator {
             || self.polish_due
     }
 
+    fn removal_due(&self) -> bool {
+        self.settings.targeted_removal
+            && self.settings.slice_evaluations >= 2 * search::REMOVAL_EVALUATIONS
+            && self.recovery_used == 0
+            && self.search.theta.len() > 1
+            && self.search.theta.iter().any(|p| p[2] <= SUSPECT_RADIUS)
+    }
+
+    /// Optional work after ordinary settlement. Only the live worker and
+    /// paced replay request it, one slice at a time between arrivals.
+    pub fn recovery_pending(&self) -> bool {
+        self.searched == self.shots.len()
+            && self.recovery_used < self.settings.recovery_slices
+            && !self.search_pending()
+            && (self.removal_due()
+                || (!self.search.idle()
+                    && self.search.theta.len() < self.settings.cap()
+                    && self
+                        .belief
+                        .as_ref()
+                        .is_some_and(|b| b.unmatched_contacts > 0)))
+    }
+
+    /// Surviving samples deep inside a minimum-radius disk contradict it.
+    /// A chord can cut a corner and the last sample may be a collision.
+    fn contradicted_planet(&self, theta: &[[f64; 3]]) -> Option<usize> {
+        theta.iter().position(|p| {
+            p[2] <= SUSPECT_RADIUS
+                && self.shots.iter().rev().any(|shot| {
+                    if shot
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| !path.may_cross_planet(*p))
+                    {
+                        return false;
+                    }
+                    let points = window::without_duplicate_launch(&shot.obs.points);
+                    points
+                        .iter()
+                        .skip(1)
+                        .take(points.len().saturating_sub(2))
+                        .any(|q| {
+                            let dx = f64::from(q.x) - p[0];
+                            let dy = f64::from(q.y) - p[1];
+                            dx * dx + dy * dy < 100.0
+                        })
+                })
+        })
+    }
+
     /// One unit of background work: adopt a finished audit, else one search slice, else the exact
     /// refit of the published map. Returns the belief when the published map changed.
     pub fn step(&mut self, cancelled: &AtomicBool) -> Option<MapBelief> {
@@ -694,7 +756,7 @@ impl Estimator {
         preempt: &AtomicBool,
         aim_pressure: bool,
     ) -> Option<MapBelief> {
-        if preempt.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Relaxed) || preempt.load(Ordering::Relaxed) {
             return None;
         }
         if self.audit.as_ref().is_some_and(Audit::finished) {
@@ -711,10 +773,30 @@ impl Estimator {
             POLISH_STARVED_PATHS
         };
         let starved = polish_ready && self.paths_since_polish >= force_after;
-        if !starved && !self.search.idle() && self.slices_left > 0 {
-            self.slices_left -= 1;
+        let recovering = !aim_pressure && self.recovery_pending();
+        if recovering || (!starved && !self.search.idle() && self.slices_left > 0) {
+            let check_removal = recovering && self.removal_due();
+            if recovering {
+                self.recovery_used += 1;
+            } else {
+                self.slices_left -= 1;
+            }
             let noise = self.noise();
             let slice = self.settings.slice(cancelled, preempt, &self.stats, &noise);
+            // Check the maintained map once per batch. A polish may have
+            // moved the suspect without fixing the map used by the next search.
+            if check_removal {
+                let index = self.contradicted_planet(&self.search.theta)?;
+                let theta = self
+                    .stats
+                    .time(Part::Deaths, || self.search.try_removal(index, &slice))?;
+                self.search.adopt(theta.clone());
+                self.polish = None;
+                self.polish_due = true;
+                self.slices_left = 0;
+                self.limit = Some(SearchLimit::WorkBudget);
+                return Some(self.publish(&theta, None, false));
+            }
             let before = self.stats.evaluations();
             let result = self.search.step(&slice);
             let changed = result != SearchStep::Unchanged;
@@ -744,8 +826,10 @@ impl Estimator {
                 &mut stops.ceiling
             } += 1;
             if preempted {
-                // A cut slice is not spent: the next one continues the same work.
-                self.slices_left += usize::from(spent < self.settings.slice_evaluations);
+                // Refund cut ordinary work. Optional attempts stay bounded.
+                if !recovering && spent < self.settings.slice_evaluations {
+                    self.slices_left += 1;
+                }
                 return None;
             }
             if changed {

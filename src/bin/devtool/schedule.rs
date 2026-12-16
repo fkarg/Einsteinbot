@@ -10,7 +10,7 @@ use crate::world;
 use einsteinbot::estimator::Estimator;
 use einsteinbot::field_score::score_field;
 use einsteinbot::map::PlanetMap;
-use einsteinbot::protocol::Planet;
+use einsteinbot::protocol::{Planet, ServerEvent};
 use einsteinbot::simulation::{ShotObservation, WorldParameters};
 use einsteinbot::strategy::MapBelief;
 use serde_json::json;
@@ -99,9 +99,61 @@ fn opening_quality(
     })
 }
 
+/// Without pre-finish player positions the estimator cannot distinguish
+/// possible surface contacts from player hits. Ignore duplicate paths and
+/// earlier maps while retaining roster updates, as in deterministic eval.
+fn observe_path<'a>(
+    estimator: &mut Estimator,
+    preceding: impl Iterator<Item = &'a ServerEvent>,
+    path: &ServerEvent,
+    never: &AtomicBool,
+) -> Option<MapBelief> {
+    for event in preceding {
+        if matches!(
+            event,
+            ServerEvent::PlayerPosition { .. } | ServerEvent::PlayerLeave { .. }
+        ) {
+            estimator.observe(event, never);
+        }
+    }
+    estimator.observe(path, never)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_uses_only_the_roster_before_each_path() {
+        let player = |player_id, x| ServerEvent::PlayerPosition {
+            player_id,
+            x,
+            y: 100.,
+        };
+        let path = ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 0.,
+            velocity: 2.,
+            points: (95..=100)
+                .map(|x| einsteinbot::protocol::Point {
+                    x: x as f32,
+                    y: 100.,
+                })
+                .collect(),
+        };
+        let mut estimator = Estimator::default();
+        let never = AtomicBool::new(false);
+        let events = [
+            player(1, 1800.),
+            player(2, 100.),
+            ServerEvent::PlayerLeave { player_id: 2 },
+        ];
+        let belief = observe_path(&mut estimator, events.iter(), &path, &never).unwrap();
+        assert_eq!(belief.unmatched_contacts, 1);
+        let mut estimator = Estimator::default();
+        let hit = observe_path(&mut estimator, events[..2].iter(), &path, &never).unwrap();
+        assert_eq!(hit.unmatched_contacts, 0);
+    }
 
     #[test]
     fn first_field_threshold_crossing_uses_publication_time() {
@@ -211,20 +263,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     // Wall-clock times of completed full-row refits, for the gaps between them.
     let mut completions = Vec::new();
     let mut completed = 0;
+    let mut recovery_steps = 0;
     let mut publications = Vec::new();
     let mut record = |belief: Option<MapBelief>| {
         if score_opening && let Some(belief) = belief {
             publications.push((t0.elapsed().as_secs_f64() * 1e3, belief.map.planets));
         }
     };
-    for (n, (_, obs)) in shots.iter().take(total).enumerate() {
+    let mut cursor = 0;
+    for (n, &(index, _)) in shots.iter().take(total).enumerate() {
         let arrival = t0 + period * n as u32;
         loop {
             preempt.store(false, Ordering::SeqCst);
             if Instant::now() >= arrival {
                 break;
             }
-            if estimator.search_pending() {
+            let recovery = estimator.recovery_pending();
+            if estimator.search_pending() || recovery {
+                recovery_steps += usize::from(recovery);
                 record(estimator.step_until(&never, &preempt));
                 if estimator.polish_work().completed > completed {
                     completed = estimator.polish_work().completed;
@@ -234,13 +290,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
             }
         }
-        let event = einsteinbot::protocol::ServerEvent::ShotFin {
-            player_id: obs.player_id,
-            angle: obs.angle_degrees,
-            velocity: obs.velocity,
-            points: obs.points.clone(),
-        };
-        record(estimator.observe(&event, &never));
+        record(observe_path(
+            &mut estimator,
+            world.events[cursor..index].iter().map(|ev| &ev.event),
+            &world.events[index].event,
+            &never,
+        ));
+        cursor = index + 1;
         let lag = arrival.elapsed().as_secs_f64() * 1e3;
         lags.push(lag);
         let (k, hit) = recall(&estimator);
@@ -262,7 +318,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .copied()
     };
     let (k, hit) = recall(&estimator);
-    let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "worst_publish_lag_ms": q(1.0),
+    let mut summary = json!({"world": world.id, "paths": total, "period_ms": period_ms, "recovery_steps": recovery_steps, "worst_publish_lag_ms": q(1.0),
                "p90_lag_ms": q(0.9), "median_lag_ms": q(0.5), "k": k, "recall2": hit, "k_true": world.truth.len(),
                "cpu_per_path_ms": cpu_per_path_ms, "polish": work, "slice_stops": estimator.slice_stops(),
                "polish_wasted_fraction": work.wasted_evaluations as f64 / work.evaluations.max(1) as f64,

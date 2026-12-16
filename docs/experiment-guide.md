@@ -555,6 +555,32 @@ games, relative to all three controls per layout, 0.6 gained 3.89 percentage
 points in kills per launch (SE 1.84) but lost 2.75 launches/min (SE 2.37).
 Low-energy waits increased on all four layouts.
 
+### Can idle targeting workers help the estimator?
+
+Across 32 distinct recent control layouts, 744.6 of 1,779.9 seconds fell
+between a completed wait (low energy, a pending hit or doomed targets)
+and the next recorded aim request or round end. Only 64.9 seconds combined
+unmatched contacts with zero queued paths at dispatch. Excluding recent
+slow aims and stopping at the first new projectile finish since dispatch
+left 24.8 seconds (1.39% of play, median 0.99% per layout), including 90
+windows of at least 50 ms. Unlogged cancellations, other CPU work and
+unknown remaining search budgets make these approximate opportunities.
+Recovery can also run while targeting is active on its own workers.
+Counting all completed aim requests with no pending paths, unmatched
+contacts and no recent slow aim at dispatch, then taking the longest
+interval before each distinct next finish or round end, gave 216 windows.
+Only 24 lasted at least 500 ms and four lasted a second. These intervals
+also include time that ordinary estimator work may still need.
+
+With the same roster, belief version and integer energy after a wait,
+222 of 223 consecutive completed decisions waited again. They consumed
+9.78 seconds of search time. The exception fired after a projectile
+finished. Reusing geometric candidates while checking updated race and
+energy information is safer than skipping requests. None of 473 completed
+placement-triggered decisions had prepared routes ready, and no respawn
+among 1,052 repeated a known position. Caching by earlier launch position
+looks unpromising.
+
 ### Recovery after ingesting the available paths
 
 A temporary release replay of capture 187 stopped after 165 paths. Giving
@@ -566,6 +592,80 @@ of 6.47 versus 1.15 seconds. Six lighter batching schedules found all 24.
 This demonstrates a budget failure. The original 3.116 outlier remains
 unexplained.
 
+We then tested continuing the existing search after the normal six slices
+and full refit. Two concurrent release replays with two estimator threads
+each ingested eight events per batch and ran one ordinary step per batch.
+Arrivals stopped after the batch containing path 165. We scored the same
+state after ordinary settlement and again with up to 24 extra attempts.
+The 20 distinct disclosed layouts were captures 80–84, 86–87, 89–96, 98,
+183 and 185–187. The score uses the fitted planets without residual correction.
+
+| Mean per layout | Ordinary | After recovery |
+|---|---:|---:|
+| Explored vector RMSE / flat | 0.500 | 0.039 |
+| Unexplored vector RMSE | 0.445 | 0.111 |
+| Whole-field vector RMSE | 0.398 | 0.084 |
+| Centres within two units | 12.05 | 22.60 |
+| Unmatched contacts | 38.0 | 0.4 |
+| Wall seconds spent stepping after arrivals | 0.71 | 4.33 |
+| Process CPU seconds after arrivals | 1.14 | 7.21 |
+
+Explored error fell on all 20 layouts. The paired change averaged −0.461
+(SD 0.106), median −0.479 (95% layout bootstrap −0.526 to −0.421).
+Worst final error fell from 0.673 to 0.098. The mean extra work was 11.3
+attempts, maximum 19. On 187, discovery stopped with zero unmatched
+contacts at 0.027 and 22 localised centres. Continuing without a contact
+gate can improve further on that layout.
+
+At 500 ms beyond ordinary settlement the last completed refits improved
+all 20 layouts in this run. A second run with removal disabled and some
+concurrent compilation improved 18, tied one and worsened one. On 89 the
+first update lost a localised centre and increased error by 0.021 before
+the next refit improved on the original at 501 ms. Both runs improved
+all 20 by one second. Shorter gaps and new arrivals can interrupt this
+process, so the final accuracy is a stress result, not a live expectation.
+
+### What timed openings measure
+
+The release comparison with `9cb828c` used the standard 40-layout paced
+opening (32 paths, 85 ms apart, six estimator threads, two interleaved
+repeats). The initial recovery build checked the polished map for removal.
+The only layout with a mean shift over 100 ms was synthetic seed 36009,
++173 ms from one slow repeat (538 and 883 ms versus 537 and 537 ms).
+This version of `schedule` omitted player positions. That suppresses
+surface contacts, so these results only check overhead and timing noise.
+An instrumented repeat confirmed zero extra discovery attempts on all
+40 openings.
+
+| Paired change | Mean | Median [95% layout bootstrap] | Wilcoxon p | Wins/losses/ties |
+|---|---:|---:|---:|---:|
+| Sustained threshold, ms (±10) | +4.93 | −0.13 [−1.19, +0.96] | 0.973 | 3/5/32 |
+| Time-weighted explored RMSE/flat (±0.005) | +0.000115 | +0.000060 [−0.000633, +0.000620] | 0.856 | 3/6/31 |
+| CPU per path, ms | −0.60 | +0.045 [−2.41, +2.39] | 0.856 | 20/20/0 |
+| p90 publication lag, ms | −0.19 | −0.45 [−1.18, +0.35] | 0.173 | 24/16/0 |
+
+We fixed `devtool schedule` to apply roster updates in order and repeated
+the 16 captures with the same release binary, comparing discovery on and
+off with removal disabled. Only capture 60 attempted recovery (four steps
+in both repeats). Its threshold time changed by −301 ms on average, the
+only shift over 100 ms. Its two control runs took 784 and 184 ms, compared
+with 183 ms in both recovery runs. The mean paired change was −15.54 ms
+but the median was +2.81 ms [0.45, 4.91], Wilcoxon p=0.009, 1/1/14 at
+±10 ms. Mean explored RMSE/flat changed by −0.00145, median −0.00008
+[−0.00194, 0.00138], p=0.485, 3/1/12 at ±0.005. Median p90 lag changed
+by +0.014 ms. Mean CPU/path increased 4.22 ms, median +1.83 [−0.35,
+4.44]. The two largest CPU increases were on 16 and 185, neither of which
+attempted recovery. The cause remains unclear. Treat the standard opening
+as a timing check. The stress replay is what exercises continued discovery.
+
+A focused repeat with both features on versus the original budget took
+184/184 ms versus 778/785 ms on 60, adding 11.6 ms CPU per path on
+average. Threshold times differed by under 5 ms on 16 and 185. The
+first pass used 22 and 40 ms more CPU per path there with zero recovery
+steps. Reversing the order reduced the differences to within 2 ms.
+
+### Rechecking contradicted planets
+
 A separate frozen-map check found a minimum-radius planet with an
 observed nonterminal path sample less than 10 units from its centre.
 Removing such planets improved explored field error on all 220 triggered
@@ -576,8 +676,60 @@ planet. Removal reduced RMSE/flat from 0.989 to 0.00126. Simulating
 subsequent launches on the frozen planet map without residual correction
 improved predictions within 12 units at tick 60 from 25/50 to 50/50
 there. On 97 the median tick-30 error worsened from 17.94 to 18.81.
-Test a removal followed by a joint refit and evidence check before
-adopting it. A crossing alone is insufficient to delete a planet live.
+
+Across 65 layouts, none of 3,960,827 samples between launch and termination
+fell inside a disclosed disk. Small penetrations of fitted disks were common.
+The deep crossing triggers a comparison, never an unconditional deletion.
+In all 220 flagged snapshots the suspect already ranked among the two
+weakest planets. The ordinary search tries those removals after a birth
+or at the count cap, so the opportunity is to revisit a stale map.
+
+With 1,000 selected rows and 24 evaluations per fit, deletion beat the
+refitted parent in 214/220 comparisons before geometry checks. Comparing
+against the stale parent would have accepted three more deletions on 97
+where moving a real planet explained the evidence better. In 211/220
+cases the recorded map had no full refit yet. Check the maintained map
+even when the published refit has moved the suspect.
+
+A release replay restored 41 flagged maps as the maintained search state
+with their historical path prefixes and noise. The guarded trial accepted
+14/14 on 186, 5/5 on 78 and 4/10 on 97 in one pass. All 12 on 70 already
+violated the overlap constraint. One late trial on 186 timed out in a
+separate pass. On 186 the median step including publication took 182 ms
+with two estimator threads. Eight evaluations took 134 ms and made the
+same choices here, but wrongly deleted a real planet in the synthetic
+two-planet regression test.
+
+The accepted fits reduced error (χ²) on the next up to 32 paths in 22 of
+23 windows. One on 97 got worse. Windows can overlap or repeat, and only
+three layouts contributed accepted trials. This checks later evidence on
+a fixed capture. It cannot establish how often live scheduling reaches the
+trial, whether later actions would change, or an effect on kills/min.
+
+### Spawn positions as map evidence
+
+NewtonWars `simulation.c` (`calcGPot`, `potentialEvaluation`, `initPlayer`)
+accepts spawns with potential Σ mass/distance in a map-specific interval
+of width 40. It also checks clearance from planets and other players.
+[Wave preparation](../src/wave/spawn.rs) already uses a padded version of
+the interval. The reverse test needs no estimate of the lower bound.
+The largest and smallest potentials at known spawns can differ by at most
+40 on the true map.
+
+All 6,470 distinct within-map positions before the last projectile finish
+on 65 disclosed layouts satisfied this test (maximum spread 39.9843,
+minimum clearance beyond planet radius plus 4 was 0.779). Including the
+capture tail broke the test on 28 layouts. Positions can arrive before
+the following map disclosure. Associate them with the correct epoch
+before using this as live evidence.
+
+On 186 all 193 flagged snapshots exceeded the band using only positions
+available before the decision. Static removal restored it in every case,
+including 73 where no observed spawn violated planet clearance. At 1,088
+paths, the spread over 124 positions fell from 66.45 to 39.10. On 70 and
+97 both alternatives exceeded the band, and on 78 both passed. Missing
+mass can distort these differences. This is a useful diagnostic on a
+nearly complete map, with one discriminating layout so far.
 
 ### Learned BEST experiment and independent replays
 

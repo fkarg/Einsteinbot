@@ -1198,3 +1198,118 @@ fn a_count_below_the_truth_is_flagged_and_the_correct_count_is_not() {
     let other = MapBelief::new(PlanetMap { planets: vec![] }, None);
     assert!(other.diagnostic_json()["count_limit"].is_null());
 }
+
+#[test]
+fn quiet_recovery_is_bounded_and_yields_to_aims_and_arrivals() {
+    let truth = world_of(vec![planet(500.0, 500.0, 30.0)]);
+    let event = shot_in(&truth, (350.0, 500.0), 0.0, 4.0);
+    let (mut est, cancelled) = estimator();
+    est.settings.slice_ceiling = Some(Duration::ZERO);
+    est.settings.recovery_slices = 2;
+    est.observe(&event, &cancelled);
+    assert!(!est.recovery_pending());
+    est.settle(&cancelled);
+    assert!(!est.search_pending());
+    assert!(est.recovery_pending());
+    est.step_with_pressure(&cancelled, &cancelled, true);
+    est.step_until(&cancelled, &AtomicBool::new(true));
+    est.step(&cancelled);
+    assert!(est.recovery_pending());
+    est.step(&cancelled);
+    assert!(!est.recovery_pending());
+}
+
+#[test]
+fn recovery_can_explain_a_contact_after_normal_work_expires() {
+    let truth = world_of(vec![planet(500.0, 500.0, 30.0)]);
+    let event = shot_in(&truth, (350.0, 500.0), 0.0, 4.0);
+    let (mut est, cancelled) = estimator();
+    est.settings.slice_ceiling = Some(Duration::ZERO);
+    est.observe_settled(&event, &cancelled);
+    assert!(est.recovery_pending());
+    est.settings.slice_ceiling = None;
+    while est.search_pending() || est.recovery_pending() {
+        est.step(&cancelled);
+    }
+    let belief = est.belief().unwrap();
+    assert_eq!(belief.unmatched_contacts, 0);
+    assert_eq!(belief.map.planets.len(), 1);
+}
+
+#[test]
+fn removal_requires_a_deep_interior_sample_and_better_evidence() {
+    let (mut est, cancelled) = estimator();
+    est.observe_settled(&contact_event(), &cancelled);
+    let point = &est.shots[0].obs.points[5];
+    let x = f64::from(point.x);
+    let y = f64::from(point.y);
+    let mut theta = vec![[500.0, 500.0, 30.0], [x, y + 10., 20.]];
+    assert_eq!(est.contradicted_planet(&theta), None);
+    theta[1][1] = y + 2.;
+    assert_eq!(est.contradicted_planet(&theta), Some(1));
+    est.search.adopt(theta.clone());
+    est.slices_left = 0;
+    est.publish(&theta, None, false);
+    est.settings.targeted_removal = false;
+    assert!(!est.recovery_pending());
+    est.settings.targeted_removal = true;
+    let evaluations = est.settings.slice_evaluations;
+    est.settings.slice_evaluations = 16;
+    assert!(!est.recovery_pending());
+    est.settings.slice_evaluations = evaluations;
+    assert!(est.recovery_pending());
+    est.step_with_pressure(&cancelled, &cancelled, true);
+    assert_eq!(est.belief().unwrap().map.planets.len(), 2);
+    let recovered = est.step(&cancelled).unwrap();
+    assert_eq!(recovered.map.planets.len(), 1);
+    assert_eq!(est.maintained_planets(), recovered.map.planets);
+    assert_eq!(recovered.unmatched_contacts, 0);
+    assert!(est.search_pending());
+    est.settle(&cancelled);
+    assert!(!est.recovery_pending());
+}
+
+#[test]
+fn neither_launch_dots_nor_terminal_dots_contradict_a_planet() {
+    let (mut est, cancelled) = estimator();
+    let mut event = contact_event();
+    if let ServerEvent::ShotFin { points, .. } = &mut event {
+        *points = vec![
+            points[0].clone(),
+            points[0].clone(),
+            points.last().unwrap().clone(),
+        ];
+    }
+    est.observe(&event, &cancelled);
+    let points = &est.shots[0].obs.points;
+    for p in points {
+        assert_eq!(
+            est.contradicted_planet(&[[p.x.into(), p.y.into(), 20.]]),
+            None
+        );
+    }
+}
+
+#[test]
+fn keep_a_contradicted_planet_when_a_refit_explains_the_paths() {
+    let truth = world_of(vec![planet(500., 500., 30.), planet(1100., 500., 25.)]);
+    let (mut est, cancelled) = estimator();
+    let events = [
+        shot_in(&truth, (350., 500.), 0., 4.),
+        shot_in(&truth, (950., 500.), 0., 4.),
+        shot_in(&truth, (1250., 500.), 180., 4.),
+        shot_in(&truth, (1100., 350.), 270., 4.),
+    ];
+    est.observe_batch(&events, &cancelled);
+    let theta = vec![[500., 500., 30.], [1070., 500., 20.]];
+    assert_eq!(est.contradicted_planet(&theta), Some(1));
+    est.settings.targeted_removal = true;
+    est.search.adopt(theta.clone());
+    est.slices_left = 0;
+    est.polish_due = false;
+    est.publish(&theta, None, false);
+    assert!(est.recovery_pending());
+    assert!(est.step(&cancelled).is_none());
+    assert_eq!(est.search.theta, theta);
+    assert!(!est.removal_due());
+}

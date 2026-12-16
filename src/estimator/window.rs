@@ -85,6 +85,15 @@ pub(super) struct PathData {
     quad_weights: [f64; 2],
 }
 
+pub(super) fn without_duplicate_launch(points: &[Point]) -> &[Point] {
+    // The engine records a debris shot's first dot without stepping it when the shot was
+    // created after its slot was simulated that tick: the launch dot is then duplicated.
+    match points {
+        [first, second, ..] if first == second => &points[1..],
+        _ => points,
+    }
+}
+
 impl PathData {
     /// `None` when the path has fewer than `MIN_TICKS` regular ticks. The noise is the
     /// measurement floor alone until `set_noise`.
@@ -94,12 +103,7 @@ impl PathData {
         velocity: f64,
         world: WorldParameters,
     ) -> Option<Self> {
-        // The engine records a debris shot's first dot without stepping it when the shot was
-        // created after its slot was simulated that tick: the launch dot is then duplicated.
-        let points = match points {
-            [first, second, ..] if first == second => &points[1..],
-            _ => points,
-        };
+        let points = without_duplicate_launch(points);
         let t = points.len().checked_sub(1).filter(|t| *t >= MIN_TICKS)?;
         let n = world.substeps_per_tick;
         let ticks: Vec<V2> = points[..t]

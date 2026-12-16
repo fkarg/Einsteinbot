@@ -50,6 +50,8 @@ const SAME_PLANET: (f64, f64) = (10.0, 3.0);
 
 /// Rows kept by the live search (see `rows.rs`).
 pub(super) const ROW_CAP: usize = 1000;
+/// Per map. Smaller budgets can delete a planet before its centre has time to move.
+pub(super) const REMOVAL_EVALUATIONS: u64 = 24;
 /// A new path's local refit frees the planets within this distance of its rows.
 pub(super) const LOCAL_RADIUS: f64 = 100.0;
 /// Evaluations of a local refit.
@@ -627,6 +629,43 @@ impl Search {
             partial.done = false;
             partial.rounds = 0;
         }
+    }
+
+    /// Test a contradicted planet on the same thinned rows, noise and contacts.
+    /// Give the parent the same chance to move before dropping a planet.
+    pub(super) fn try_removal(&self, index: usize, slice: &Slice) -> Option<Vec<[f64; 3]>> {
+        let shots = self.thin(slice.noise, slice.tuning.row_cap);
+        let joint = Fit::new(
+            &shots,
+            WorldParameters::default(),
+            slice.cancelled,
+            false,
+            vec![],
+        )
+        .with_contacts(&self.contacts)
+        .with_cut(slice.deadline, slice.preempt)
+        .with_stats(slice.stats);
+        let budget = Budget {
+            evaluations: REMOVAL_EVALUATIONS,
+            deadline: Some(slice.deadline),
+            threads: slice.threads,
+        };
+        let mut theta = self.theta.clone();
+        let parent = refit(&joint, &theta, &budget)?;
+        if slice.cut() || slice.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        theta.remove(index);
+        let child = refit(&joint, &theta, &budget)?;
+        if slice.cut()
+            || slice.cancelled.load(Ordering::Relaxed)
+            || !parent.log_evidence.is_finite()
+            || !child.log_evidence.is_finite()
+            || child.log_evidence <= parent.log_evidence
+        {
+            return None;
+        }
+        Some(child.planets.iter().map(theta_of).collect())
     }
 
     /// One slice of birth work, until `slice.evaluations` are spent (checked between batches) or

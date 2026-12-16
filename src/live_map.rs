@@ -420,9 +420,12 @@ impl LiveMap {
             let mut deferred = None;
             loop {
                 // With search work left, events still go first; the work runs while none waits.
+                let recovery = estimator.recovery_pending();
                 let item = if let Some(item) = deferred.take() {
                     item
-                } else if estimator.search_pending() {
+                } else if estimator.search_pending()
+                    || (recovery && !worker_state.lock().unwrap().aim_pressure())
+                {
                     // Clear the flag and look at the queue under the lock `observe` holds while it
                     // sends and sets the flag: a path sent after the look always pre-empts.
                     let (next, epoch, cancelled, pressure) = {
@@ -458,8 +461,8 @@ impl LiveMap {
                         }
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
-                } else if boost.as_ref().is_some_and(|boost| boost.draining()) {
-                    // An idle estimator must still complete a handoff after the old aims drain.
+                } else if recovery || boost.as_ref().is_some_and(|boost| boost.draining()) {
+                    // Aim pressure can expire or a worker handoff finish without a new event.
                     match receiver.recv_timeout(Duration::from_millis(20)) {
                         Ok(item) => item,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1058,6 +1061,60 @@ mod tests {
         assert_eq!(feed.progress().belief_version, None);
         drop(feed);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn quiet_recovery_resumes_after_aim_pressure_without_another_event() {
+        use crate::simulation::{ShotObservation, WorldParameters, simulate_shot};
+
+        let truth = PlanetMap {
+            planets: vec![Planet {
+                x: 500.,
+                y: 500.,
+                radius: 30.,
+                mass: 2700.,
+            }],
+        };
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.,
+            velocity: 4.,
+            points: vec![crate::protocol::Point { x: 350., y: 500. }],
+        };
+        let path = simulate_shot(&truth, &shot, WorldParameters::default(), 600).unwrap();
+        let settings = Settings {
+            slices_per_path: 0,
+            ..Settings::default()
+        };
+        let (feed, worker) = LiveMap::spawn(true, settings, None);
+        feed.record_aim(0, 250);
+        feed.observe(&ServerEvent::PlayerPosition {
+            player_id: 9,
+            x: 1800.,
+            y: 1000.,
+        })
+        .unwrap();
+        feed.observe(&ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 0.,
+            velocity: 4.,
+            points: path.points,
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.progress().belief_version.unwrap_or(0) < 2 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(feed.snapshot().1.unwrap().unmatched_contacts, 1);
+        feed.published.lock().unwrap().slow_aim = Some(Instant::now() - AIM_DEMAND_WINDOW);
+        while feed.snapshot().1.unwrap().unmatched_contacts > 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(feed.progress().processed, 2);
+        drop(feed);
+        worker.unwrap().join().unwrap();
     }
 
     #[test]

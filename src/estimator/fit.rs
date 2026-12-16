@@ -48,7 +48,7 @@ const CONTACT_BACKGROUND: f64 = 1e-5;
 /// coarse "no found planet near it" count for the belief, not part of the likelihood).
 pub(super) const CONTACT_MATCH: f64 = 15.0;
 /// Radius range of the local generator (an assumption about the server, not protocol fact).
-const RADIUS_RANGE: (f64, f64) = (20.0, 40.0);
+pub(super) const RADIUS_RANGE: (f64, f64) = (20.0, 40.0);
 /// Mass is tied to the radius cubed, as the local generator does: `mass = 0.1 * radius^3`.
 const MASS_PER_RADIUS_CUBED: f64 = 0.1;
 /// Planets closer than this to a bound (in the units of the bound) are saturated: their Gaussian
