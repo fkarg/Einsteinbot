@@ -1,0 +1,123 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -52,6 +52,7 @@
+     let mut args = std::env::args().skip(1);
+     let result = match args.next().as_deref() {
+         Some("sparse") => sparse::run(args),
++        Some("gate") => evidence::gate(args),
+         Some("aim-data") => aim_data::run(args),
+         Some("aim-fractional-data") => aim_fractional::run(args),
+         Some("aim-pilot") => aim_pilot::run(args),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,110 @@
+         }
+     }
+ }
++
++pub fn gate(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    use einsteinbot::{estimator::sparse, strategy::EnergyOutlook};
++    let db = args.next().unwrap();
++    let world = world::load("capture:2", 200, &db)?;
++    let reader = world::open(&db)?;
++    let (ids, obs): (Vec<_>, Vec<_>) = world.paths().into_iter().unzip();
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let fits = [32, 44, 60, 96, 128]
++        .into_iter()
++        .filter(|n| *n <= obs.len())
++        .map(|n| {
++            let map = PlanetMap {
++                planets: sparse::fit(&obs[..n], sparse::Mode::Full),
++            };
++            let mut b = MapBelief::new(map, None);
++            b.paths_fitted = Some(n);
++            (n, b)
++        })
++        .collect::<Vec<_>>();
++    let delay = args
++        .next()
++        .map(|s| s.parse::<i64>().unwrap())
++        .unwrap_or(150);
++    assert!(
++        ids.windows(2)
++            .all(|p| world.events[p[0]].ts <= world.events[p[1]].ts
++                && world.events[p[0]].seq < world.events[p[1]].seq)
++    );
++    for d in &world.decisions {
++        let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++            continue;
++        };
++        let k = ids.partition_point(|&i| world.events[i].ts < clock && world.events[i].seq < d.seq);
++        if !(44..192).contains(&k) {
++            continue;
++        }
++        let Some((n, alt)) = fits
++            .iter()
++            .rev()
++            .find(|(n, _)| *n <= k && world.events[ids[n - 1]].ts + delay <= clock)
++        else {
++            continue;
++        };
++        let r = read_target_decision(&reader, 2, d.seq).unwrap();
++        if r["map_source"] != "online" {
++            continue;
++        }
++        assert_eq!(r["angle_step_degrees"], 8);
++        let b = &r["map_belief"];
++        let Some(count) = b["paths_fitted"].as_u64().map(|n| n as usize) else {
++            continue;
++        };
++        let mut ordinary = targeting::BeliefRecord::recorded(&r).belief(&obs[..count]);
++        ordinary.paths_fitted = Some(count);
++        let mut state = BotState::from_diagnostic_snapshot(&r["bot_state"]).unwrap();
++        let budget = r["energy"].as_f64().unwrap();
++        let out = &r["firing"]["outlook"];
++        state.set_energy_outlook(Some(EnergyOutlook {
++            energy: out["energy"].as_f64().unwrap_or((budget - 4.).max(0.)),
++            per_step: out["per_step"].as_f64().unwrap_or(4. / 60.),
++        }));
++        let mut row = json!({"seq":d.seq,"n":n,"k":k,"fitted":count,"pending":r["map_pending_paths"],"unmatched":b["unmatched_contacts"],"limit":b["search_limit"],"disks":ordinary.map.planets.len()});
++        let own = state.own_id().unwrap();
++        let recorded = r["choice"]["velocity"]
++            .as_i64()
++            .map(|v| (v as i32, r["choice"]["angle_degrees"].as_f64().unwrap()));
++        let hit = recorded.is_some_and(|(v, a)| {
++            let (path, _) = targeting::fly(&truth, &state, own, v, a, targeting::REPLAY_SAMPLES).unwrap();
++            matches!(path.termination, einsteinbot::simulation::Termination::PlayerCollision(id) if id != own)
++        });
++        row["logged"] = json!({"cmd":recorded,"hit":hit,"paid":recorded.is_some()});
++        let mut choices = vec![("ordinary", &ordinary), ("sparse", alt)];
++        if *n > 60 {
++            choices.push(("frozen", &fits.iter().find(|f| f.0 == 60).unwrap().1));
++        }
++        if std::env::var_os("REVERSE").is_some() {
++            choices.reverse();
++        }
++        for (label, belief) in choices {
++            state.set_map_belief(Some(belief.clone()));
++            let cmd = policy.choose(&state, budget);
++            let xy = cmd.as_ref().map(|c| (c.velocity, c.angle_degrees));
++            let o = targeting::fly_choice(&truth, &state, cmd);
++            let errors: Vec<_> = obs[..k]
++                .iter()
++                .rev()
++                .filter(|s| s.points.len() >= 8)
++                .take(6)
++                .filter_map(|s| {
++                    shot_position_rmse(&belief.map, s, WorldParameters::default())
++                        .ok()
++                        .flatten()
++                })
++                .collect();
++            row[label] = json!({"cmd":xy,"hit":o.hit,"paid":o.fired,"errors":errors});
++        }
++        println!("{row}");
++    }
++    Ok(())
++}

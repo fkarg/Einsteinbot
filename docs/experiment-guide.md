@@ -11,6 +11,7 @@ See the [performance ceiling review](performance-ceilings.md) for the live map e
 
 | Idea | What we learned |
 |---|---|
+| Fit sparse gravity sources from scratch in the opening | The [native trial](native-opening.md) gained a median 4.5 kills in the first 15 seconds on 12 fresh layouts at two CPUs. The full-game gain was less certain. [Available compute](native-pressure.md) affected when the ordinary map caught up. |
 | Fit whole trajectories by simulation | Short simulated fits can be useful on clean simple worlds, but cost more and can amplify a small early error. The bot fits local bends along observed paths. [Likelihood comparison](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/likelihood-value-probe.md#recommendation) |
 | Count nearby samples as independent evidence | Smooth missing gravity made neighbouring errors move together. The old likelihood treated this as too many votes for extra planets. Correlated model error cut spurious finds, with a recall dip midway through the held-out replays. [Before and after](benchmarks.md#estimator-planets-found) |
 | Rebuild the map from scratch as more paths arrive | Rebuilds sometimes found better maps, but interrupted the flow of fresh beliefs. A resumable search kept maps available under timed arrivals. Later audits under the new likelihood showed too little benefit for their cost and are off by default. [Resumable search and audit history](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md#results) |

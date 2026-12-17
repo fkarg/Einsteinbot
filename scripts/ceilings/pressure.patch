@@ -1,0 +1,151 @@
+--- a/src/bin/devtool/schedule.rs
++++ b/src/bin/devtool/schedule.rs
+@@ -353,7 +353,33 @@
+             .count();
+         (planets.len(), hit)
+     };
++    // Study copy only. Change the wall clock, preserving every arrival and snapshot.
++    assert!(recorded && !evidence && !score_opening && !drain && target_lags.is_empty());
++    let scale: f64 = std::env::var("INTERVAL").unwrap().parse().unwrap();
++    let interval = move |ms: u64| Duration::from_secs_f64(ms as f64 * scale / 1000.);
++    let (send, recv) = std::sync::mpsc::channel::<usize>();
++    let history = shots
++        .iter()
++        .take(60)
++        .map(|p| p.1.clone())
++        .collect::<Vec<_>>();
+     let t0 = Instant::now();
++    let worker = std::thread::spawn(move || {
++        use einsteinbot::estimator::sparse;
++        let mut pubs = vec![];
++        while let Ok(mut n) = recv.recv() {
++            for next in recv.try_iter() {
++                n = next;
++            }
++            let planets = sparse::fit(&history[..n], sparse::Mode::Full);
++            if !planets.is_empty() {
++                let mut b = MapBelief::new(PlanetMap { planets }, None);
++                b.paths_fitted = Some(n);
++                pubs.push((t0.elapsed().as_secs_f64() * 1000., b));
++            }
++        }
++        pubs
++    });
+     let cpu0 = crate::eval::cpu_seconds();
+     // The live map's `observe` sets the flag when a path is queued; here a timer sets it at each
+     // arrival. The worker clears it before it looks for queued work, as `live_map` does.
+@@ -362,10 +388,13 @@
+         let preempt = Arc::clone(&preempt);
+         let arrivals = offsets.clone();
+         std::thread::spawn(move || {
+-            for &ms in &arrivals[1..] {
+-                let arrival = t0 + Duration::from_millis(ms);
++            for (i, &ms) in arrivals.iter().enumerate().skip(1) {
++                let arrival = t0 + interval(ms);
+                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
+                 preempt.store(true, Ordering::SeqCst);
++                if [5, 8, 12, 16, 24, 32, 44, 60].contains(&(i + 1)) {
++                    send.send(i + 1).unwrap();
++                }
+             }
+         })
+     };
+@@ -379,7 +408,7 @@
+     let mut record = |belief: Option<MapBelief>| {
+         let Some(belief) = belief else { return };
+         let ms = t0.elapsed().as_secs_f64() * 1e3;
+-        if evidence || !target_lags.is_empty() {
++        if recorded {
+             timed_beliefs.push((ms, belief.clone()));
+         }
+         if score_opening || !checkpoints.is_empty() {
+@@ -395,7 +424,7 @@
+     };
+     let mut cursor = 0;
+     for (n, &(index, _)) in shots.iter().take(total).enumerate() {
+-        let arrival = t0 + Duration::from_millis(offsets[n]);
++        let arrival = t0 + interval(offsets[n]);
+         loop {
+             preempt.store(false, Ordering::SeqCst);
+             if Instant::now() >= arrival {
+@@ -489,6 +518,61 @@
+     // Score the map available immediately before the following arrival,
+     // including the case where the estimator has fallen behind. Never use
+     // drain publications or the final path without a full observation gap.
++    let sparse = worker.join().unwrap();
++    let at = |pubs: &[(f64, MapBelief)], ms: f64| {
++        pubs.iter()
++            .rev()
++            .find(|p| p.0 <= ms * scale)
++            .map(|p| p.1.clone())
++    };
++    summary["fits"] = json!(
++        sparse
++            .iter()
++            .map(|(ms, b)| {
++                let n = b.paths_fitted.unwrap();
++                json!({"n":n,"delay":ms-offsets[n-1]as f64*scale})
++            })
++            .collect::<Vec<_>>()
++    );
++    let mut rows = vec![];
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    use einsteinbot::strategy::{BotState, TargetingPolicy, TargetingSettings};
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    let conn = world::open(&db)?;
++    let start = world.events[shots[0].0].ts;
++    for d in &world.decisions {
++        let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++            continue;
++        };
++        let elapsed = clock - start;
++        let n = offsets.partition_point(|&ms| (ms as i64) <= elapsed);
++        if n < 5 || n >= total {
++            continue;
++        }
++        let data = einsteinbot::event_store::read_target_decision(&conn, 2, d.seq).unwrap();
++        let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++        let mut aim = |b: Option<MapBelief>| {
++            let fitted = b.as_ref().and_then(|b| b.paths_fitted).unwrap_or(0);
++            assert!(fitted <= n);
++            state.set_map_belief(b);
++            let outcome = crate::targeting::fly_choice(
++                &truth,
++                &state,
++                policy.choose(&state, data["energy"].as_f64().unwrap()),
++            );
++            json!({"fitted":fitted,"hit":outcome.hit,"fired":outcome.fired})
++        };
++        let ordinary = aim(at(&timed_beliefs, elapsed as f64));
++        let alternative = at(&sparse, elapsed as f64).map(|b| aim(Some(b)));
++        rows.push(json!({"seq":d.seq,"n":n,"ordinary":ordinary,"sparse":alternative}));
++    }
++    summary["interval"] = json!(scale);
++    summary["aims"] = json!(rows);
+     if !checkpoints.is_empty() {
+         let observations: Vec<_> = shots
+             .iter()
+@@ -497,12 +581,16 @@
+             .collect();
+         let mut rows = Vec::new();
+         for n in checkpoints.into_iter().filter(|&n| n > 0 && n < total) {
+-            let deadline = offsets[n] as f64;
++            let deadline = offsets[n] as f64 * scale;
+             let (fitted, planets) = available(&publications, deadline)
+                 .map_or((0, &[][..]), |(_, k, p)| (*k, p.as_slice()));
+             let mut row = crate::eval::score_map(&world, planets, &observations[..n]);
+             row["paths"] = json!(n);
+-            row["deadline_ms"] = json!(offsets[n]);
++            row["deadline_ms"] = json!(deadline);
++            if let Some(b) = at(&sparse, offsets[n] as f64) {
++                row["sparse"] = crate::eval::score_map(&world, &b.map.planets, &observations[..n]);
++                row["sparse"]["paths_fitted"] = json!(b.paths_fitted);
++            }
+             row["paths_fitted"] = json!(fitted);
+             rows.push(row);
+         }

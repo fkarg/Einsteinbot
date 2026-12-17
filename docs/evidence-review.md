@@ -10,6 +10,10 @@ The [original review](performance-ceilings.md) measured the advantage of
 seeing the true map. Here we keep the bot blind. The evidence supports a
 native opening experiment. The live policy stays unchanged.
 
+**Follow-up.** The [native opening trial](native-opening.md) measures Rust
+fit latency and paired live games, with separate tests of the handoff,
+route reliability, aiming, residuals and convergence.
+
 ## Where does the advantage come from?
 
 **Observed.** We matched all 388 decision IDs across the two studies
