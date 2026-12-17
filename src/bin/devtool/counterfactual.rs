@@ -6,12 +6,50 @@ use crate::{
     world::{self, World},
 };
 use einsteinbot::event_store::read_target_decision;
-use einsteinbot::map::PlanetMap;
-use einsteinbot::simulation::Termination;
+use einsteinbot::map::{PlanetMap, Vec2};
+use einsteinbot::simulation::{
+    ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
+};
 use einsteinbot::strategy::{BotState, MapBelief, TargetingPolicy, TargetingSettings};
 use serde_json::{Value, json};
 
 type Publication = (f64, MapBelief);
+
+// Keep the launch fixed. Swap only collision disks or only gravity, including
+// the estimate's residual correction. Either, both or neither can reveal a block.
+fn planet_blocks(
+    b: &MapBelief,
+    truth: &PlanetMap,
+    shot: &ShotObservation,
+    players: &[(u32, Vec2)],
+) -> Value {
+    let blocked = |field: &PlanetMap, disks: &PlanetMap, correction| {
+        let mut map = field.clone();
+        for p in &mut map.planets {
+            p.radius = 0.;
+        }
+        map.planets
+            .extend(disks.planets.iter().cloned().map(|mut p| {
+                p.mass = 0.;
+                p
+            }));
+        simulate_corrected_targeting_shot(
+            &map,
+            correction,
+            shot,
+            WorldParameters::default(),
+            targeting::REPLAY_SAMPLES,
+            players,
+            targeting::PLAYER_RADIUS,
+        )
+        .ok()
+        .map(|p| matches!(p.termination, Termination::PlanetCollision(_)))
+    };
+    json!({
+        "true_field": blocked(truth, &b.map, None),
+        "true_disks": blocked(&b.map, truth, b.residual_correction.as_ref()),
+    })
+}
 
 // Lag is additional to the estimator's actual backlog. When publications
 // skip path counts, choose the newest map at least this many paths older.
@@ -100,12 +138,26 @@ pub fn report(
             let hit = matches!(path.termination, Termination::PlayerCollision(id) if id != *own);
             let miss =
                 targeting::miss_distance(&path.points, &players, *own, c.predicted_victim, hit);
-            json!({
+            let mut choice = json!({
                 "velocity": c.velocity, "angle": c.angle_degrees,
                 "hit": hit, "ticks": path.points.len().saturating_sub(1),
                 "predicted": c.predicted_hit, "miss": miss,
                 "termination": format!("{:?}", path.termination)
-            })
+            });
+            if oracle
+                && c.predicted_hit
+                && matches!(path.termination, Termination::PlanetCollision(_))
+                && let Some(b) = belief
+            {
+                let shot = ShotObservation {
+                    player_id: *own,
+                    angle_degrees: c.angle_degrees,
+                    velocity: c.velocity.into(),
+                    points: vec![current.player_positions()[own].clone()],
+                };
+                choice["planet_blocks"] = planet_blocks(b, &truth, &shot, &players);
+            }
+            choice
         };
         let elapsed = (clock - start) as f64;
         let mut shots = json!({});
@@ -134,6 +186,36 @@ pub fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_separates_missing_gravity_from_a_missing_disk() {
+        use einsteinbot::protocol::{Planet, Point};
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.,
+            velocity: 10.,
+            points: vec![Point { x: 100., y: 100. }],
+        };
+        let map = |y, mass| PlanetMap {
+            planets: vec![Planet {
+                x: 200.,
+                y,
+                radius: 8.,
+                mass,
+            }],
+        };
+        // The straight path clears the disk, but gravity bends it into the disk.
+        let weak = MapBelief::new(map(110., 0.), None);
+        assert_eq!(
+            planet_blocks(&weak, &map(110., 500.), &shot, &[]),
+            json!({"true_field": true, "true_disks": false})
+        );
+        let empty = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        assert_eq!(
+            planet_blocks(&empty, &map(101., 0.), &shot, &[]),
+            json!({"true_field": false, "true_disks": true})
+        );
+    }
 
     #[test]
     fn staleness_counts_paths_from_the_last_available_publication() {
