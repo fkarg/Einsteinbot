@@ -47,4 +47,4 @@ recommended five minutes with two passives. A duel with no passives is a
 different test, as in the [opening speed experiment](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md).
 
 [Original formats, builds and pilot records](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/tournament.md#december-9-results-and-follow-up)
-· [Measurement noise](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/ceiling-measurement.md) · [Current comparisons](benchmarks.md#live-policy-comparisons)
+· [Measurement noise](ceiling-measurement.md) · [Current comparisons](benchmarks.md#live-policy-comparisons)

@@ -20,10 +20,10 @@ All rounds here lasted 40 seconds.
 | Same refinement comparison, kills/min | 10 | 16 | −6.75 [−9.75, 0] | −4.22 ± 7.98 | 4 / 1 / 11 | −13.5 to +12 |
 | First blind duel shot capped at 10 vs uncapped, kills/min | 2 and 4 | 12 | 0 [−1.13, +1.88] | +1.00 ± 4.00 | 5 / 3 / 4 | See separate budgets in report |
 
-- [Opening](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/native-opening.md) used the `16418fd` policy at energy rate 4 against
+- [Opening](native-opening.md) used the `16418fd` policy at energy rate 4 against
   Gravitoast `7aecdfe` and Einsteinbot `9cb828c` and `e3379be`. The gain
   in early kills is clearer than the full-round effect.
-- [Refinement](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/whole.md) used `1e9e768` plus the refinement changes in the
+- [Refinement](whole.md) used `1e9e768` plus the refinement changes in the
   same four-player format. The ten-CPU panel repeats all eight two-CPU
   layouts and adds eight new ones. The comparison changes both fitting
   and selection. The live default since `b318a53` continues refinement

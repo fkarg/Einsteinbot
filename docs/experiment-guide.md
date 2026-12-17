@@ -153,12 +153,12 @@ smooth missing gravity reduced spurious planets from seven to two across
 **Periodically start again.** Rebuilding with the ordinary solver cost too
 much. The sparse solver asks a cheaper question. Which few new masses
 explain the bends that shifting known planets can't? In the [offline
-prototype](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/evidence-inverse.md), median explored gravity error at 15 paths
+prototype](evidence-inverse.md), median explored gravity error at 15 paths
 fell from 19.1% to 0.56% of the error from ignoring gravity on 26 layouts.
 At 60 paths the ordinary fit had lower median explored error. The prototype
 allowed diffuse mass. The live solver uses solid planets and smaller budgets.
 
-**Keep both fits independent.** In [36 recorded layouts](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/late-mechanism.md)
+**Keep both fits independent.** In [36 recorded layouts](late-mechanism.md)
 at 128 or more paths, both fits found every centre on only eight layouts.
 Ordinary had lower explored error on seven of those eight. Fresh sparse
 won on 21 of all 36. Getting the right collection of planets and precisely
@@ -307,7 +307,7 @@ the simulation. [Scoring and angular correction](estimator-and-targeting.md#6-ai
 A geometrically perfect hit can still be wasted. The bot avoids firing
 twice at a player its own projectile should hit. It skips a hit if a
 rival is predicted to arrive first. It also reconstructs scores to
-recognize a leader worth extra points. The bonus gets a partial weight
+recognize a leader worth extra points. The [bonus gets a partial weight](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#replaying-the-discount-across-versions)
 because spending more time chasing points can cost kills.
 
 In [recorded decisions](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/brainstorms/2026-12-04-compute-tiers-and-precompute.md#p9-results-2026-12-04)
@@ -320,7 +320,7 @@ a clear change in kills per minute.
 
 ![A slower shot can arrive first because the faster one has to wait for energy.](images/recharge.svg)
 
-[Gravitoast](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/ceiling-gravitoast.md) took shorter successful flights on all
+[Gravitoast](ceiling-gravitoast.md) took shorter successful flights on all
 26 layouts of an earlier multiplayer study. But in [duels](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md),
 165 of 606 recorded menus offered a shorter flight and only 14 arrived
 sooner after recharge. Rewarding earlier arrival more gained a median
@@ -428,4 +428,4 @@ At half a core, searches sped up but the scoring change was inconclusive.
   More decisions were waits for projectiles already in flight.
   [Launch breakdown](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#what-happened-to-faster-decisions)
 
-[What to test next](performance-ceilings.md) · [Full experiment records](research-archive.md)
+[What to test next](performance-ceilings.md) · [Research archive](research-archive.md#lessons-from-earlier-experiments)

@@ -42,7 +42,7 @@ with the solid white flight. Use Shift+← and Shift+→ to step between decisio
 
 - [How it works](docs/how-it-works.md) — see how a predicted hit turned into a miss.
 - [What makes it fast?](docs/experiment-guide.md#what-makes-einsteinbot-fast) — browse the shortcuts that worked and the ideas they replaced.
-- [What's still hard](docs/performance-ceilings.md) — give the bot more time, then give it the real map.
+- [What's still hard](docs/performance-ceilings.md) — compare live play with more compute, a revealed map and hindsight.
 
 <details>
 <summary>How well does it play?</summary>
