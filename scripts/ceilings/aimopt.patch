@@ -1,0 +1,283 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -52,6 +52,7 @@
+         Some("aim-fractional-data") => aim_fractional::run(args),
+         Some("aim-pilot") => aim_pilot::run(args),
+         Some("aim-rank-data") => aim_rank::run(args),
++        Some("aimopt") => evidence::aimopt(args),
+         Some("aim-pool-data") => aim_pool::run(args),
+         Some("play-short-angles") => play_angle_experiment(args, true),
+         Some("play-full-angles") => play_angle_experiment(args, false),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,81 @@
+         }
+     }
+ }
++
++pub fn aimopt(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    use einsteinbot::strategy::EnergyOutlook;
++    let db = args.next().ok_or("missing capture database")?;
++    let variants: Value =
++        serde_json::from_slice(&std::fs::read(args.next().ok_or("missing sparse fits")?).unwrap())
++            .unwrap();
++    let world = world::load("capture:2", 96, &db)?;
++    let paths = world.paths();
++    let reader = world::open(&db)?;
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let modes = [
++        ("base", 0),
++        ("screen", 1),
++        ("secant", 2),
++        ("fine", 3),
++        ("rescue", 4),
++    ];
++    for (n, end) in [(8, 15), (15, 30), (30, 60), (60, 96)] {
++        let planets = serde_json::from_value(variants[n.to_string()]["fresh"].clone()).unwrap();
++        let mut b = MapBelief::new(PlanetMap { planets }, None);
++        b.paths_fitted = Some(n);
++        for d in &world.decisions {
++            let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++                continue;
++            };
++            if clock < world.events[paths[n - 1].0].ts || clock >= world.events[paths[end - 1].0].ts
++            {
++                continue;
++            }
++            let data = read_target_decision(&reader, 2, d.seq).unwrap();
++            let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++            state.set_map_belief(Some(b.clone()));
++            let outlook = &data["firing"]["outlook"];
++            if let Some(energy) = outlook["energy"].as_f64() {
++                state.set_energy_outlook(Some(EnergyOutlook {
++                    energy,
++                    per_step: outlook["per_step"].as_f64().unwrap(),
++                }));
++            } else {
++                // Both historical panels ran at four energy per second, 60 Hz.
++                state.set_energy_outlook(Some(EnergyOutlook {
++                    energy: (data["energy"].as_f64().unwrap() - 4.).max(0.),
++                    per_step: 4. / 60.,
++                }));
++            }
++            let mut row = json!({"n":n,"seq":d.seq,"clock":clock,"outlook":outlook,"score":data["bot_state"]["players"]["score"]});
++            for i in 0..modes.len() {
++                let (name, mode) = modes[(i + d.seq as usize) % modes.len()];
++                let policy = TargetingPolicy::new(TargetingSettings {
++                    angle_step_degrees: if mode == 3 { 1 } else { 8 },
++                    aimopt: mode,
++                    ..Default::default()
++                });
++                let start = std::time::Instant::now();
++                let cpu = eval::cpu_seconds();
++                let decision = policy.decide(&state, data["energy"].as_f64().unwrap());
++                let cpu_ms = (eval::cpu_seconds() - cpu) * 1e3;
++                let ms = start.elapsed().as_secs_f64() * 1e3;
++                let actual = decision.choice.map(|x| {
++                    let p = targeting::fly(&truth, &state, state.own_id().unwrap(), x.velocity, x.angle_degrees, 2000).unwrap().0;
++                    let id = match p.termination {
++                        einsteinbot::simulation::Termination::PlayerCollision(i)
++                            if Some(i) != state.own_id() => Some(i),
++                        _ => None,
++                    };
++                    json!({"ticks":p.points.len()-1,"v":x.velocity,"angle":x.angle_degrees,"wait":x.wait_ticks,"hit":id,"pred":x.predicted_victim})
++                });
++                row[name] =
++                    json!({"cpu":cpu_ms,"ms":ms,"choice":actual,"wait":decision.wait_reason});
++            }
++            println!("{row}");
++        }
++    }
++    Ok(())
++}
+--- a/src/strategy.rs
++++ b/src/strategy.rs
+@@ -803,6 +803,8 @@
+ #[serde(default, deny_unknown_fields)]
+ pub struct TargetingSettings {
+     pub angle_step_degrees: u16,
++    #[serde(skip)]
++    pub aimopt: u8,
+     pub max_simulation_ticks: usize,
+     pub target_radius: f64,
+     /// New coverage cells (`coverage::CELL_SIZE`) a probe's predicted path must cross to be
+@@ -863,6 +865,7 @@
+     fn default() -> Self {
+         Self {
+             angle_step_degrees: 10,
++            aimopt: 0,
+             max_simulation_ticks: 180,
+             target_radius: 4.0,
+             information_threshold: f64::INFINITY,
+@@ -1990,7 +1993,7 @@
+                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
+             }
+         };
+-        let screen_after = if self.settings.experiment_widen {
++        let screen_after = if self.settings.experiment_widen || self.settings.aimopt > 0 {
+             0
+         } else if self.aim_pressure {
+             16
+@@ -2128,26 +2131,55 @@
+                 return decision.waiting(WaitReason::Cancelled);
+             }
+             screened.retain(|(shot, _)| !is_known(*shot));
++            let mut checked = Vec::new();
++            let fractional =
++                |checked: &mut Vec<ShotChoice>, screened: &[((i32, i32), screen::Passage)]| {
++                    let mut nearest = screened.iter().collect::<Vec<_>>();
++                    nearest.sort_by(|a, b| a.1.miss.total_cmp(&b.1.miss));
++                    for &((speed, angle), ref pass) in nearest
++                        .into_iter()
++                        .filter(|((v, _), p)| *v != 3 && p.miss > 4. && p.miss < 40.)
++                        .take(12)
++                    {
++                        if let Some(new) = screen.correct(speed, f64::from(angle), pass, running)
++                            && !state.is_known_shot(speed, new)
++                            && let Some(candidate) = evaluate(speed, new)
++                            && candidate.predicted_hit
++                        {
++                            checked.push(candidate);
++                        }
++                    }
++                };
++            if self.settings.aimopt == 2 {
++                fractional(&mut checked, &screened);
++            }
+             screened.sort_by(|(_, a), (_, b)| a.quality.total_cmp(&b.quality));
+             let ranked = screened
+-                .into_iter()
+-                .map(|(shot, _)| shot)
++                .iter()
++                .map(|(shot, _)| *shot)
+                 .take(32)
+                 .collect::<Vec<_>>();
+-            let mut checked = Vec::new();
+-            let first = if self.settings.experiment_widen && angle_step == 1 {
++            let first = if (self.settings.experiment_widen || self.settings.aimopt == 3)
++                && angle_step == 1
++            {
+                 ranked.len()
+             } else {
+                 ranked.len().min(8)
+             };
+-            for batch in [&ranked[..first], &ranked[first..]] {
+-                if batch.is_empty() {
+-                    continue;
++            for batch in [Some(&ranked[..first]), Some(&ranked[first..]), None] {
++                if let Some(batch) = batch {
++                    if batch.is_empty() {
++                        continue;
++                    }
++                    let Some(results) = evaluate_batch(batch.to_vec()) else {
++                        return decision.waiting(WaitReason::Cancelled);
++                    };
++                    checked.extend(results);
++                } else if self.settings.aimopt == 4 {
++                    fractional(&mut checked, &screened);
++                } else {
++                    break;
+                 }
+-                let Some(results) = evaluate_batch(batch.to_vec()) else {
+-                    return decision.waiting(WaitReason::Cancelled);
+-                };
+-                checked.extend(results);
+                 let mut shortlisted = decision.clone();
+                 let combined;
+                 let pool = if extra.is_empty() {
+--- a/src/strategy/screen.rs
++++ b/src/strategy/screen.rs
+@@ -15,6 +15,7 @@
+ pub(super) struct Passage {
+     pub miss: f64,
+     pub quality: f64,
++    crossing: Option<(usize, usize, f64)>,
+ }
+
+ fn advance(value: Vec2, rate: Vec2, dt: f64) -> Vec2 {
+@@ -52,12 +53,37 @@
+     }
+
+     pub fn passage(&self, (speed, angle): (i32, i32), running: impl Fn() -> bool) -> Passage {
++        self.measure(speed, f64::from(angle), running)
++    }
++
++    /// One secant step on signed closest approach. Verify the resulting
++    /// command on the exact simulator before considering it for the policy.
++    pub fn correct(
++        &self,
++        speed: i32,
++        angle: f64,
++        pass: &Passage,
++        running: impl Fn() -> bool,
++    ) -> Option<f64> {
++        let (victim, tick, old) = pass.crossing?;
++        let (other, time, new) = self.measure(speed, angle + 0.1, running).crossing?;
++        if victim != other || tick.abs_diff(time) > 4 {
++            return None;
++        }
++        let delta = -old * 0.1 / (new - old);
++        (0.001..=4.0)
++            .contains(&delta.abs())
++            .then(|| super::fractional::wire_angle(angle + delta))
++    }
++
++    fn measure(&self, speed: i32, angle: f64, running: impl Fn() -> bool) -> Passage {
+         let mut position = self.start;
+-        let (sin, cos) = f64::from(angle).to_radians().sin_cos();
++        let (sin, cos) = angle.to_radians().sin_cos();
+         let mut velocity = Vec2::new(f64::from(speed) * cos, -f64::from(speed) * sin);
+         let mut passage = Passage {
+             miss: f64::INFINITY,
+             quality: f64::INFINITY,
++            crossing: None,
+         };
+         let mut left_source = false;
+         for tick in (0..self.horizon).step_by(2) {
+@@ -102,9 +128,14 @@
+                 (advance(offset, delta, -along).norm_squared().sqrt(), along)
+             };
+             let mut central_passage = false;
+-            for &(target, bounty_penalty) in self.targets {
++            for (i, &(target, bounty_penalty)) in self.targets.iter().enumerate() {
+                 let (distance, along) = closest(target);
+-                passage.miss = passage.miss.min(distance);
++                if distance < passage.miss {
++                    passage.miss = distance;
++                    let side =
++                        delta.x * (target.y - position.y) - delta.y * (target.x - position.x);
++                    passage.crossing = Some((i, tick, distance.copysign(side)));
++                }
+                 let penalty = if distance <= self.target_radius {
+                     0.0
+                 } else {
+@@ -137,3 +168,27 @@
+         passage
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn screen_can_recover_a_fractional_shot_between_misses() {
++        let map = PlanetMap { planets: vec![] };
++        let targets = [(Vec2::new(700., 495.), 0.)];
++        let screen = Screen {
++            start: Vec2::new(100., 500.),
++            targets: &targets,
++            map: &map,
++            correction: None,
++            world: WorldParameters::default(),
++            target_radius: 4.,
++            horizon: 179,
++        };
++        let passage = screen.passage((8, 0), || true);
++        assert!(passage.miss > 4.);
++        assert!(screen.passage((8, 1), || true).miss > 4.);
++        let angle = screen.correct(8, 0., &passage, || true).unwrap();
++        assert_eq!(angle, 0.477);
++    }
++}

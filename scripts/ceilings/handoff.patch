@@ -1,0 +1,118 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -61,6 +61,7 @@
+         Some("play-fog-wait") => {
+             play_targeting(args, |settings| settings.experiment_fog_wait = true)
+         }
++        Some("handoff") => evidence::handoff(args),
+         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
+         Some("degrade") => degrade::run(args),
+         Some("flex-replay") => flex::run(args),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,105 @@
+         }
+     }
+ }
++
++/// Compare a pair of frozen physical maps with and without refreshing the
++/// correction. Only completed paths strictly before each snapshot are used.
++pub fn handoff(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    let path = args.next().unwrap();
++    let world = world::load("capture:2", 96, &path)?;
++    let paths = world.paths();
++    let obs: Vec<_> = paths.iter().map(|(_, x)| x.clone()).collect();
++    let db = world::open(&path)?;
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    let mut read = || -> Value {
++        serde_json::from_slice(&std::fs::read(args.next().unwrap()).unwrap()).unwrap()
++    };
++    let base = read();
++    let sparse = read();
++    for (n, end) in [(8, 15), (15, 30), (30, 60), (60, 96)] {
++        let checkpoint = base["estimator"]["checkpoints"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|r| r["paths"] == n)
++            .unwrap();
++        let maps = [&checkpoint["planets"], &sparse[n.to_string()]["fresh"]].map(|v| {
++            targeting::BeliefRecord {
++                planets: serde_json::from_value(v.clone()).unwrap(),
++                model: None,
++            }
++        });
++        let mut errors = vec![];
++        for shot in &obs[n..end] {
++            let pair = maps.each_ref().map(|r| {
++                shot_position_rmse(
++                    &PlanetMap {
++                        planets: r.planets.clone(),
++                    },
++                    shot,
++                    WorldParameters::default(),
++                )
++                .ok()
++                .flatten()
++            });
++            errors.push(pair);
++        }
++        let correct = |i: usize, k: usize| {
++            let t = std::time::Instant::now();
++            let mut b = maps[i].belief(&obs[..k]);
++            b.paths_fitted = Some(n);
++            (b, t.elapsed().as_micros())
++        };
++        let (base, base_us) = correct(0, n);
++        let (fresh, fresh_us) = correct(1, n);
++        let mut raw = fresh.clone();
++        raw.residual_correction = None;
++        for d in &world.decisions {
++            let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++                continue;
++            };
++            if clock < world.events[paths[n - 1].0].ts || clock >= world.events[paths[end - 1].0].ts
++            {
++                continue;
++            }
++            assert!(world.events[paths[n - 1].0].seq < d.seq);
++            let k = n + paths[n..end]
++                .iter()
++                .take_while(|(i, _)| world.events[*i].ts < clock && world.events[*i].seq < d.seq)
++                .count();
++            let data = read_target_decision(&db, 2, d.seq).unwrap();
++            let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++            let (updated, us) = correct(1, k);
++            let (ordinary, ordinary_us) = correct(0, k);
++            let mut row = json!({
++                "n": n,
++                "seq": d.seq,
++                "k": k,
++                "age_ms": clock - world.events[paths[n - 1].0].ts,
++                "errors": errors[..k - n],
++                "correction_us": [base_us, fresh_us, ordinary_us, us],
++            });
++            for (name, b) in [
++                ("base", &base),
++                ("raw", &raw),
++                ("corrected", &fresh),
++                ("updated", &updated),
++                ("ordinary", &ordinary),
++            ] {
++                state.set_map_belief(Some(b.clone()));
++                let c = policy.choose(&state, data["energy"].as_f64().unwrap());
++                let o = targeting::fly_choice(&truth, &state, c);
++                row[name] =
++                    json!({"hit":o.hit,"fired":o.fired,"enabled":b.residual_correction.is_some()});
++            }
++            println!("{row}");
++        }
++    }
++    Ok(())
++}

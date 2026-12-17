@@ -1,0 +1,77 @@
+--- a/scripts/ceilings/branch.py
++++ b/scripts/ceilings/branch.py
+@@ -59,7 +59,11 @@
+             if kind == "target_decision":
+                 if c := d["choice"]:
+                     previous[c["velocity"], round(c["angle_degrees"], 3)].append(
+-                        (c, d["decision"]["top_hits"])
++                        (
++                            c,
++                            d["decision"]["top_hits"],
++                            max(1, round(d["search_duration_ms"] * 0.06)),
++                        )
+                     )
+             else:
+                 key = d["record"]["velocity"], round(d["angle_degrees"], 3)
+@@ -117,29 +121,39 @@
+     for (launch, v, a), (key, hits) in zip(paid(launches), decisions, strict=True):
+         t, i = max(pair for pair in by_command[a] if pair[0] <= launch)
+         assert key == (v, round(a, 3)), (game, launch, key, v, a)
+-        variants = {"skip": (None, None, None)}
++        variants = {}
+         if len(hits) == 1:
+-            c, menu = hits[0]
+-            same = [h for h in menu if h["victim"] == c["predicted_victim"]]
+-            faster = [h for h in same if h["flight_ticks"] < c["flight_ticks"]]
+-            cheaper = [h for h in same if h["velocity"] < v]
+-            for label, options, key in [
+-                ("fast", faster, "flight_ticks"),
+-                ("cheap", cheaper, "velocity"),
+-            ]:
+-                if options:
+-                    alt = min(options, key=lambda h: (h[key], h["score"]))
+-                    arrival_delta = (
+-                        alt["wait_ticks"]
+-                        + alt["flight_ticks"]
+-                        - c["wait_ticks"]
+-                        - c["flight_ticks"]
+-                    )
+-                    variants[label] = (
+-                        alt["velocity"],
+-                        round(alt["angle_degrees"], 3),
+-                        arrival_delta,
+-                    )
++            c, menu, lag = hits[0]
++            if not c["predicted_hit"]:
++                continue
++
++            def impact(h):
++                return max(lag, h["wait_ticks"]) + h["flight_ticks"]
++
++            for screened in [False, True]:
++                for slack in [0, 3, 6, 12]:
++                    options = [
++                        h
++                        for h in menu
++                        if h["victim"] == c["predicted_victim"]
++                        and h["velocity"] < v
++                        and (h["victim_doom"] or 0.0) < 0.04
++                        and impact(h) <= impact(c) + slack
++                        and (
++                            not screened
++                            or (
++                                (h["model_probability"] or 0.0) >= 0.90
++                                and h["miss_distance"] <= 1.0
++                            )
++                        )
++                    ]
++                    if options:
++                        alt = min(options, key=lambda h: (h["velocity"], impact(h)))
++                        variants[f"{screened}_{slack}"] = (
++                            alt["velocity"],
++                            round(alt["angle_degrees"], 3),
++                            impact(alt) - impact(c),
++                        )
+         for mode, (speed, angle, arrival_delta) in variants.items():
+             f, l, k = run(replace_action(actions, i, v, speed, angle))
+             assert frames[:t] == f[:t] and frames[t] != f[t], (game, i, t, mode)

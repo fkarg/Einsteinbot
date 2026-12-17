@@ -1,0 +1,101 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -61,6 +61,7 @@
+         Some("play-fog-wait") => {
+             play_targeting(args, |settings| settings.experiment_fog_wait = true)
+         }
++        Some("potential") => evidence::potential(args),
+         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
+         Some("degrade") => degrade::run(args),
+         Some("flex-replay") => flex::run(args),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,88 @@
+         }
+     }
+ }
++
++pub fn potential(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    let db = args.next().unwrap();
++    let fits: Value =
++        serde_json::from_slice(&std::fs::read(args.next().unwrap()).unwrap()).unwrap();
++    let world = world::load("capture:2", 96, &db)?;
++    let paths = world.paths();
++    let obs: Vec<_> = paths.iter().map(|(_, x)| x.clone()).collect();
++    let reader = world::open(&db)?;
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    for (n, end) in [(8, 15), (15, 30), (30, 60), (60, 96)] {
++        let record = targeting::BeliefRecord {
++            planets: serde_json::from_value(fits[n.to_string()]["fresh"].clone()).unwrap(),
++            model: None,
++        };
++        let start = eval::cpu_seconds();
++        let mut b = record.belief(&obs[..n]);
++        let cpu = eval::cpu_seconds() - start;
++        b.paths_fitted = Some(n);
++        if std::env::var("GP_READ").is_err() {
++            let mut gp = if let Some(c) = b.residual_correction.as_ref() {
++                einsteinbot::estimator::export_gp(&b.map, &obs[..n], c)
++            } else {
++                json!({})
++            };
++            gp["cpu"] = json!(cpu);
++            gp["planets"] = json!(record.planets);
++            gp["cells"] = json!(
++                obs[..n]
++                    .iter()
++                    .flat_map(|o| einsteinbot::coverage::path_cells(
++                        &o.points[..o.points.len() - 1]
++                    ))
++                    .collect::<std::collections::BTreeSet<_>>()
++            );
++            let w = WorldParameters::default();
++            gp["width"] = json!(w.battlefield_width);
++            gp["height"] = json!(w.battlefield_height);
++            gp["truth"] = json!(truth.planets);
++            std::fs::write(format!("{n}.json"), serde_json::to_string(&gp).unwrap()).unwrap();
++            continue;
++        }
++        let mut arms = vec![];
++        for name in ["raw", "base", "ind", "gp"] {
++            let mut belief = b.clone();
++            if name == "raw" {
++                belief.residual_correction = None;
++            } else if name != "base"
++                && let Some(c) = &mut belief.residual_correction
++            {
++                c.replace_values(
++                    serde_json::from_slice(&std::fs::read(format!("{n}.{name}")).unwrap()).unwrap(),
++                );
++            }
++            arms.push((name, belief));
++        }
++        for d in &world.decisions {
++            let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++                continue;
++            };
++            if clock < world.events[paths[n - 1].0].ts || clock >= world.events[paths[end - 1].0].ts
++            {
++                continue;
++            }
++            assert!(d.seq > world.events[paths[n - 1].0].seq);
++            let data = read_target_decision(&reader, 2, d.seq).unwrap();
++            let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++            let mut row = json!({"n":n,"seq":d.seq,"clock":clock});
++            for (name, b) in &arms {
++                state.set_map_belief(Some(b.clone()));
++                let c = policy.choose(&state, data["energy"].as_f64().unwrap());
++                let o = targeting::fly_choice(&truth, &state, c);
++                row[*name] = json!([o.hit, o.velocity]);
++            }
++            println!("{row}");
++        }
++    }
++    Ok(())
++}

@@ -1,0 +1,130 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -61,6 +61,7 @@
+         Some("play-fog-wait") => {
+             play_targeting(args, |settings| settings.experiment_fog_wait = true)
+         }
++        Some("stall") => evidence::stall(args),
+         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
+         Some("degrade") => degrade::run(args),
+         Some("flex-replay") => flex::run(args),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,63 @@
+         }
+     }
+ }
++pub fn stall(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    let db = args.next().unwrap();
++    let n: usize = args.next().unwrap().parse().unwrap();
++    let cfg = args.next().unwrap();
++    let mut settings: Settings = serde_json::from_str(&cfg).unwrap();
++    settings.threads = 1;
++    settings.slice_ceiling = None;
++    let world = world::load("capture:2", n, &db)?;
++    let mut estimator = Estimator::new(settings);
++    let mut cursor = 0;
++    let never = AtomicBool::new(false);
++    let paths = world.paths();
++    let obs: Vec<_> = paths.iter().map(|(_, x)| x.clone()).collect();
++    let mut cpu = 0.;
++    let when: usize = args.next().unwrap_or("0".into()).parse().unwrap();
++    let candidate: Vec<einsteinbot::protocol::Planet> = if when > 0 {
++        let file = args.next().unwrap();
++        let source: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
++        let prefix: usize = args.next().map_or(when, |s| s.parse().unwrap());
++        assert!(prefix <= when);
++        serde_json::from_value(source[prefix.to_string()]["fresh"].clone()).unwrap()
++    } else {
++        vec![]
++    };
++    for (j, (i, _)) in paths.into_iter().take(n).enumerate() {
++        let start = eval::cpu_seconds();
++        observe_path(
++            &mut estimator,
++            world.events[cursor..i].iter().map(|e| &e.event),
++            &world.events[i].event,
++            &never,
++        );
++        let mut steps = 0;
++        let audit_start = eval::cpu_seconds();
++        let adopted = j + 1 == when && estimator.stall_candidate(&candidate);
++        let audit_cpu = eval::cpu_seconds() - audit_start;
++        while estimator.search_pending() || estimator.recovery_pending() {
++            estimator.step(&never);
++            steps += 1;
++        }
++        let dt = eval::cpu_seconds() - start;
++        cpu += dt;
++        cursor = i + 1;
++        let b = estimator.belief().unwrap();
++        let mut row = eval::score_map(&world, &b.map.planets, &obs[..=j]);
++        row["paths"] = json!(j + 1);
++        row["dt"] = json!(dt);
++        row["audit_cpu"] = json!(audit_cpu);
++        row["adopted"] = json!(adopted);
++        row["cpu"] = json!(cpu);
++        row["steps"] = json!(steps);
++        row["model"] = json!(estimator.summary().model);
++        row["report"] = json!(estimator.current_update_report());
++        row["planets"] = json!(b.map.planets);
++        row["unmatched"] = json!(b.unmatched_contacts);
++        row["stops"] = json!(estimator.slice_stops());
++        println!("{row}");
++    }
++    Ok(())
++}
+--- a/src/estimator/mod.rs
++++ b/src/estimator/mod.rs
+@@ -626,7 +626,12 @@
+                 .path
+                 .as_ref()
+                 .map(|path| noise::Series::new(path, &maintained, &noise));
+-            self.model = noise::estimate(&self.series, current.as_ref());
++            let model = noise::estimate(&self.series, current.as_ref());
++            if self.searched == 65 && std::env::var_os("FREEZE").is_some() {
++                eprintln!("previous {:?} new {:?}", self.model, model);
++            } else {
++                self.model = model;
++            }
+             noise.model = self.model;
+             self.last_rho0 = Some(noise.rho0);
+             if let Some(series) = current {
+@@ -1396,3 +1401,22 @@
+
+ #[cfg(test)]
+ mod diagnose;
++
++impl Estimator {
++    pub fn stall_candidate(&mut self, planets: &[crate::protocol::Planet]) -> bool {
++        if std::env::var_os("DIRECT").is_some() {
++            self.search
++                .adopt(planets.iter().map(fit::theta_of).collect());
++            self.polish_due = true;
++            return true;
++        }
++        self.audit = Some(Audit::compare(
++            self.shots.clone(),
++            self.noise(),
++            self.search.theta.clone(),
++            planets.iter().map(fit::theta_of).collect(),
++            1,
++        ));
++        self.finish_audit().is_some()
++    }
++}
+--- a/src/estimator/audit.rs
++++ b/src/estimator/audit.rs
+@@ -70,7 +70,11 @@
+             let rows = with_noise(&shots, &noise);
+             let joint = Fit::new(&rows, world, cancelled, true, vec![]);
+             let budget = Budget {
+-                evaluations: REFIT_EVALUATIONS,
++                evaluations: if std::env::var_os("SHORT_AUDIT").is_some() {
++                    12
++                } else {
++                    REFIT_EVALUATIONS
++                },
+                 deadline: None,
+                 threads,
+             };
