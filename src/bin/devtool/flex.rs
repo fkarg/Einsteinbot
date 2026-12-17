@@ -78,7 +78,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         "SELECT sequence,timestamp_unix_ms,COALESCE(json_extract(data_json,'$.map_belief.paths_fitted'),0),
                 COALESCE(json_extract(data_json,'$.map_epoch'),0)
          FROM diagnostics WHERE capture_id=?1 AND kind='target_decision'
-           AND json_extract(data_json,'$.map_source')='online' ORDER BY sequence",
+           AND json_extract(data_json,'$.map_source') IN ('online','sparse') ORDER BY sequence",
     ).map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([id], |r| {
@@ -179,7 +179,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                 .copied();
             let prefix_end = observations.partition_point(|(s, _)| *s < seq);
             let correction = data["map_belief"]["residual_correction"].is_object();
-            let belief = if correction && prefix_end >= paths {
+            let belief = if record.sparse_prefix.is_some() {
+                record.belief(&[])
+            } else if correction && prefix_end >= paths {
                 let paths: Vec<_> = observations[..paths]
                     .iter()
                     .map(|(_, p)| p.clone())

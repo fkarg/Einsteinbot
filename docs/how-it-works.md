@@ -57,7 +57,22 @@ still gives the search a reason to look for a new planet. [Noise model and map s
 
 ## Use the map while it is still incomplete
 
-Targeting uses the latest published snapshot while the estimator keeps working.
+By default a single bot runs two estimators during the opening. The
+**sparse solver** repeatedly starts from an empty map. It looks for a
+small set of masses that explain the observed pull, discounting the part
+that moving existing planets could already explain. This can give an
+accurate field along observed shots even with a few misplaced disks.
+It uses up to 300 samples to keep the work short.
+
+The first fit starts after five distinct completed paths. The bot uses
+the latest available sparse fit while the ordinary estimator continues to
+learn. At 96 paths new decisions switch to the ordinary map. The ordinary
+estimator can use much more of the history to refine the positions and
+sizes of planets. It also learns from spawns and contacts. [Why the two
+fits differ](late-mechanism.md)
+
+Targeting uses one complete map per decision. On the ordinary map it
+can also account for gravity the planets leave unexplained.
 Near observed paths, it can add a **residual correction**: a small extra pull
 inferred from bends the fitted planets still leave unexplained. This changes
 the simulated flight, while the planet disks still determine where that flight

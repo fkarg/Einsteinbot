@@ -18,7 +18,18 @@ defines the capture fields and compatibility rules. The sibling checkout at
 | Recording and inspection | [`client/recording.rs`](../src/client/recording.rs), [`event_store.rs`](../src/event_store.rs), [`map_viewer.rs`](../src/bin/map_viewer.rs) | A writer thread saves events and decision snapshots. The local inspector reads those snapshots and uses the library to reconstruct predictions. |
 | Offline evaluation | [`devtool`](../src/bin/devtool/), [`learning_scenarios.rs`](../src/bin/learning_scenarios.rs) | Timed and settled replays, targeting comparisons, and deterministic synthetic scenarios use the same Rust implementations as the live bot. |
 
-The default client aims with the shared online map, routes from the progressive
+The default single client uses an asynchronous [opening fit](../src/client/opening.rs)
+and the shared online estimator. A separate worker takes the newest waiting
+prefix at 5, 8, 12, 16, 24, 32, 44 and 60 distinct completed paths. A
+nonempty result from the current map replaces the aiming map. Empty
+results preserve the last fit. Before the first result, on disconnection
+and from path 96 onward, new searches use the ordinary estimator. Map
+boundaries discard the fit and reject old replies. Sparse decisions have
+no ordinary publication version, residual correction or fog. Known and
+learned planet counts and multiple clients use ordinary estimation throughout.
+Oracle, passive and dummy sessions do not start an opening worker.
+
+The client uses routes from the progressive
 wave, the frozen shortlist ranker, and the local firing controller. Passive,
 dummy, oracle, and flex modes are operator choices. Legacy Newton preparation
 and ordinary search without background routes are selectable comparisons.

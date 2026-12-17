@@ -1,4 +1,4 @@
-//! Experimental sparse inversion of completed paths. The proposal grid seeds
+//! Sparse opening inversion of completed paths. The proposal grid seeds
 //! continuous joint fits. No planet positions, counts or deadlines are inputs.
 use crate::{
     protocol::Planet,

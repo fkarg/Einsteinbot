@@ -849,9 +849,14 @@ pub struct TargetingSettings {
     /// Devtool only. Wait on a predicted hit with a high summed fog risk.
     #[serde(skip)]
     pub experiment_fog_wait: bool,
-    /// Devtool only. Use sparse fits until this many distinct paths arrive.
+    /// Use sparse fits until this many distinct paths arrive.
     #[serde(skip)]
     pub sparse_until: Option<usize>,
+    /// Devtool only. Require ordinary backlog or unresolved contacts from this path.
+    #[serde(skip)]
+    pub sparse_gate_from: Option<usize>,
+    #[serde(skip)]
+    pub sparse_timings: bool,
     #[serde(skip)]
     pub sparse_screen: bool,
     #[serde(skip)]
@@ -884,7 +889,9 @@ impl Default for TargetingSettings {
             experiment_best: false,
             experiment_widen: false,
             experiment_fog_wait: false,
-            sparse_until: None,
+            sparse_until: Some(96),
+            sparse_gate_from: None,
+            sparse_timings: false,
             sparse_screen: false,
             reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,

@@ -434,6 +434,10 @@ fn run_worker(
         Some(peer) => TcpStream::connect_timeout(&peer, STARTUP_TIMEOUT)?,
         None => connect::open(&config.host, config.port)?,
     };
+    let mut settings = config.targeting_settings;
+    if !config.supports_sparse_opening() {
+        settings.sparse_until = None;
+    }
     run_session(
         &mut stream,
         name,
@@ -441,7 +445,7 @@ fn run_worker(
         config.dummy,
         config.targeting,
         config.oracle_map_for_policy,
-        config.targeting_settings,
+        settings,
         running,
         event_log,
         map_feed,
@@ -525,7 +529,10 @@ fn run_session(
     let mut binary_started = false;
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
-    let mut opening = targeting_settings.sparse_until.map(opening::Opening::start);
+    let mut opening = targeting_settings
+        .sparse_until
+        .filter(|_| aiming && !oracle_map_for_policy)
+        .map(|end| opening::Opening::start(end, targeting_settings.sparse_timings));
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let mut target_wake = None;
     let mut aim = if aiming {
@@ -1195,18 +1202,23 @@ fn run_session(
                     map_feed.snapshot_with_progress()
                 };
                 let full_search_only = std::mem::take(&mut full_search_next);
-                let map_source =
-                    if let Some(b) = opening.as_ref().and_then(opening::Opening::belief) {
-                        belief = Some(b.clone());
-                        // The ordinary publication and its cached flights refer to a different map.
-                        progress.belief_version = None;
-                        report = None;
-                        "sparse"
-                    } else if oracle_map_for_policy {
-                        "oracle"
-                    } else {
-                        "online"
-                    };
+                let map_source = if let Some(b) = opening.as_ref().and_then(|o| {
+                    o.select(
+                        targeting_settings.sparse_gate_from,
+                        progress.pending_paths,
+                        belief.as_ref(),
+                    )
+                }) {
+                    belief = Some(b.clone());
+                    // The ordinary publication and its cached flights refer to a different map.
+                    progress.belief_version = None;
+                    report = None;
+                    "sparse"
+                } else if oracle_map_for_policy {
+                    "oracle"
+                } else {
+                    "online"
+                };
                 let mut state = bot_state.snapshot_for_aim();
                 state.set_map_belief(belief.clone());
                 state.set_clock_ms(now_ms);
@@ -1292,7 +1304,13 @@ fn run_session(
                     .then_some(())
                 })?;
                 let mut state = bot_state.snapshot_for_aim();
-                let sparse = opening.as_ref().and_then(opening::Opening::belief);
+                let sparse = opening.as_ref().and_then(|o| {
+                    o.select(
+                        targeting_settings.sparse_gate_from,
+                        progress.pending_paths,
+                        belief.as_ref(),
+                    )
+                });
                 state.set_map_belief(sparse.cloned().or(belief));
                 state.set_clock_ms(now_ms);
                 Some((

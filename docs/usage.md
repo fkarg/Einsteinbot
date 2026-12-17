@@ -418,6 +418,18 @@ predicted hits, including successful ones. All use the recorded roster.
   (`weighted_pull`). Both include the launch point. These are ranking
   scores, not calibrated miss probabilities. Missing fog gives null.
 
+For one targeting client with the default planet prior, the regular
+binary uses the sparse opening until 96 distinct paths. To compare
+policies run `devtool play-sparse MODE [client options]`. Modes
+`ordinary`, `60` and `96` disable the opening or choose its endpoint.
+`96-screen` screens trajectories earlier. The experimental modes
+`adaptive` and `recover` refit at 96 and 128. From 60 or 96 respectively
+through path 191 they choose sparse only when the ordinary map is
+missing, has unmatched contacts or has at least three pending paths.
+Recorded evaluation preserves the uncorrected sparse map. The
+`aim-pool-data` and `aim-rank-data` training exports require a recorded
+ordinary noise model and skip sparse decisions.
+
 For paired games, `devtool play-wide [client options]` screens at 5°
 from the first nonempty estimate. On a full search predicting a hit
 at least 90 ticks away it replaces the decision with a 1° search

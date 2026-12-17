@@ -172,7 +172,7 @@ fn replay_wave(
         .decisions
         .iter()
         .filter(|d| {
-            d.data["map_source"] == "online"
+            matches!(d.data["map_source"].as_str(), Some("online" | "sparse"))
                 && d.data["map_belief"]["paths_fitted"].as_u64().unwrap_or(0) >= min_paths
                 && (replay != WaveReplay::Diagnose
                     || (d.data["route_search"]["selection"] == "prepared"

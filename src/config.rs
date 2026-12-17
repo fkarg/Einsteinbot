@@ -40,6 +40,18 @@ pub struct AppConfig {
     pub targeting_settings: TargetingSettings,
 }
 
+impl AppConfig {
+    /// The sparse fitter has no shared publication or configurable planet prior.
+    pub fn supports_sparse_opening(&self) -> bool {
+        self.clients == 1
+            && self.targeting
+            && !self.dummy
+            && !self.oracle_map_for_policy
+            && self.planets.is_none()
+            && !self.learn_planets
+    }
+}
+
 #[derive(Debug, Default)]
 struct CliOptions {
     config_path: Option<PathBuf>,
@@ -635,6 +647,32 @@ mod tests {
 
         assert_eq!(config.port, 3500);
         assert!(!config.record);
+    }
+
+    #[test]
+    fn sparse_opening_requires_one_blind_client_with_the_standard_prior() {
+        let config = resolve(
+            CliOptions::default(),
+            EnvOptions::default(),
+            FileOptions::default(),
+        )
+        .unwrap();
+        assert!(config.supports_sparse_opening());
+        for args in [
+            vec!["--clients", "2"],
+            vec!["--oracle-map"],
+            vec!["--no-target"],
+            vec!["--dummy"],
+            vec!["--planets", "12"],
+            vec!["--learn-planets"],
+        ] {
+            let ParsedCli::Options(cli) = parse_args(args.into_iter().map(str::to_owned)).unwrap()
+            else {
+                panic!("expected options")
+            };
+            let config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
+            assert!(!config.supports_sparse_opening());
+        }
     }
 
     #[test]

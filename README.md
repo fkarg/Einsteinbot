@@ -28,6 +28,13 @@ map to simulate shots and choose when to fire. [Walk through one decision](docs/
 
 ## How well it works
 
+The default single client uses a [sparse opening fit](docs/how-it-works.md#use-the-map-while-it-is-still-incomplete)
+while the ordinary estimator learns in parallel. In the release trial
+(`16418fd` policy versus ordinary estimation), the paired median gain
+was 4.5 kills in the first 15 seconds across 12 fresh layouts at rate 4
+with two logical CPUs. Full-game results were less certain. The
+[compute comparisons](docs/native-scaling.md) reuse eight of those layouts.
+
 In one timed replay, the estimator found all 24 planets within 2 units after
 128 paths. In a separate six-player live comparison at rate 8, adding background
 wave candidates to ordinary search raised kills per minute from 35.1 to 45.1

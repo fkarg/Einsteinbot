@@ -344,6 +344,17 @@ fn short_angle_comparison_counts_wire_savings_and_changed_hits() {
 pub struct BeliefRecord {
     pub planets: Vec<Planet>,
     pub model: Option<ResidualModel>,
+    pub sparse_prefix: Option<usize>,
+}
+
+#[test]
+fn recorded_sparse_belief_keeps_its_prefix_without_a_residual() {
+    let record = BeliefRecord::recorded(&json!({
+        "map_source":"sparse", "map_belief":{"paths_fitted":12, "planets":[]}
+    }));
+    let belief = record.belief(&[]);
+    assert_eq!(belief.paths_fitted, Some(12));
+    assert!(belief.residual_correction.is_none());
 }
 
 impl BeliefRecord {
@@ -352,6 +363,11 @@ impl BeliefRecord {
             planets: serde_json::from_value(data["map_belief"]["planets"].clone())
                 .unwrap_or_default(),
             model: serde_json::from_value(data["map_belief"]["residual_model"].clone()).ok(),
+            sparse_prefix: (data["map_source"] == "sparse").then(|| {
+                data["map_belief"]["paths_fitted"]
+                    .as_u64()
+                    .expect("sparse fit has a prefix") as usize
+            }),
         }
     }
 
@@ -359,6 +375,11 @@ impl BeliefRecord {
         let map = PlanetMap {
             planets: self.planets.clone(),
         };
+        if let Some(n) = self.sparse_prefix {
+            let mut belief = MapBelief::new(map, None);
+            belief.paths_fitted = Some(n);
+            return belief;
+        }
         let (_, built) = residual_correction(&map, paths, self.model);
         let mut belief = MapBelief::new(map, None);
         belief.residual_correction = built.ok();

@@ -30,7 +30,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
-  play-sparse 60|96|96-screen  run a single live client with asynchronous opening fits
+  play-sparse ordinary|60|96|96-screen|adaptive|recover  run a single live client with asynchronous opening fits
   play-best        forecast BEST at impact on learned 60 Hz harness rounds
   play-wide        retry long predicted hits with a finer angular search
   play-fog-wait    wait on predicted hits with high cumulative fog exposure
@@ -136,19 +136,30 @@ fn play_angle_experiment(
 }
 
 fn play_sparse(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (end, screen) = match args.next().as_deref() {
-        Some("60") => (60, false),
-        Some("96") => (96, false),
-        Some("96-screen") => (96, true),
-        _ => return Err("Usage: devtool play-sparse 60|96|96-screen [client options]".into()),
+    let (end, gate, screen) = match args.next().as_deref() {
+        Some("ordinary") => (None, None, false),
+        Some("60") => (Some(60), None, false),
+        Some("96") => (Some(96), None, false),
+        Some("96-screen") => (Some(96), None, true),
+        Some("adaptive") => (Some(192), Some(60), false),
+        Some("recover") => (Some(192), Some(96), false),
+        _ => return Err(
+            "Usage: devtool play-sparse ordinary|60|96|96-screen|adaptive|recover [client options]"
+                .into(),
+        ),
     };
     let Some(mut config) = einsteinbot::config::load_args(args)? else {
         return Ok(());
     };
-    if config.clients != 1 || !config.targeting || config.dummy || config.oracle_map_for_policy {
-        return Err("sparse trial requires one ordinary targeting client".into());
+    if !config.supports_sparse_opening() {
+        return Err(
+            "sparse trial requires one non-oracle targeting client with the default planet prior"
+                .into(),
+        );
     }
-    config.targeting_settings.sparse_until = Some(end);
+    config.targeting_settings.sparse_until = end;
+    config.targeting_settings.sparse_gate_from = gate;
+    config.targeting_settings.sparse_timings = true;
     config.targeting_settings.sparse_screen = screen;
     einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }

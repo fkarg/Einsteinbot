@@ -155,7 +155,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let mut fractional_losses = 0;
     for decision in world.decisions {
         let data = decision.data;
-        if data["map_source"] != "online" {
+        if !matches!(data["map_source"].as_str(), Some("online" | "sparse")) {
             continue;
         }
         let Ok(roster) = serde_json::from_value::<DispatchRoster>(data["bot_state"].clone()) else {

@@ -1,4 +1,4 @@
-//! Single-client devtool trial. A worker consumes the newest pending prefix.
+//! Single-client opening. A worker consumes the newest pending prefix.
 //! Ordinary estimation continues independently and is always the fallback.
 use crate::{
     estimator::sparse, map::PlanetMap, protocol::ServerEvent, simulation::ShotObservation,
@@ -28,7 +28,7 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    pub fn start(end: usize) -> Self {
+    pub fn start(end: usize, timings: bool) -> Self {
         let (requests, rx) = mpsc::channel::<Request>();
         let (tx, results) = mpsc::channel();
         std::thread::spawn(move || {
@@ -39,11 +39,13 @@ impl Opening {
                 let n = job.paths.len();
                 let start = Instant::now();
                 let planets = sparse::fit(&job.paths, sparse::Mode::Full);
-                eprintln!(
-                    "SPARSE {n} {} {}",
-                    start.elapsed().as_micros(),
-                    job.received.elapsed().as_micros()
-                );
+                if timings {
+                    eprintln!(
+                        "SPARSE {n} {} {}",
+                        start.elapsed().as_micros(),
+                        job.received.elapsed().as_micros()
+                    );
+                }
                 if !planets.is_empty()
                     && tx
                         .send(ResultMap {
@@ -82,7 +84,7 @@ impl Opening {
         {
             self.seen.push(shot);
             let n = self.seen.len();
-            if n < self.end && [5, 8, 12, 16, 24, 32, 44, 60].contains(&n) {
+            if n < self.end && [5, 8, 12, 16, 24, 32, 44, 60, 96, 128].contains(&n) {
                 let _ = self.requests.send(Request {
                     epoch: self.epoch,
                     paths: self.seen.clone(),
@@ -115,7 +117,22 @@ impl Opening {
         changed
     }
 
-    pub fn belief(&self) -> Option<&MapBelief> {
+    pub fn select(
+        &self,
+        gate_from: Option<usize>,
+        pending: usize,
+        ordinary: Option<&MapBelief>,
+    ) -> Option<&MapBelief> {
+        if gate_from.is_some_and(|start| self.seen.len() >= start)
+            && pending < 3
+            && ordinary.is_some_and(|b| b.unmatched_contacts == 0)
+        {
+            return None;
+        }
+        self.belief()
+    }
+
+    fn belief(&self) -> Option<&MapBelief> {
         self.current.as_ref().filter(|_| self.seen.len() < self.end)
     }
 }
@@ -125,8 +142,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_client_uses_sparse_until_96() {
+        let settings = crate::strategy::TargetingSettings::default();
+        assert_eq!(settings.sparse_until, Some(96));
+        let parsed: crate::strategy::TargetingSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.sparse_until, Some(96));
+    }
+
+    #[test]
     fn only_distinct_finishes_advance_the_cutoff() {
-        let mut worker = Opening::start(60);
+        let mut worker = Opening::start(60, false);
         let event = |id| ServerEvent::ShotFin {
             player_id: 1,
             angle: f64::from(id),
@@ -146,11 +171,33 @@ mod tests {
     }
 
     #[test]
+    fn overlap_uses_ordinary_when_it_has_caught_up_and_explains_contacts() {
+        let mut worker = Opening::start(192, false);
+        let mut ordinary = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        worker.current = Some(ordinary.clone());
+        let event = ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 55.,
+            velocity: 4.,
+            points: vec![],
+        };
+        // Use the first arrival as the experimental gate boundary.
+        assert!(worker.select(Some(1), 0, Some(&ordinary)).is_some());
+        worker.observe(&event, Instant::now());
+        assert!(worker.select(Some(1), 2, Some(&ordinary)).is_none());
+        assert!(worker.select(Some(1), 3, Some(&ordinary)).is_some());
+        assert!(worker.select(Some(1), 0, None).is_some());
+        assert!(worker.select(None, 0, Some(&ordinary)).is_some());
+        ordinary.unmatched_contacts = 1;
+        assert!(worker.select(Some(1), 0, Some(&ordinary)).is_some());
+    }
+
+    #[test]
     fn disconnect_releases_the_last_map() {
         let (tx, results) = mpsc::channel();
         let mut worker = Opening {
             results,
-            ..Opening::start(60)
+            ..Opening::start(60, false)
         };
         tx.send(ResultMap {
             epoch: 0,
@@ -170,7 +217,7 @@ mod tests {
         let (tx, results) = mpsc::channel();
         let mut worker = Opening {
             results,
-            ..Opening::start(60)
+            ..Opening::start(60, false)
         };
         worker.reset();
         tx.send(ResultMap {

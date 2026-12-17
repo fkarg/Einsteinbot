@@ -36,6 +36,12 @@ def collect(directory):
         ]
         db = (path.parent / "einstein.sqlite3").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(db, uri=True)) as conn:
+            launches = [
+                json.loads(raw)["record"]["velocity"]
+                for (raw,) in conn.execute(
+                    "SELECT data_json FROM diagnostics WHERE capture_id=2 AND kind='shot_fired'"
+                )
+            ]
             decisions = [
                 json.loads(raw)
                 for (raw,) in conn.execute(
@@ -45,9 +51,14 @@ def collect(directory):
             ]
         uses = [r for r in decisions if r["map_source"] == "sparse"]
         assert bool(uses) == (arm not in {"control", "repeat"})
+        prefixes = (5, 8, 12, 16, 24, 32, 44)
+        if arm != "early":
+            prefixes += (60,)
+        if arm in {"recover", "adaptive"}:
+            prefixes += (96, 128)
         for r in uses:
             assert r["map_belief_version"] is None and r["map_update_report"] is None
-            assert r["map_belief"]["paths_fitted"] in (5, 8, 12, 16, 24, 32, 44, 60)
+            assert r["map_belief"]["paths_fitted"] in prefixes
         times = [
             line.split()[1:]
             for line in (path.parent / "einstein.log")
@@ -55,7 +66,12 @@ def collect(directory):
             .splitlines()
             if line.startswith("SPARSE ")
         ]
-        assert bool(times) == bool(uses)
+        if arm != "fixed":  # The production build does not print timings.
+            assert bool(times) == bool(uses)
+        sources = [r["map_source"] for r in decisions]
+        switches = sum(
+            source != sources[i - 1] for i, source in enumerate(sources) if i
+        )
         yield [
             seed,
             arm,
@@ -69,6 +85,10 @@ def collect(directory):
             median([r["search_duration_ms"] for r in uses]) if uses else "",
             median([r["map_pending_paths"] for r in decisions]),
             " ".join(":".join(t) for t in times),
+            sum(r["map_belief"]["paths_fitted"] >= 96 for r in uses),
+            switches,
+            len(launches),
+            sum(launches),
         ]
     arms = {arm for _, arm in seen}
     assert len(arms) >= 2 and len(seen) == len(arms) * len(expected)
@@ -90,6 +110,10 @@ if __name__ == "__main__":
             "aim_ms",
             "pending",
             "fits",
+            "uses96plus",
+            "switches",
+            "launches",
+            "speed_sum",
         ]
     )
     writer.writerows(collect(Path(sys.argv[1])))
