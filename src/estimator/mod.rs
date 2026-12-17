@@ -50,7 +50,7 @@ pub use residual::{
     GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel, ResidualPosterior,
 };
 pub use search::{BirthMenu, BirthTrial, BreadthWork, RayWork};
-pub use tuning::SearchTuning;
+pub use tuning::{ExtraRemoval, SearchTuning};
 pub use work::{CeilingViolation, Part, PartCeilings, PartReport, UpdateReport};
 
 use crate::map::PlanetMap;

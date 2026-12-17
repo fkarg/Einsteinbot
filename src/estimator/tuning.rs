@@ -4,6 +4,16 @@
 use super::search;
 use std::time::Duration;
 
+/// Offline trials of the cap's removal check without restricting later births.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraRemoval {
+    #[default]
+    Off,
+    At24,
+    UnmatchedAt24,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchTuning {
@@ -34,6 +44,7 @@ pub struct SearchTuning {
     pub trace_birth_labels: bool,
     /// Weakest planets tried as deaths after a birth (and at the cap).
     pub death_trials: usize,
+    pub extra_removal: ExtraRemoval,
     /// Rows kept by the live search's thinning.
     pub row_cap: usize,
     /// A new path's local refit frees the planets within this distance of its rows.
@@ -61,6 +72,7 @@ impl Default for SearchTuning {
             learned_birth_weights: None,
             trace_birth_labels: false,
             death_trials: search::DEATH_TRIALS,
+            extra_removal: ExtraRemoval::Off,
             row_cap: search::ROW_CAP,
             local_radius: search::LOCAL_RADIUS,
             local_evaluations: search::LOCAL_EVALUATIONS,

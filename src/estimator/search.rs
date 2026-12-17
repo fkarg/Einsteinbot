@@ -24,7 +24,7 @@ use super::fit::{
 };
 use super::noise::{Noise, apply};
 use super::rows::RowIndex;
-use super::tuning::SearchTuning;
+use super::tuning::{ExtraRemoval, SearchTuning};
 use super::work::{Part, PartCeilings, Stats, par_map};
 use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
@@ -579,8 +579,7 @@ pub(super) struct Search {
     /// A death trial (the two planets whose removal costs least chi2, refit jointly, kept when
     /// the evidence rises) follows every birth.
     deaths_due: bool,
-    /// At the planet cap a death trial has run since the last path or adoption (a successful one
-    /// frees a slot, so the next birth makes it a swap).
+    /// The cap or offline extra removal has run since the last path or adoption.
     cap_trial_done: bool,
 }
 
@@ -727,6 +726,19 @@ impl Search {
         Some(child.planets.iter().map(theta_of).collect())
     }
 
+    fn extra_removal_due(&self, mode: ExtraRemoval) -> bool {
+        !self.cap_trial_done
+            && self.theta.len() >= 24
+            && match mode {
+                ExtraRemoval::Off => false,
+                ExtraRemoval::At24 => true,
+                ExtraRemoval::UnmatchedAt24 => self
+                    .paths
+                    .iter()
+                    .any(|shot| unmatched_contact(shot, &self.theta).is_some()),
+            }
+    }
+
     /// One slice of birth work, until `slice.evaluations` are spent (checked between batches) or
     /// `slice.deadline`. In the opening, return earlier to publish an accepted birth.
     pub(super) fn step(&mut self, slice: &Slice) -> SearchStep {
@@ -750,17 +762,19 @@ impl Search {
             && !slice.cut()
             && !cancelled.load(Ordering::Relaxed)
         {
-            if self.theta.len() >= slice.max_planets && !self.deaths_due && self.partials.is_empty()
-            {
+            if !self.deaths_due && self.partials.is_empty() {
+                let capped = self.theta.len() >= slice.max_planets;
                 // At the cap no birth is attempted, but a map holding a spurious planet must not
                 // freeze there: one death trial per path, whose success frees a slot.
-                if self.cap_trial_done {
+                if capped && self.cap_trial_done {
                     self.pending = false;
                     break;
                 }
-                self.cap_trial_done = true;
-                self.deaths_due = true;
-                continue;
+                if capped || self.extra_removal_due(slice.tuning.extra_removal) {
+                    self.cap_trial_done = true;
+                    self.deaths_due = true;
+                    continue;
+                }
             }
             let joint = Fit::new(&shots, world, cancelled, false, vec![])
                 .with_contacts(&self.contacts)
@@ -1439,6 +1453,28 @@ mod tests {
         search.add_path(&shots[2], &slice(&cancelled, &stats, &noise, 20));
         assert_eq!(search.candidates.len(), pending);
         assert!(search.pending);
+    }
+
+    #[test]
+    fn extra_removal_obeys_the_contact_gate_and_runs_once_per_path() {
+        let mut search = Search::new();
+        search.theta = vec![[500., 500., 30.]; 23];
+        assert!(!search.extra_removal_due(ExtraRemoval::At24));
+        search.theta.push([800., 500., 30.]);
+        assert!(!search.extra_removal_due(SearchTuning::default().extra_removal));
+        assert!(search.extra_removal_due(ExtraRemoval::At24));
+        let mut shot = shots().remove(0);
+        shot.contact = Some(Contact {
+            point: Point { x: 830., y: 500. },
+            allowance: 0.5,
+        });
+        search.paths.push(shot);
+        assert!(!search.extra_removal_due(ExtraRemoval::UnmatchedAt24));
+        search.theta[23][0] = 900.;
+        assert!(search.extra_removal_due(ExtraRemoval::UnmatchedAt24));
+        search.cap_trial_done = true;
+        assert!(!search.extra_removal_due(ExtraRemoval::At24));
+        assert!(!search.extra_removal_due(ExtraRemoval::UnmatchedAt24));
     }
 
     /// Slices make progress and the search ends idle with planets found; at the planet cap no
