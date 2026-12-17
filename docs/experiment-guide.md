@@ -1,6 +1,93 @@
 # Experiments and lessons
 
-[How the bot plays](how-it-works.md) · [Learning the map](#learning-the-map) · [Aiming and firing](#aiming-and-firing)
+[Follow a shot](how-it-works.md) for a visual introduction. This guide
+explains where the bot spends its time, what it learned to skip and
+[which older ideas still teach us something](#ideas-we-outgrew).
+
+## What makes Einsteinbot fast?
+
+A shot can miss because the map was wrong, the aim took too long, or
+somebody else got there first. The bot works on all three problems.
+Follow any idea for the explanation and evidence.
+
+| Idea in use | How it works | What it buys |
+| --- | --- | --- |
+| [Read the bend](#two-ways-to-find-planets) | Measure the change in direction and speed along everyone's shots. | A miss still teaches the bot about gravity. |
+| [Redraw the map](#two-ways-to-find-planets) | Fit a few planets from scratch while the working map keeps improving. | A way out of bad early guesses. |
+| [Make a planet earn its place](#when-is-a-bend-enough-evidence) | Check what the old map predicted and discount repeated errors. | False finds fell from 7 to 2 across 13 test worlds at 60 paths. |
+| [Keep the strongest clues](#keeping-up-with-incoming-shots) | Save the sharpest bends in each patch of space. | Preparing the search took 4.59 → 0.31 ms on one long recording. |
+| [Interrupt and resume](#keeping-up-with-incoming-shots) | Let a new shot interrupt a long fit, then pick up where it stopped. | New evidence reaches the next aim sooner. |
+| [Give the best guess more time](#discovery-under-continuous-arrivals) | Try several planets cheaply, then adjust the whole map around just one. | More chances to finish before the next shot arrives. |
+| [Check impossible crossings](#stalls-and-the-overlap-barrier) | If a shot went through a supposed planet, try removing it in quiet time. | A second chance to fix a stalled map. |
+| [Learn from where players appear](#spawn-positions-as-map-evidence) | A new player needs empty space around them. | A better picture of where planets might still hide. |
+| [Use the leftover pull](#correct-the-flight-before-discovering-every-planet) | Remember how the working map got nearby flights wrong. | Better predictions before all the planets are found. |
+| [Search while recharging](#route-reliability-and-wider-search) | Work through possible speeds in the background and share early results. | Useful shots can be ready before the whole search finishes. |
+| [Check the promising shots first](#where-faster-computation-helped) | Use a quick approximation to order routes, then verify them in small steps. | Less time spent simulating misses. |
+| [Learn which hits to trust](#which-hit-should-we-take) | A small neural network compares the best routes when the map has enough detail. | A way to avoid fragile shots. |
+| [Aim for the middle](#which-hit-should-we-take) | Nudge the angle and check the rounded command again. | More room for error on a grazing hit. |
+| [Race the shots already flying](#which-hit-should-we-take) | Forecast who will reach each player first, including our own shots. | 81 → 37 wasted shots in replay. |
+| [Save energy for a better chance](#when-speed-costs-time) | Require more energy for a speculative shot than for a predicted hit. | A miss needn't empty the tank. |
+| [Count the wait](#when-speed-costs-time) | Compare recharge plus flight time and save energy on the first blind duel shot. | An earlier arrival or an earlier second attempt. |
+| [Send just before the energy arrives](#firing-on-time) | Learn the server clock and predict the first affordable step. | Less delay between being able to fire and actually firing. |
+| [Stop obsolete work](#firing-on-time) | Read the network during search and cancel an aim when players move. | Less time aiming at an empty spot. |
+| [Adapt to the machine](#where-faster-computation-helped) | Time two ways to sum gravity and react to slow searches. | Different CPUs can use different shortcuts. |
+| [Share the arithmetic](#speeding-up-the-inner-loops) | Check collisions while computing gravity and skip regions a planet can't reach. | Less work for the same answer. |
+| [Save the history once](#keeping-the-game-responsive) | Record new events in the background and remember which ones each decision saw. | 30.73 → 10.04 MiB for one recorded minute. |
+| [Spot a new map](#keeping-the-game-responsive) | Watch for a sudden reshuffle of the players. | All 294 recorded map changes detected without seeing the planets. |
+| [Budget every byte](#keeping-the-game-responsive) | Omit unchanged settings and recheck shorter angles when credit runs low. | Room to send a good shot on a rate-limited connection. |
+
+These ideas do different jobs. A faster calculation can leave the shot
+unchanged. A better prediction in replay can still lose a live race.
+The [benchmarks](benchmarks.md) separate those outcomes.
+
+## Ideas we outgrew
+
+The [earlier overview](https://github.com/fkarg/Einsteinbot/blob/417fb24f549c78b0ed6d54a48277af9aaa49fc66/README.md)
+shows how the bot played before the sparse solver. Here are some ideas
+that changed along the way and the parts worth keeping.
+
+- **[Keep improving one map](#two-ways-to-find-planets).** The last
+  best guess is a cheap starting point for the next shot. But if it puts
+  one big planet between two real ones, small adjustments may never split
+  it in two. The sparse solver gets a fresh start alongside that running fit.
+- **[Allow more error where gravity is strong](#when-is-a-bend-enough-evidence).**
+  This let the search tolerate an incomplete map. It couldn't tell a
+  hundred separate errors from one long unexplained curve. The working
+  map now models how errors persist along a path.
+- **[Refine three competing planets](#discovery-under-continuous-arrivals).**
+  Keeping backups protected against a misleading first impression.
+  With shots pouring in, the comparisons often couldn't finish.
+  The live search funds one joint fit. Offline audits can still try three.
+- **[Wait for a fresher map](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/benchmarks.md#historical-map-wait-experiments).**
+  A fixed pause gave the estimator time to catch up. Shorter waits on
+  mature maps reduced the delay. Now aiming starts on the latest published
+  map while fitting continues, and the client checks the world before sending.
+- **[Start a search on an energy reply](#firing-on-time).** A reply
+  tells us exactly what we can afford. By the time the search finishes
+  we may already have enough for a better shot. The bot now looks a
+  second ahead and uses replies to keep its predictions in sync.
+- **[Prefer a short flight](#when-speed-costs-time).** Short flights
+  leave less time for errors to grow. That insight still matters, but it
+  missed the time needed to afford the shot and the risk of losing a race.
+- **[Hand off at 96 paths on every machine](benchmarks.md#live-policy-comparisons).**
+  The fresh sketch bought time for the ordinary fit to catch up.
+  A single client still hands off at 96 with four or more available
+  hardware threads. With fewer threads, the ordinary fit sometimes
+  lagged behind. The bot now keeps redrawing on those machines and
+  can switch back and forth.
+
+An older [optional aiming mode](runtime-contracts.md#aim-dispatch-and-background-work)
+still offers a useful comparison. It prepares routes to individual
+targets on mature maps and tries to fire the best verified one. Today's
+background search starts at placement and feeds its discoveries into
+the regular competition between shots.
+
+Two tempting **experiments** also explain the current design. A
+[GPU search](benchmarks.md#gpu-screening-experiments) could run the
+arithmetic quickly but lost time moving small batches back and forth.
+[Blending maps](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/field-blend.md)
+gave worse predictions than choosing a single map on nine of twelve
+layouts. Neither became the default.
 
 ## Learning the map
 
@@ -92,6 +179,37 @@ refining their positions are different skills.
 
 </details>
 
+### When is a bend enough evidence?
+
+Suppose a planet is missing far to the left. For a long stretch,
+every shot bends a little farther left than predicted. A solver that
+counts each dot as a fresh vote can become very confident in a phantom
+planet that happens to explain just that stretch.
+
+The ordinary estimator measures errors **before** learning from each
+new path. It uses recent prediction errors to learn how big an unexplained
+pull usually is and how far it tends to persist. An extra planet must
+improve the fit enough to justify the extra freedom it gives the model.
+At 60 paths, spurious finds fell from seven to two across 13
+[held-out worlds](benchmarks.md#estimator-planets-found). The tradeoff
+was missing more real planets at some earlier checkpoints.
+[Noise and complexity penalties](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are)
+
+### Keeping up with incoming shots
+
+A busy corridor can contain thousands of nearly identical bends.
+Ordinary discovery keeps the strongest two per 14-unit square and
+uses at most 1,000. It updates that selection as shots arrive. After
+2,000 paths on one [recorded map](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/benchmarks.md#long-round-compute),
+preparing the same rows took a median 0.31 ms instead of 4.59 ms.
+
+The other measurements still matter. A quick local update moves nearby
+planets first. A slower pass revisits all the bends to refine the whole
+map and estimate uncertainty. Incoming paths can interrupt that pass.
+If the data changed, the next fit can start from the progress already
+made. If interruptions keep coming, the full pass eventually gets
+priority. [Scheduling rules](runtime-contracts.md#estimator-and-residual-field)
+
 ### Discovery under continuous arrivals
 
 Trying three promising new planets sounds safer than trying one. Each
@@ -131,7 +249,8 @@ A player appearing rules out nearby planet centres and limits possible
 radii. Applying those restrictions to fog reduced mean squared error for
 unseen pull **at spawns** by about 12% on 65 historical layouts and eight
 separate layouts. Whole-map error changed by less than 0.1%. This improves
-a local uncertainty estimate. It doesn't locate a new planet.
+a local uncertainty estimate in the inspector. Default aiming does
+not use fog to choose shots.
 [Spawn study](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#spawn-positions-as-map-evidence)
 
 ## Aiming and firing
@@ -154,7 +273,9 @@ requests, with zero median change per layout.
 
 The bot used to wait for map updates and then search. Now it explores
 angles in the background, feeds promising routes into the ordinary
-ranking and checks them against the current players. The route still
+ranking and checks them against the current players. If the launch
+point and map are unchanged, the bot can reuse a saved flight path.
+With a revised map it has to simulate the shot again. The route still
 has to earn its place alongside other shots. In eight six-player pairs
 at energy rate 8, kills/min rose from 35.1 to 45.1.
 [Timing and live games](benchmarks.md#live-targeting)
@@ -165,6 +286,32 @@ eight. Across all 16 the median was −.75. A better reason to search
 again might be disagreement between maps. An [earlier sparse fit](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/native-multi.md)
 agreed on the victim for 113 hits in 119 attempts. With disagreement only
 26 of 75 hit. Vetoing all disagreement also threw away timely hits.
+
+### Which hit should we take?
+
+Imagine eight angles that all seem to hit. One grazes a planet, one
+crosses unfamiliar territory, and one misses if we turn off the
+correction for unexplained gravity. On ordinary maps a small trained
+model can use those differences to reorder the shortlist. Sparse maps
+lack the required noise estimate, so they keep the simpler ranking.
+
+For a promising angle the bot can also ask how far the shot would pass
+from the target's centre. Try a tiny change, measure how the crossing
+moves, then estimate the angle that would put the shot through the
+middle. The bot checks the rounded command with every player back in
+the simulation. [Scoring and angular correction](estimator-and-targeting.md#6-aiming-on-an-imperfect-map)
+
+A geometrically perfect hit can still be wasted. The bot avoids firing
+twice at a player its own projectile should hit. It skips a hit if a
+rival is predicted to arrive first. It also reconstructs scores to
+recognize a leader worth extra points. The bonus gets a partial weight
+because spending more time chasing points can cost kills.
+
+In [recorded decisions](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/brainstorms/2026-12-04-compute-tiers-and-precompute.md#p9-results-2026-12-04)
+the rival forecast cut wasted shots from 81 to 37. In two separate
+[60-pair live comparisons](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/brainstorms/2026-12-04-compute-tiers-and-precompute.md#h2-results)
+neither centring plus forecasts nor adding the learned ranking produced
+a clear change in kills per minute.
 
 ### When speed costs time
 
@@ -177,19 +324,100 @@ sooner after recharge. Rewarding earlier arrival more gained a median
 zero kills/min at two and four CPUs. Default Einsteinbot led Gravitoast
 by a median 1.5 kills/min at both budgets in this 12-layout sample.
 
+What if nothing looks like a hit? With less than 15 energy in the
+search budget the bot waits. At 15 it can try a near miss, hoping the
+map error works in its favour. This threshold applies to the budget
+the search looks ahead to, so it can plan while recharging.
+
 The first blind shot is different. With no map or trajectory coverage,
 saving energy brings the next attempt forward. The [speed cap](benchmarks.md#live-policy-comparisons)
 did exactly that. A slower projectile also finishes later, so the second
 shot may still go out before the bot learns from the first.
 
+### Firing on time
+
+Waiting for an energy reply before starting to aim costs a round trip
+and a search. The client learns how quickly the server advances, tracks
+energy step by step and can send an angle two steps early. The server
+holds it until the shot is affordable. Before the clock is reliable,
+the bot waits for confirmation.
+
+The socket stays responsive during search. A player moving can invalidate
+an aim, so the bot stops obsolete work and checks the live state again
+before sending. These guards matter even for a player well away from
+our path. Their new position might intercept a different projectile
+that was about to kill our target.
+
+In four alternating local pairs, the clock, energy tracking and removal
+of the map wait together cut the median delay after a shot became
+affordable from 42 game steps to one. Separately, cancelling stale aims
+cut the 95th percentile of request-to-launch time for affordable shots
+from 334 to 200 ms on eight layouts. [Live tests](benchmarks.md#live-targeting)
+
+### Speeding up the inner loops
+
+The same distance to a planet tells us whether a shot hit it and how
+strongly it pulls. Computing both in one pass preserved all 324 decisions
+on three maps and cut the slow end of [replay search time](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/benchmarks.md#long-round-compute)
+from 270 to 247 ms at the 95th percentile.
+
+The estimator skips checking a planet against a path if the disk can't
+reach even the rectangle enclosing that path. When adjusting a planet's
+horizontal position, vertical position and radius, it runs the three
+calculations together so they share the same noise filter coefficients.
+Across three synthetic worlds those two changes cut single-worker wall
+time from [14.68 to 11.96 seconds](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#estimator-cpu-time)
+with matching accuracy.
+
+When building the correction grid, a planet can affect only some rows.
+Skipping the rest cut [that step](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#residual-raster)
+by 43% on seven Mac games and 53% on eight Linux games. The whole
+estimator barely sped up. This is why we measure both the individual
+calculation and the time until a useful shot.
+
+### Keeping the game responsive
+
+A decision needs the history the bot had when it started aiming.
+Copying that history into each recording makes every new decision
+more expensive than the last. A background writer stores each new
+piece once. Each decision remembers how much of the history it saw,
+even if a later decision finishes first. On [one recorded minute](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/benchmarks.md#december-runtime-measurements)
+the database shrank from 30.73 to 10.04 MiB. All 4,410 records matched
+after reconstruction.
+
+A change of map makes the whole history obsolete. One player moving
+usually means a respawn. Everyone moving in quick succession tells a
+different story. In [recorded games](benchmarks.md#map-changes) the bot
+caught all 294 later map changes with no false resets. Recognising the
+scoreboard was harder. A lull in shots finishing fooled it into pausing
+13 times, costing 6.7 seconds in total.
+
+Remote servers can disconnect a client that sends too many bytes.
+Einsteinbot tracks the allowance, reserves credit for predicted hits
+and omits the speed when the server already has it. When credit runs low
+it tries fewer decimal places, but only sends a shortened angle after
+checking the shot again. [Wire rules](runtime-contracts.md#transport-recording-and-round-boundaries)
+· [Rate-limit test](benchmarks.md#server-byte-budget)
+
 ### Where faster computation helped
+
+A slow search changes the next few decisions. For three seconds after
+a search takes at least 250 ms, the bot can start screening routes on
+younger maps and let ordinary discovery run longer before forcing a
+full refit. On one core this raised mean scoring from 40.7 to 43.4
+kills/min across [18 paired layouts](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#measured-aim-pressure).
+At half a core, searches sped up but the scoring change was inconclusive.
 
 - **Rank cheaply, verify carefully.** On 173 mature decisions, ordering
   candidates with a faster integrator cut the 95th percentile of serial
   search from 445 to 75 ms. The server-style check still decides hits.
   [Replay](benchmarks.md#candidate-search-and-verification)
 - **Measure once per worker.** Different processors preferred different
-  gravity loops. Timing both once cut replay CPU from 43.57 to 40.44 s
+  gravity loops. Each worker tests 16 pairs of flights on maps with at
+  least 12 planets. Adding gravity two planets at a time has to win by
+  over 3% at least 12 times. Any disagreement keeps the original loop.
+  The choice lasts across maps. Together with a change to the distance
+  transform, this reduced replay CPU time from 43.57 to 40.44 s
   on seven Mac captures and barely changed it on three Jolly captures.
   All 1,251 menus and choices matched. [Calibration](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#choosing-a-gravity-loop)
 - **Count launches too.** A second aiming worker finished 738 decisions

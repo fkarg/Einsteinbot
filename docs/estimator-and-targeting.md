@@ -8,7 +8,16 @@ ordinary estimator (§§3–5) asks whether a change to the current map is
 worth its complexity given the noise. [Selection rules](runtime-contracts.md#where-the-state-lives)
 determine which map reaches targeting.
 
-## Terms
+| Stage | Sparse fit | Ordinary fit |
+| --- | --- | --- |
+| [Measure](#2-rows-compare-fields-not-simulated-paths) | Three points on a parabola | Interpolate the path and use up to 49 points |
+| [Discover](#sparse-discovery) | Score a grid of possible centres from scratch | [Follow unexplained pull](#5-search-and-solver) from the current fit |
+| Decide whether to add a planet | Relative improvement and clearance checks | [Noise, geometry and a complexity penalty](#4-model-selection-how-many-planets) |
+| [Aim](#6-aiming-on-an-imperfect-map) | Solid disks and heuristic ranking | Can also correct unexplained pull and rerank a shortlist |
+
+<details>
+<summary>Glossary of game, estimator and replay terms</summary>
+
 
 These terms are also used in the benchmark report.
 
@@ -29,8 +38,10 @@ These terms are also used in the benchmark report.
 - **Replay**: feeding recorded observations or decision snapshots to the bot offline. Determinism depends on the replay settings and whether wall-clock limits affect the work.
 - **Recall, spurious**: recall counts true planets with an estimated planet within 2 units; spurious counts estimated planets with no true planet within 15 units.
 - **True hit**: a replay flies the shot the bot chose on the true map; it is a true hit if it hits a player there.
-- **$\chi^2$/row**: the sum of squared residuals, each divided by its modelled noise variance, per row. About 1 means the residuals look like the modelled noise; much more means the map or the noise model is wrong.
+- **$\chi^2$/row**: the sum of squared whitened bend errors per scalar observation. Whitening accounts for correlations between measurements. About 1 means the residuals look like the modelled noise; much more means the map or the noise model is wrong.
 - **P-numbers** (P13, P15, ...): numbered project changes. The [experiment guide](experiment-guide.md) links to the original records.
+
+</details>
 
 ## Derivation
 
@@ -41,11 +52,26 @@ The bot assumes the NewtonWars physics, taken from the source; the server does n
 ```math
 a(p) = \sum_j m_j \frac{c_j - p}{\lVert c_j - p\rVert^3}.
 ```
-The engine integrates with velocity Verlet at $n = 25$ substeps of length $h$ per tick. The protocol reports positions once per tick, as f32 (32-bit floats, so rounded). So the unknowns are the planet parameters $\theta = (x_j, y_j, r_j)_{j=1..K}$, with $c_j = (x_j, y_j)$, and their number $K$; everything else is fixed.
+Both solvers fit $K$ planets with continuous parameters $(x_j,y_j,r_j)$
+and radii from 20 to 40. The mass tie means that changing a radius
+changes both gravity and collision geometry.
+
+For launch speed $v$ and angle $\alpha$, the initial velocity is
+$v(\cos\alpha,-\sin\alpha)$ in screen coordinates. The [simulator](../src/simulation.rs)
+uses velocity Verlet with $n=25$ substeps per tick and $h=1/n$.
+
+```math
+p'=p+hu+\tfrac12 h^2 a(p),\qquad
+u'=u+\tfrac12 h\big(a(p)+a(p')\big).
+```
+
+Here $u$ is velocity. The bot checks collisions at substeps, but only
+receives positions rounded to 32-bit floats once per tick, plus the
+terminal point. The terminal point may fall between ticks.
 
 ### 2. Rows: compare fields, not simulated paths
 
-Velocity Verlet has the exact identity $x_{m+1} - 2x_m + x_{m-1} = h^2 a(x_m)$, where $x_m$ is the position after substep $m$. Tick $s$ ends at substep $ns$, so the reported tick position is $X_s = x_{ns}$. Combining the differences over two adjacent ticks gives
+In exact arithmetic, velocity Verlet has the identity $x_{m+1} - 2x_m + x_{m-1} = h^2 a(x_m)$, where $x_m$ is the position after substep $m$. Tick $s$ ends at substep $ns$, so before rounding the tick position is $X_s = x_{ns}$. Combining the differences over two adjacent ticks gives
 
 ```math
 X_{s+1} - 2X_s + X_{s-1} = h^2 \sum_{\lvert i\rvert < n} \bigl(n - \lvert i\rvert\bigr)\, a\bigl(x_{ns+i}\bigr).
@@ -63,11 +89,49 @@ weight n-|i|               25
    ticks    X(s-1)          X(s)           X(s+1)
 ```
 
-Each such equation is one row. The server does not report the substep positions, so the bot estimates them with a cubic Hermite interpolant through the observed ticks and evaluates the right side on the belief's field there ([`src/estimator/window.rs`](../src/estimator/window.rs)). This has three useful consequences:
+The physics identity is exact before rounding. Evaluating it on an
+observed path is approximate. Both solvers drop the terminal point and
+skip a duplicate launch sample. Both compare the bend $B_s$ on the left
+with a weighted prediction on the right, using the observed path to
+place the samples. This prevents a simulation error at launch from
+contaminating all later measurements.
 
-- A row depends only on the field within one tick of the path, so an error early in a path does not spread to later rows.
-- The residual (left side minus right side) is a smooth function of $\theta$, and its derivatives (the Jacobian $J$) have closed forms.
-- Regular interior ticks contribute measurements even on paths that never hit anything. The ordinary fit drops duplicate launch and terminal samples and needs five regular points. It can approximate the sum with three nodes for distant planets.
+**Ordinary windows.** [`window.rs`](../src/estimator/window.rs) needs at
+least five regular positions to estimate interpolation error. It fits
+cubic Hermite segments between ticks. Near a planet it evaluates all 49
+nodes. For a planet farther from the middle tick than both 60 units and
+five times $\lVert X_{s+1}-X_{s-1}\rVert/2$, the pull varies slowly
+enough to use just three samples.
+
+<details>
+<summary>Where do the three samples come from?</summary>
+
+Let $M_k=\sum_{|i|<n} h^2(n-|i|)(ih)^k$ be the moments of the
+triangle in tick units. The weights sum to one. A symmetric three-point
+rule at $0,\pm t$ matches its second and fourth moments when
+$2wt^2=M_2$ and $2wt^4=M_4$. Therefore
+
+```math
+t=\sqrt{M_4/M_2},\qquad w=M_2^2/(2M_4),\qquad w_0=1-2w.
+```
+
+The ordinary rule evaluates the Hermite curve there. Sparse uses fixed
+rounded weights and a different curve, described below.
+
+</details>
+
+**Derivatives.** For the pull $a_j$ from one planet, put $d=c_j-p$
+and $R=\lVert d\rVert$. Away from a singularity,
+
+```math
+\frac{\partial a_j}{\partial c_j}
+=\frac{m_j}{R^3}\left(I-3\frac{dd^\top}{R^2}\right),\qquad
+\frac{\partial a_j}{\partial r_j}=\frac{3a_j}{r_j}.
+```
+
+Apply the same sample weights to these derivatives to see how nudging a
+planet changes the predicted bend. The resulting matrix is the Jacobian.
+The geometry penalties below have their own derivatives.
 
 ### Sparse discovery
 
@@ -76,12 +140,21 @@ sample. A candidate earns credit when its arrows point along many of
 the remaining errors. It gets less credit for a pattern we could already
 produce by moving the planets on the map.
 
-[`sparse.rs`](../src/estimator/sparse.rs) takes up to 300 evenly spaced
-windows. For a bend $B=X_{s+1}-2X_s+X_{s-1}$, approximate the triangular
-average above by sampling a parabola at the middle tick (weight .584)
-and two points on either side (weight .208 each). Multiply each vector
-error by $1/(1+\lVert B\rVert^2)$ before squaring to limit the influence
-of sharp bends where that approximation is weakest.
+[`sparse.rs`](../src/estimator/sparse.rs) samples up to 300 evenly spaced
+three-position windows across all available paths. It only needs three
+regular positions on a path. Write $X=X_s$, $B=X_{s+1}-2X+X_{s-1}$.
+The parabola through those three positions gives the following rule.
+
+```math
+p_\pm=X+0.2B\pm\tfrac12\sqrt{0.4}(X_{s+1}-X_{s-1}),
+\qquad
+\widehat B=0.584a(X)+0.208\big(a(p_-)+a(p_+)\big).
+```
+
+Stack $e_s=(B-\widehat B)/(1+\lVert B\rVert^2)$ into $e$ and minimize
+$L=e^\top e$. Weighting **before** squaring limits the influence of sharp
+bends where the approximation is weakest. Sparse uses this loss throughout,
+without the ordinary solver's noise model, contact rows or evidence penalty.
 
 **Which planet to try next?** On up to 160 windows, stack the weighted
 errors into $e$. Let $J$ describe how the predicted pulls change when
@@ -93,17 +166,51 @@ and small changes $u$ to existing planets, minimize
 \lVert e-Ju-ma\rVert^2+u^\top D u.
 ```
 
-The positive diagonal $D$ discourages large changes. Solving for $u$
-leaves a quadratic in $m$. Define
+With $G=J^\top J$, the diagonal $D_{ii}=0.001G_{ii}+10^{-12}$
+discourages large changes. Substituting
+$u=(G+D)^{-1}J^\top(e-ma)$ leaves a quadratic in $m$. Define
 
 ```math
 P=I-J(J^\top J+D)^{-1}J^\top,\quad b=a^\top P e,\quad q=a^\top P a.
 ```
 
 The predicted drop in loss is $2mb-m^2q$. For $b>0$, try $m=b/q$
-clipped to 800–6400 (radii 20–40), with a numerical floor on $q$.
+clipped to 800–6400 (radii 20–40), with $q$ floored at $10^{-16}$.
 With no planets yet, $P=I$ and this is just fitting one arrow pattern.
-The implementation uses a Cholesky solve and never builds the full $P$.
+Because of damping, $P$ only partially removes patterns explained by
+existing planets. The code uses a Cholesky solve without constructing
+$P$. If factorization fails it falls back to $P=I$.
+
+**Move off the grid.** Recompute the weighted prediction and Jacobian
+on all discovery windows. For the existing planets and one proposed
+addition together, solve
+
+```math
+\left(G+\lambda\,\operatorname{diag}(G_{ii}+10^{-7})\right)
+\Delta=J^\top e.
+```
+
+Here $J$ differentiates the weighted **prediction**, so a positive step
+reduces $e$ to first order. This small damped system uses Cholesky.
+The ordinary solver instead uses QR. A trial that lowers $L$ makes the
+next step bolder. A failed trial increases damping and retries.
+
+<details>
+<summary>Candidate filters and numerical limits</summary>
+
+- The grid begins at (25, 25) with spacing 30. Require more than 18
+  units from sampled middles and at least 48 from existing centres.
+  Discard negative predicted gains. After a failed trial, exclude other
+  starts within 75 units of that seed.
+- Start each adjustment with $\lambda=0.001$. On success multiply by
+  0.3 with a floor of $10^{-7}$. On rejection multiply by five.
+  Stop at 24 attempts, a failed factorization or
+  $\lVert\Delta\rVert_\infty<10^{-4}$. Limit each coordinate change
+  to ±70 before keeping the disk inside the field and the radius in range.
+- Stop adding planets once $L$ per sampled vector is at most
+  $2\times10^{-7}$. The cap and acceptance tests below can stop it earlier.
+
+</details>
 
 **What keeps the planet?** The grid only supplies starting points.
 Try up to three candidate regions. Adjust all centres and radii continuously
@@ -112,8 +219,9 @@ remain at least 36 units apart and sampled middles stay farther than
 $r-5$ from each centre. These are loose checks. Two disks can still overlap.
 Discovery stops at 32 planets or earlier when the error is small or no
 trial qualifies. Refined mode spends up to 24 extra attempts on up to
-1,200 windows with the same geometry checks, keeping the original fit
-if those checks fail. [Measured tradeoffs](benchmarks.md#live-policy-comparisons)
+1,200 windows on the same path prefix. It moves only the planets already
+found. There is no second 2.5% hurdle. If the geometry checks fail on
+the denser sample, it keeps the original discovery fit. [Measured tradeoffs](benchmarks.md#live-policy-comparisons)
 
 ### 3. Likelihood: what the residuals really are
 
@@ -121,12 +229,20 @@ The *likelihood* says how probable the observed residuals are under a map. It ne
 
 | Part | Cause | Model |
 |---|---|---|
-| Rounding | positions are f32 | uniform error per tick, sd $\mathrm{ulp}/\sqrt{12}$ (ulp: the spacing of f32 values at that coordinate); neighbouring rows share ticks, so this floor is correlated over a few neighbouring rows, and the bot accounts for that exactly |
+| Rounding | positions are f32 | uniform error per tick, sd $\mathrm{ulp}/\sqrt{12}$ (ulp: the spacing of f32 values at that coordinate); neighbouring rows share ticks, so their rounding errors are correlated |
 | Interpolation | the Hermite interpolant is inexact near planets | per-row variance estimated from the observed ticks alone |
 | Unseen planets | planets not found yet | a correlated Gaussian process along each path (below) |
-| White excess | position noise beyond rounding | one sd for independent (white) noise per row, near zero on exact f32 captures |
+| White excess | independent residual variation beyond the floor | one sd for independent (white) noise per row, near zero on exact f32 captures |
 
 The bot *whitens* the residuals: it transforms them so that their modelled noise is independent with unit variance, which makes $\chi^2$ a plain sum of squares. Without the interpolation term, the *true* map has a $\chi^2$/row of $10^3$ to $10^5$ on paths that pass close to a planet.
+
+For raw bend errors $e$ with covariance $C$, the squared whitened error
+is $e^\top C^{-1}e$. The full pass tracks the effect of shared rounded
+positions. For example, with equal independent position variance
+$\sigma^2$, second differences have variance $6\sigma^2$ and covariance
+$-4\sigma^2$ one step apart. [Thinned search](../src/estimator/rows.rs)
+keeps the marginal rounding variance and drops those cross-row terms.
+The smooth process still advances by the distance along the path.
 
 **Why unseen planets need a correlated model.** The field of unseen planets is smooth along a path, so its residuals are strongly correlated. With the bot's earlier likelihood (independent noise proportional to the observed acceleration), a map missing 4 planets had whitened residuals whose correlation between neighbouring rows (lag-1 autocorrelation) was 0.85-0.97 along each path, and $\chi^2$/row of $10^3$ to $2.7\times10^4$ (measured). Treating such rows as independent counts $N$ rows as $N$ votes. A series in which each value has correlation $\rho$ with the next (an AR(1) process) carries only about
 
@@ -135,10 +251,13 @@ N_\text{eff} \approx N\,\frac{1-\rho}{1+\rho}
 ```
 independent ones, about $N/19$ at $\rho = 0.9$. The overconfident likelihood then pays for almost any extra planet that soaks up the correlated residual, and the search grows spurious planets.
 
-**The unseen-planet process.** Suppose the unseen planets are point masses scattered independently and uniformly (a Poisson field) over the region $U$ where an unseen planet's centre could still be: inside the battlefield, clear of the found planets and of every observed tick. Campbell's theorem (the variance of a sum over a Poisson field) then gives a field variance at distance $d$ from $U$ that falls as $1/d^2$, and by scaling the correlation length grows in proportion to $d$. So along each path, per axis, the bot models this *model error* as a Matérn-3/2 process in arc length: a smooth Gaussian process whose correlation at separation $t$ is $(1 + \sqrt{3}t/\ell)e^{-\sqrt{3}t/\ell}$. Its sd and correlation length $\ell$ at row centre $c$ are
+**The unseen-planet process.** Suppose the unseen planets are point masses scattered independently and uniformly (a Poisson field) over the region $U$ where an unseen planet's centre could still be: inside the battlefield, clear of the found planets and of every observed tick. For an idealized uniform population outside a disk of radius $d$, the variance scales like $\int_d^\infty r^{-4}r\,dr=1/(2d^2)$. This motivates the distance scaling on the actual finite map. So along each path, per axis, the bot models this *model error* as a Matérn-3/2 process in arc length: a smooth Gaussian process whose constant-parameter correlation at separation $t$ is $(1 + \sqrt{3}t/\ell)e^{-\sqrt{3}t/\ell}$. Its sd and correlation length $\ell$ at row centre $c$ are
 
 ```math
-\mathrm{sd}(c) = s\,\frac{100}{\max(d_U(c), \rho_0)}, \qquad \ell(c) = l\,\frac{\max(d_U(c), \rho_0)}{100}, \qquad \rho_0 = \sqrt{\frac{\lvert U\rvert}{\pi N_u}}.
+\rho_0=\sqrt{\frac{|U|}{\pi N_u}},\quad
+D(c)=\max(20,d_U(c),\rho_0),\quad
+\mathrm{sd}(c)=\frac{100s}{D(c)},\quad
+\ell(c)=l\frac{D(c)}{100}.
 ```
 ```text
  sd(c)                               ℓ(c)
@@ -148,38 +267,116 @@ independent ones, about $N/19$ at $\rho = 0.9$. The overconfident likelihood the
    |           `-.__                   |___________/
    |                ``--..___          |
    +--------+-----------------> d_U    +--------+-----------> d_U
-           ρ0                                  ρ0
+      max(20, ρ0)                         max(20, ρ0)
 ```
 
 - $d_U(c)$ is the distance of row centre $c$ to $U$, and $\lvert U\rvert$ is the area of $U$.
 - $N_u$ is the expected number of unseen planets (see below), so $\rho_0$ is the radius that holds one unseen planet on average.
 - $s$ and $l$ are the sd and the correlation length at distance 100. They are estimated from the data (below).
 
+An empty admissible region disables the smooth term. Otherwise the
+filter rescales its state along the path as the local parameters change.
 The process stands only for the *distant* population: a single planet nearer than $\rho_0$ leaves a local signature that a planet birth must explain, not background noise.
 
 <details>
 <summary>How the noise scalars are estimated, and the calibration evidence</summary>
 
 - **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. The smooth-process parameters are fitted from earlier paths. A second joint fit can include the current path. Only its white-noise estimate is kept, so a smooth bend on that path cannot widen the smooth model used to fit it.
-- **Exact whitening in linear time.** The rounding floor and the process form one linear-Gaussian state-space model (a linear recursion along the path) per path and axis. A Kalman filter therefore whitens residuals and Jacobian columns exactly in $O(\text{rows})$, with gains that do not depend on the data.
+- **Exact whitening in linear time.** The rounding floor and the process form one linear-Gaussian state-space model (a linear recursion along the path) per path and axis. A Kalman filter therefore whitens residuals and Jacobian columns exactly in $O(\text{rows})$, with gains fixed once the path geometry and noise parameters are known.
 - **Calibration with maps held fixed** (2 synthetic worlds and 1 live capture, 32 paths). True maps give $\chi^2$/row 0.82-0.84 and lag-1 autocorrelation about -0.07. Maps missing 4 planets give 0.89-0.98 and -0.01 to 0.26, scored on rows farther than $\rho_0$ from a missing planet (nearer rows are left to births). Adding the $\rho_0$ cutoff raised recall after 8 paths on the dev worlds from 62 to 103 ([P13 results](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md)).
-- **Expected unseen count $N_u$.** For the noise model, use $N - K$ when the count is fixed. Otherwise take the mean of $N - K$ under the count prior, conditioned on $N \ge K$. The noise model floors this value at 0.5. See the [count contract](runtime-contracts.md#estimator-and-residual-field) for the prior and the separate fog estimate.
+- **Expected unseen count $N_u$.** For the noise model, use $N - K$ when the count is fixed. Otherwise take the mean of $N - K$ under a discrete Gaussian prior (centre 24, scale 4, counts 1–64), conditioned on $N \ge K$. The noise model floors this value at 0.5. See the [count contract](runtime-contracts.md#estimator-and-residual-field) for the prior and the separate fog estimate.
 
 </details>
 
 ### 4. Model selection: how many planets
 
-A map with $K$ planets is scored by its evidence $Z_K$: the probability of the rows under $K$ planets, averaged over all planet parameters under their prior. The Laplace approximation computes it from the best fit $\hat\theta$ and the curvature there ([`src/estimator/fit.rs`](../src/estimator/fit.rs)):
+The ordinary estimator asks whether a better fit is worth the extra
+parameters. A planet can reduce error just by giving the fit three more
+knobs. The [evidence score](../src/estimator/fit.rs) charges for that
+freedom. Sparse discovery uses the separate relative improvement rule above.
+
+#### What counts as error?
+
+Start with the whitened bend errors. Append one residual per path and
+fitted planet for the deepest crossing, one per planet pair for overlap,
+and one per likely surface contact. With $[x]_+=\max(0,x)$, the first two
+geometry residuals are
 
 ```math
-\log Z_K \approx \underbrace{-\tfrac12 \chi^2(\hat\theta)}_{\text{fit}} \;\underbrace{-\;\tfrac12 \log\det\!\big(I + S^{1/2} J^\top J\, S^{1/2}\big)}_{\text{Occam factor}} \;\underbrace{-\;K \ln 20}_{\text{prior odds}}.
+r_{\rm path}=\frac{[r_j-d_{\rm path}]_+}{0.5},
+\qquad r_{\rm pair}=\frac{[r_i+r_j-\lVert c_i-c_j\rVert]_+}{0.5}.
 ```
-- $\chi^2(\hat\theta)$ is the whitened sum of squared residuals at the best fit, and $J$ the whitened Jacobian there.
-- $S$ is the covariance of a Gaussian prior on the parameters, as wide as a uniform prior over the battlefield and radii 20-40; $I$ is the identity.
-- The Occam factor makes a planet pay for the prior volume it gives up: the more tightly the data pin a planet down, the more it costs.
-- The $1/20$ prior odds per planet are a heuristic. A Poisson(24) prior on the count instead made weakly constrained planets free and grew five planets in a corner of a test world without planets.
 
-The noise scalars are computed once from the estimator's current map and held fixed while maps are compared. Every compared map then has the same noise log-determinant, so evidence differences need only $\chi^2$ and the Occam factor. The evidence ranks maps; it is not a calibrated probability.
+Here $d_{\rm path}$ is the shortest distance from the centre to any
+straight segment joining consecutive regular ticks. A fast shot can
+cross a disk between samples. The ordinary solver keeps each disk inside
+the arena and rejects overlap of five units or more. Smaller overlaps
+incur a penalty. The server generator is stricter and separates disks.
+
+<details>
+<summary>How an uncertain endpoint constrains a surface</summary>
+
+[`contacts.rs`](../src/estimator/contacts.rs) excludes unknown rosters,
+nonfinite paths, trail limits, boundary exits and likely player impacts.
+For a remaining endpoint use the nearest surface by absolute distance.
+Let $g$ be signed distance from it, positive outside. The shot can stop
+slightly inside a disk. Estimate the allowance as $A=\max(0.5,2s/25)$
+for last regular step length $s$ (zero if unavailable).
+
+For a uniform penetration between zero and $A$ blurred by Gaussian
+noise with standard deviation 0.25, the relative likelihood uses the
+standard normal cumulative distribution $\Phi$. Add a small background
+$\epsilon=10^{-5}$ for an impact on a planet we haven't found.
+
+```math
+L(g)=\Phi((g+A)/0.25)-\Phi(g/0.25),\quad
+r_{\rm contact}^2=2\log\frac{1+\epsilon}{L(g)/L(-A/2)+\epsilon}.
+```
+
+The cost bottoms out halfway into the allowance and saturates near 23.
+So a faraway impact needn't drag a known planet across the map.
+The code estimates the slope of the signed residual by central differences.
+The separate 15-unit threshold for reporting unmatched contacts never
+enters this equation.
+
+</details>
+
+#### How much does an extra planet cost?
+
+Let $\chi^2$ be the sum of squares of this **whole** residual vector,
+$J$ its Jacobian in centre and radius coordinates, and $H=J^\top J$.
+The prior covariance $S$ repeats a diagonal block
+$\operatorname{diag}(W^2,H_{\rm arena}^2,20^2)/12$ per planet, using
+the battlefield width, height and allowed radius range.
+
+```math
+\log Z_K \approx -\tfrac12\chi^2
+-\tfrac12\log\det(I+S^{1/2}HS^{1/2})-K\log 20.
+```
+
+The determinant is the Laplace complexity penalty. A fit that requires
+precisely tuned parameters gets less credit than one that works over
+a broad range. The last term is a heuristic prior cost per planet.
+This ranks candidate maps under the same frozen noise model. It gives
+neither calibrated odds nor a distribution over all possible maps.
+
+#### How precisely is a planet located?
+
+The ordinary full refit also estimates covariance. With $M$ vector bend
+windows, inflate the noise when the fit is worse than expected.
+
+```math
+c=\max\left(1,\frac{\chi^2}{\max(1,2M-3K)}\right),
+\qquad C=(H/c+S^{-1})^{-1}.
+```
+
+Inflation affects covariance only. The denominator counts bend coordinates,
+even though the numerator includes geometry. Publish $\Sigma=TCT^\top$
+with blocks $T_j=\operatorname{diag}(1,1,0.3r_j^2)$ to convert radius
+to mass. For field Jacobian $G$ in these published coordinates the
+[fit uncertainty](../src/map.rs) is $\sqrt{\operatorname{tr}(G\Sigma G^\top)}$.
+This linear approximation is conditional on the fitted planets. A planet
+stuck at a bound or mostly constrained by the prior deserves extra caution.
 
 ### 5. Search and solver
 
@@ -191,24 +388,192 @@ A planet is born only from path data ([`src/estimator/search.rs`](../src/estimat
 4. **Adopt on evidence.** Keep the best one if the evidence rises.
 5. **Death trial.** Drop a weak planet, refit, and compare.
 
-A shot that ends on a planet's surface is evidence that a surface is there, within one substep of travel. In the default search, a contact constrains a proposed or existing planet's surface while births depend on trajectory evidence. The likelihood includes a bounded background term for contacts that no fitted planet explains. An observed tick inside a planet disk is penalized.
+The default search tries radii 20, 30 and 40. It keeps up to two
+strong bends per 14-unit square and up to 1,000 in total, while keeping
+the contact terms. New paths get local updates first. A later full pass
+refines the published parameters and estimates covariance. In quiet time,
+a path cutting deep through a minimum-radius planet can trigger a guarded
+comparison of the map with and without that planet. Both get a refit.
+[Scheduling and limits](runtime-contracts.md#estimator-and-residual-field)
 
-Maps obey the geometry of the NewtonWars map generator (`initPlanets`). Every centre lies at least its radius inside the battlefield, and no two planets touch. The fit enforces the first and penalizes any overlap; it never steps to, and the search never keeps, an overlap of 5 units or more (the 5 units allow for estimation error).
-
-**Scheduling.** The search fits a spatially thinned set of rows. A later
-full-row refit, also called the *polish*, refines the published parameters and
-estimates their local covariance. The [runtime contract](runtime-contracts.md#estimator-and-residual-field)
-describes the work budgets and publication order.
-
-**Solver.** The ordinary planet fit is Levenberg-Marquardt, the standard method for nonlinear least squares, in logistic coordinates that keep each centre and radius in its allowed range. It is a port of Moré's MINPACK trust region ([`src/estimator/lm.rs`](../src/estimator/lm.rs)) whose QR factorization of the whitened Jacobian $J$ is computed in parallel, one block of paths at a time. That gives the same pivoted QR as the dense method, without forming $J$ in one piece or the normal equations $J^\top J$ ([P12b results](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md)).
+**Ordinary solver.** [Levenberg–Marquardt](../src/estimator/lm.rs) works
+in logistic coordinates to respect the bounds. Each worker reduces
+blocks of the Jacobian by QR. Combining the small triangular results
+avoids storing the full Jacobian. The optimizer solves the least-squares
+step by QR. The evidence calculation separately forms the information
+matrix from the reduced blocks and global rows.
 
 ### 6. Aiming on an imperfect map
 
-**Residual correction on ordinary maps.** While the map is incomplete, the model-error process of section 3 is not just noise. Given a path's residuals, a Kalman filter (forward) plus a Rauch-Tung-Striebel smoother (backward) gives the exact posterior mean of the unexplained field along that path ([`src/estimator/residual.rs`](../src/estimator/residual.rs)). Targeting adds that correction to the planet field near observed paths. Spreading it off the paths (Matérn-3/2 decay at the correlation length $\ell$ on a 15-unit grid, zero near planets) is a heuristic, not a 2-D posterior. When the largest process sd, $100s/\max(\rho_0, 20)$, is below $2\times10^{-4}$ (about one unit of drift over 100 ticks), as on a complete map, the correction is neither built nor applied.
+#### Which map and which pull?
 
-Shot selection uses this field to generate and verify candidates. For current
-ranking, opponent forecasts, and fallback rules, see the
-[targeting contract](runtime-contracts.md#target-selection-and-shot-verification).
+In default single-client play, [`opening.rs`](../src/client/opening.rs)
+starts fresh sparse fits after 5, 8, 12, 16, 24, 32, 44 and 60 distinct
+completed paths. Ordinary estimation runs independently and supplies the
+fallback until a nonempty sparse map arrives. Newer checkpoints can
+supersede queued ones without losing observations. The default
+[worker allocation](../src/strategy.rs) gives a single client one ordinary
+worker with up to three available hardware threads, multiple workers
+with four or more.
+
+- **Multiple ordinary workers** use sparse discovery alone through path
+  95 once available. The last scheduled sparse fit is at 60 paths.
+  At 96 the ordinary map takes over.
+- **One ordinary worker** adds the denser sparse refinement from the first
+  fit and continues at 96, 128 and every 64 paths thereafter. From 96,
+  each aim prefers ordinary only when its residual gate reports
+  `ScaleBelowThreshold`. A later aim can use sparse again.
+
+For ordinary maps, [`residual.rs`](../src/estimator/residual.rs) runs
+a forward Kalman filter and backward Rauch–Tung–Striebel smoother per
+path and axis. The state contains the unknown pull, its slope and three
+position rounding errors. It estimates the conditional mean of the
+unexplained pull, excluding measurements within 20 units of fitted disks.
+
+The extension into two dimensions is heuristic. Bin vectors on a 15-unit
+grid, blur their sums and counts with a Gaussian of width one cell and
+divide at observed nodes. Spread the nearest observed node's vector to
+distance $d$ with factor $(1+z)e^{-z}$ where $z=\sqrt3 d/\ell_{\rm median}$
+uses the median row length scale. Zero grid nodes within 15 units of
+disks. Bilinear interpolation supplies the extra acceleration during
+flight. It cannot create a collision surface.
+
+The distinction between two small numbers matters for map selection.
+For $\rho_0>0$, a peak process standard deviation $100s/\max(20,\rho_0)$ below
+$2\times10^{-4}$ skips construction (`ScaleBelowThreshold`). A built
+grid whose largest vector norm is below that same cutoff stays unused
+(`MagnitudeBelowThreshold`). If $\rho_0\le0$ or no usable rows
+remain, the result is `NoEvidence`. Only `ScaleBelowThreshold` can
+trigger the one-worker switch. Sparse maps have no such
+correction, fit covariance or fog.
+
+#### Where could an unseen planet hide?
+
+[Inspector fog](../src/estimator/fog.rs) answers a different question
+from fit uncertainty. Default aiming uses neither the fog nor the
+parameter covariance to rank shots. On a 10-unit grid, a possible centre $u$ at
+distance $d$ from the nearest observed tick receives weight
+$w(u)=1/(1+\exp(-(d-68)/8))$. Set it to zero within 20 units of
+a path sample or fitted disk. Let $f$ be the mean weight over the grid.
+For $K$ fitted planets and total count $N$ in the allowed range,
+[the count model](../src/estimator/count.rs) uses
+
+```math
+p(N\mid K,f)\propto p(N)\binom{N}{K}(f^{1.5})^{N-K}.
+```
+
+The exponent is empirical. This posterior is separate from the count
+used to set the ordinary noise floor in §3. Known counts and the
+[optional learned count](usage.md#planet-count) change the prior or limits.
+
+A confirmed spawn a distance $d_s$ from a candidate allows radii up to
+$R(u)=\operatorname{clip}(d_s-3.999,20,40)$ using the closest spawn,
+or 40 with no spawns. Weight locations by the fraction of radii still
+possible, $\pi(u)\propto w(u)(R(u)-20)/20$, leaving the count unchanged.
+If all weights vanish, fall back to the surviving radius fractions.
+Assuming independent unseen centres, the displayed risk at $p$ is
+
+```math
+1-\mathbb E_N\left[(1-\pi(B_{100}(p)))^{N-K}\right],
+```
+
+where $\pi(B_{100}(p))$ sums the normalized weights within 100 units.
+The location entropy is $\mathbb E[N-K]H_2(\pi)$ bits. Neither quantity
+is the probability that a shot will miss.
+
+<details>
+<summary>How strong could the missing pull be?</summary>
+
+A nearby unseen planet matters more than a distant one. The fog model
+also estimates a typical acceleration by adding squared pulls, ignoring
+cross terms between different planets. Put $D_u=\lVert p-u\rVert$.
+For a radius uniformly distributed from 20 to $R(u)$ and mass $m=r^3/10$,
+the estimate is
+
+```math
+\sqrt{\mathbb E[N-K]\sum_{0<D_u\le400}
+\pi(u)\frac{\mathbb E[m^2\mathbf 1_{r<D_u}\mid u]}{D_u^4}}.
+```
+
+The indicator excludes planets that would cover the point. The square
+root returns the answer to acceleration units. This estimates magnitude
+only. The residual correction above also provides direction.
+
+</details>
+
+#### Which command wins?
+
+The default [targeting policy](../src/strategy.rs) uses the substeps in §1
+to verify hits. Ordinary search starts with exact simulations at
+10° intervals and refines promising angles. On a nonempty map with
+at least 96 fitted paths (16 under recent aim pressure), it can first
+screen candidates with a cheaper approximation. It checks player collisions
+within radius 4 once the shot has left radius 5 around the shooter.
+The following scores describe normal search including background proposals.
+
+**Recharge and aim.** For integer speed $v$, projected next-step energy
+$E$ and positive gain $g$ per step, let
+$W=\max(0,\lceil(v-E)/g-10^{-9}\rceil)$. Without a usable outlook the
+ranking uses zero wait. Let $F$ be the stored flight sample count
+**including launch**, $b$ the inferred leader bonus (zero if unknown)
+and $d$ the impact offset. For a nonzero final segment, $d$ is the
+perpendicular distance from the victim's centre to the line through it.
+Lower scores win.
+
+```math
+T=W+F-55\ln(1+0.6b),\qquad S_{\rm hit}=T+5d.
+```
+
+A one-point bonus buys about 26 ticks in this ranking. The direct costs
+of launch speed and the victim's energy have zero weight by default.
+Lower speed breaks score ties. The first blind duel shot has a separate
+[speed cap of 10](runtime-contracts.md#target-selection-and-shot-verification).
+
+**Learned shortlist.** When the belief contains a noise model and path
+count, a [frozen network](../src/strategy/hit_model.rs) can reorder the
+first eight hits. Its [11 standardized inputs](../scripts/neural/weights/aim-ranker-v1.json)
+include flight duration ($F-1$), offset, speed, route clearance, coverage
+and whether the hit survives without the residual correction. Two
+inputs put flight time in context by multiplying it by the noise scale
+or dividing it by the square root of the fitted path count.
+With input $z$, 16 hidden
+units and logistic output $P$,
+
+```math
+P=\operatorname{sigmoid}\left(\operatorname{clip}
+(w^\top\tanh(Az+c)+b_0,-40,40)\right),\quad
+S_{\rm learned}=T-55\ln\max(P,0.01).
+```
+
+This replaces the offset penalty on the shortlist. Missing inputs or
+a failed feature calculation leave the original order in place. Sparse
+maps therefore use the heuristic even after many paths.
+
+**Races.** Targets covered by an own projectile are excluded even if
+a new shot could arrive sooner. With a clock, compare the proposed impact
+at now plus 60 ms plus $W+F$ steps with [in-flight predictions](../src/in_flight.rs)
+timed from their actual launches using elapsed steps. For shots predicted
+to kill the victim strictly earlier, combine their heuristic probabilities
+as $1-\prod_i(1-p_i)$. Skip the hit at 0.04 or above. Even the smallest
+individual probability is 0.05, so one such prediction suffices.
+If all hits lose the race, the bot waits.
+
+**Fine aim.** At speed 4 or higher, a [centering step](../src/strategy/fractional.rs)
+can improve the chosen hit. Let $f(\alpha)$ be signed transverse offset
+at the same target-plane passage simulated without player collisions.
+One secant step gives
+
+```math
+\Delta\alpha=-\frac{0.15^\circ f(\alpha)}
+{f(\alpha+0.15^\circ)-f(\alpha)}.
+```
+
+Require $0.007^\circ\le |\Delta\alpha|\le0.55^\circ$, round to
+0.001° and require offset at most 1.5 units. Recheck the rounded shot
+against the roster and race before accepting it. When no hit is found,
+[approach shots and measured retries](runtime-contracts.md#target-selection-and-shot-verification)
+follow separate rules. Actual dispatch uses the [step-by-step energy ledger](runtime-contracts.md#firing-control-p6)
+rather than relying on the ranking estimate of $W$.
 
 ### 7. Map changes and round ends
 

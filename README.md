@@ -41,7 +41,7 @@ with the solid white flight. Use Shift+← and Shift+→ to step between decisio
 ## Explore
 
 - [How it works](docs/how-it-works.md) — see how a predicted hit turned into a miss.
-- [Experiments and lessons](docs/experiment-guide.md) — see why the bot sometimes redraws its entire map.
+- [What makes it fast?](docs/experiment-guide.md#what-makes-einsteinbot-fast) — browse the shortcuts that worked and the ideas they replaced.
 - [What's still hard](docs/performance-ceilings.md) — give the bot more time, then give it the real map.
 
 <details>
