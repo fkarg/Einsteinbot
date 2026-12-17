@@ -1,0 +1,257 @@
+--- a/src/bin/devtool/schedule.rs
++++ b/src/bin/devtool/schedule.rs
+@@ -393,6 +393,7 @@
+             *phase_ms.entry(part.part).or_insert(0.0) += part.total_ms;
+         }
+     };
++    let mut snapshots = vec![];
+     let mut cursor = 0;
+     for (n, &(index, _)) in shots.iter().take(total).enumerate() {
+         let arrival = t0 + Duration::from_millis(offsets[n]);
+@@ -417,6 +418,13 @@
+             pending_at_arrival += usize::from(estimator.search_pending());
+             record_work(&estimator);
+         }
++        if [32, 60, 96, 128].contains(&n) {
++            snapshots.push((
++                n,
++                estimator.snapshot_proposal(),
++                arrival.elapsed().as_millis(),
++            ));
++        }
+         record(observe_path(
+             &mut estimator,
+             world.events[cursor..index].iter().map(|ev| &ev.event),
+@@ -436,6 +444,9 @@
+         .join()
+         .map_err(|_| "timer thread panicked".to_owned())?;
+     let cpu_per_path_ms = (crate::eval::cpu_seconds() - cpu0) * 1e3 / total.max(1) as f64;
++    for (n, s, lag) in snapshots {
++        crate::evidence::proposal(&world, &db, n, s, lag)?;
++    }
+     let mut gaps: Vec<f64> = completions.windows(2).map(|w| w[1] - w[0]).collect();
+     gaps.sort_by(f64::total_cmp);
+     let work = estimator.polish_work();
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,148 @@
+         }
+     }
+ }
++
++pub fn proposal(
++    world: &World,
++    db: &str,
++    n: usize,
++    s: einsteinbot::estimator::Proposal,
++    lag: u128,
++) -> Result<(), String> {
++    use einsteinbot::{estimator::sparse, protocol::ServerEvent, strategy::EnergyOutlook};
++    let (ids, obs): (Vec<_>, Vec<_>) = world.paths().into_iter().unzip();
++    let start = ids[n - 1] + 1;
++    let future: Vec<_> = obs
++        .iter()
++        .zip(&ids)
++        .skip(n)
++        .filter(|(shot, index)| {
++            if shot.velocity == 3. && shot.angle_degrees.fract() != 0. {
++                return false;
++            }
++            world.events[start..**index].iter().any(|e| {
++                matches!(&e.event, ServerEvent::ShotBegin { player_id, velocity, angle }
++                        if *player_id == shot.player_id
++                            && *velocity == shot.velocity
++                            && *angle == shot.angle_degrees)
++            })
++        })
++        .take(12)
++        .map(|(obs, _)| obs)
++        .collect();
++    let reader = world::open(db)?;
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let limit = match n {
++        32 => 60,
++        60 => 96,
++        96 => 128,
++        _ => 160,
++    };
++    assert!(
++        ids.windows(2)
++            .all(|p| world.events[p[0]].ts <= world.events[p[1]].ts
++                && world.events[p[0]].seq < world.events[p[1]].seq)
++    );
++    let mut states = Vec::new();
++    for d in &world.decisions {
++        let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++            continue;
++        };
++        let k = ids.partition_point(|&i| world.events[i].ts < clock && world.events[i].seq < d.seq);
++        if k <= n || k >= limit {
++            continue;
++        }
++        let r = read_target_decision(&reader, 2, d.seq).unwrap();
++        let mut state = BotState::from_diagnostic_snapshot(&r["bot_state"]).unwrap();
++        let budget = r["energy"].as_f64().unwrap();
++        let out = &r["firing"]["outlook"];
++        state.set_energy_outlook(Some(EnergyOutlook {
++            energy: out["energy"].as_f64().unwrap_or((budget - 4.).max(0.)),
++            per_step: out["per_step"].as_f64().unwrap_or(4. / 60.),
++        }));
++        states.push((state, budget, clock - world.events[ids[n]].ts));
++    }
++    let score = |b: &MapBelief, aim: bool| {
++        let mut q = eval::score_map(world, &b.map.planets, &obs[..n]);
++        q["future"] = json!(
++            future
++                .iter()
++                .map(
++                    |shot| shot_position_rmse(&b.map, shot, WorldParameters::default())
++                        .ok()
++                        .flatten()
++                )
++                .collect::<Vec<_>>()
++        );
++        if aim {
++            q["hits"] = json!(
++                states
++                    .iter()
++                    .map(|(state, budget, _)| {
++                        let mut st = state.clone();
++                        st.set_map_belief(Some(b.clone()));
++                        let o = targeting::fly_choice(&truth, &st, policy.choose(&st, *budget));
++                        [o.hit, o.fired]
++                    })
++                    .collect::<Vec<_>>()
++            );
++        }
++        q
++    };
++    let mut row = json!({
++        "n": n,
++        "lag": lag,
++        "unmatched": s.published.unmatched_contacts,
++        "published": score(&s.published, true),
++        "delay": states.iter().map(|x| x.2).collect::<Vec<_>>(),
++    });
++    for source in [
++        n,
++        match n {
++            32 => 24,
++            60 => 32,
++            _ => 60,
++        },
++    ] {
++        let start = eval::cpu_seconds();
++        let planets = sparse::fit(&obs[..source], sparse::Mode::Full);
++        let mut v = json!({"fit_ms":(eval::cpu_seconds()-start)*1000.});
++        let mut sparse = MapBelief::new(
++            PlanetMap {
++                planets: planets.clone(),
++            },
++            None,
++        );
++        sparse.paths_fitted = Some(source);
++        v["raw"] = score(&sparse, true);
++        for budget in [0, 12] {
++            let start = eval::cpu_seconds();
++            let (p, q, adopt) = s.compare(&planets, budget);
++            let mut trial = json!({"cpu_ms":(eval::cpu_seconds()-start)*1000.,"adopt":adopt});
++            let make = |planets| {
++                let mut b = targeting::BeliefRecord {
++                    planets,
++                    model: s.published.residual_model,
++                    sparse_prefix: None,
++                }
++                .belief(&obs[..n]);
++                b.paths_fitted = Some(n);
++                b
++            };
++            if source == n {
++                trial["old"] = score(&make(p), budget == 12);
++            }
++            trial["new"] = score(&make(q), adopt);
++            v[budget.to_string()] = trial;
++        }
++        row[source.to_string()] = v;
++    }
++    println!("{row}");
++    Ok(())
++}
+--- a/src/estimator/mod.rs
++++ b/src/estimator/mod.rs
+@@ -1397,3 +1397,69 @@
+
+ #[cfg(test)]
+ mod diagnose;
++
++pub struct Proposal {
++    pub published: MapBelief,
++    maintained: Vec<[f64; 3]>,
++    noise: Noise,
++    shots: Vec<Shot>,
++}
++
++impl Estimator {
++    pub fn snapshot_proposal(&mut self) -> Proposal {
++        Proposal {
++            published: self.belief().unwrap().clone(),
++            maintained: self.search.theta.clone(),
++            noise: self.noise(),
++            shots: self.shots.clone(),
++        }
++    }
++}
++
++impl Proposal {
++    pub fn compare(
++        &self,
++        seed: &[crate::protocol::Planet],
++        evaluations: u64,
++    ) -> (
++        Vec<crate::protocol::Planet>,
++        Vec<crate::protocol::Planet>,
++        bool,
++    ) {
++        use self::{
++            fit::{Budget, any_overlap, theta_of},
++            search::refit,
++        };
++        let cancelled = AtomicBool::new(false);
++        let rows = noise::with_noise(&self.shots, &self.noise);
++        let joint = Fit::new(&rows, WorldParameters::default(), &cancelled, true, vec![]);
++        let budget = Budget {
++            evaluations,
++            deadline: None,
++            threads: 1,
++        };
++        let test = |theta: Vec<[f64; 3]>| {
++            let fitted = if evaluations > 0 {
++                refit(&joint, &theta, &budget)
++                    .map(|m| m.planets.iter().map(theta_of).collect())
++                    .unwrap_or(theta)
++            } else {
++                theta
++            };
++            let e = joint.evidence(&fitted, 1).map(|e| e.log_evidence);
++            (fitted, e)
++        };
++        let (old, a) = test(self.maintained.clone());
++        let (new, b) = test(seed.iter().map(theta_of).collect());
++        let adopt = match (a, b) {
++            (Some(a), Some(b)) => b > a,
++            (None, Some(_)) => true,
++            _ => false,
++        } && !any_overlap(&new);
++        (
++            old.into_iter().map(planet_at).collect(),
++            new.into_iter().map(planet_at).collect(),
++            adopt,
++        )
++    }
++}
