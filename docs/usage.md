@@ -402,6 +402,29 @@ same launch. `true_field` uses disclosed gravity with estimated disks.
 correction. True means the shot hit any planet. Both checks can succeed
 or fail together. A null value means that simulation failed.
 
+For lag zero, `--target-oracle` also reports three pre-launch signals on
+predicted hits, including successful ones. All use the recorded roster.
+
+- `choice.predicted_ticks` counts intervals on the current modeled path.
+  `ticks` counts intervals on the disclosed map.
+- `choice.previous_hits` holds the same launch on estimates at least
+  1, 4 and 12 fitted paths older. Each entry gives the actual fitted count
+  and whether any opponent was hit within the targeting horizon. Missing
+  estimates and failed simulations give null. Publication gaps can repeat
+  a map, so these checks are correlated.
+- `choice.route_fog` sums the estimated chance of an unseen centre nearby
+  at each point (`risk_sum`) and the estimated RMS pull of unseen planets
+  times the number of samples remaining, including that point
+  (`weighted_pull`). Both include the launch point. These are ranking
+  scores, not calibrated miss probabilities. Missing fog gives null.
+
+For paired games, `devtool play-wide [client options]` screens at 5°
+from the first nonempty estimate. On a full search predicting a hit
+at least 90 ticks away it replaces the decision with a 1° search
+checking up to 32 shortlisted controls together. The second pass may
+choose to wait. It does not use earlier maps or disclosed planets.
+See [route experiments](experiment-guide.md#route-reliability-and-wider-search).
+
 The alternatives script scores a frozen first choice and its backups on explored gravity and up to 64 subsequent paths. Use disclosed captures with at least 64 additional paths for complete horizons. The stall screen reports the first plateau and the first infeasible map per capture, bot and epoch. See [measurements and limitations](experiment-guide.md#stalls-and-the-overlap-barrier).
 
 ## Paired games on jolly

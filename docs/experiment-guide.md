@@ -1273,6 +1273,108 @@ hits and minimizing accumulated fog lost three. Keep the ranking.
 Testing genuinely different trajectories would be more informative than
 reordering this shortlist. Frozen hits do not measure kills/min.
 
+### Route reliability and wider search
+
+We replayed recorded arrivals through path 161, freezing the roster and
+energy at each dispatch. Temporary optimized builds used the `9fc202b`
+solver and targeting baseline. Caeli used three threads on 516301–08.
+Jolly used two on 517101–18 (single) and 518201–08 (control). We scored
+285 and 940 decisions with a published estimate respectively. Controls
+were selected before scoring against the disclosed layout. These replays
+cannot spend saved energy later, observe a replacement shot or model a
+player moving after dispatch.
+
+**Predicting misses.** Of 444 predicted hits on Jolly, 236 hit an
+opponent and 199 struck a planet. The table gives the fraction of
+miss–hit pairs where the miss scored riskier, counting ties as half
+(AUROC). The last column averages within-layout scores equally.
+
+| Signal | Caeli | Jolly | Jolly within layout |
+| --- | ---: | ---: | ---: |
+| Fewer fitted paths | .818 | .797 | .815 |
+| Longer flight | .726 | .777 | .767 |
+| Lower planet clearance | .527 | .509 | .465 |
+| Fewer hits on three earlier estimates | .909 | .877 | .879 |
+| Summed fog risk | .871 | .893 | .883 |
+| Time-weighted unseen pull | .875 | .906 | .912 |
+
+The [offline diagnostics](usage.md#replaying-decisions-and-discarded-fits)
+explain these scores. The earlier-map score counts positive checks, so
+missing history can also lower it. With all three checks available,
+58 launches failed all three on Jolly. Nine actually hit opponents.
+An exploratory fog risk sum of at least eight flagged 91 launches
+across all 26 layouts. Of these 89 hit planets and one hit an opponent.
+On Caeli 35 of 37 hit planets and two hit opponents. On Jolly 88 of
+91 flags came by path 48. A veto might also suppress useful exploration.
+
+We also applied a coherent acceleration perturbation throughout each
+flight, along each signed axis at 0.1 and 1 times the local RMS unseen
+pull. The two failure counts gave .733 and .607 on Jolly. Running all
+eight perturbations on the baseline candidate pool cost an additional
+7.69 times baseline targeting CPU. Reject this approximation.
+
+**Finding alternatives.** We called a route different when positions
+at 25%, 50% and 75% of modeled flight differed by over 40 units RMS.
+We allowed up to 20 extra ticks. With hindsight across all five menus,
+31 of 199 planet blocks were recoverable on Jolly. Requiring no extra
+energy cut that to 13. Preferring strictly more older-map hits under
+that energy limit gained three hits and lost three. Reranking only
+the default shortlist by agreement also broke even.
+
+| Jolly policy | Launches | Hits | Energy | Relative targeting CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Current | 446 | 236 | 4,231 | 1.00 |
+| Screen from first nonempty map at 5° | 437 | 242 | 4,314 | .77 |
+| 4° with separated controls | 453 | 251 | 4,386 | .84 |
+| 2° | 473 | 265 | 4,792 | 1.18 |
+| 1°, check up to 32 together | 507 | 289 | 5,220 | 1.95 |
+| 5°, repeat at 1° for hits ≥90 ticks away | 437 | 253 | 4,508 | .88 |
+| Same with older-map reranking | 437 | 254 | 4,483 | .92 |
+
+The selective repeat rule came from four Caeli histories. The simpler
+version without reranking gained 17 hits on Jolly (35 gained, 18 lost).
+Mean paired layout difference +.65, median 0, SD 1.85, 95% layout
+bootstrap interval 0 to +1.42. Fifteen net hits came from 518201–08.
+On Caeli a fresh run gave 66 vs 67 hits. Relative Jolly targeting CPU
+was .73 through path 48 and 1.32 after path 96. These are replay
+thread CPU times, excluding scoring. Live pressure can already activate
+the baseline screen at 16 paths. Compare live before inferring savings.
+
+**Live widening.** Two groups of eight new layouts on Jolly used
+519201–08 and 519301–08. The second group repeated the same policy
+after a promising first result. Each arm ran on a separate server for
+40 seconds at rate 4 with native Gravitoast 7aecdfe, Einsteinbot
+9cb828c and e3379be. Two pairs ran concurrently with two logical CPUs
+per bot. Layout, starting positions and focal seat matched in each
+pair. None overlapped the 26 Jolly replay layouts.
+
+The temporary releases used the `9fc202b` solver. The live control
+starts at 8° for the first client, while isolated replay uses 10°.
+The experimental build used the selective repeat without reranking,
+now available in `devtool play-wide`. Median paired change measures a
+typical layout. The difference between the two marginal medians
+answers a separate question.
+
+| Kills/min | Control median | Wider median | Paired median Δ | Paired mean Δ | Wins/ties/losses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First eight | 28.50 | 33.75 | +.75 | +6.56 | 4/1/3 |
+| Next eight | 41.25 | 30.75 | −7.50 | −7.50 | 2/1/5 |
+| All 16 | 36.75 | 32.25 | −.75 | −.47 | 6/2/8 |
+
+Paired differences in order were +9, −6, +22.5, +31.5, 0, −4.5,
++1.5, −1.5, −4.5, +1.5, −15, −25.5, 0, −15, −10.5 and +9.
+Sample variance 196.72 and SD 14.03. Resampling concurrent batches
+gave a 95% bootstrap interval of −9.75 to +5.25 for the paired median.
+Removing any single batch left the median between −3 and zero.
+
+CPU seconds per game rose from 49.64 to 52.11. After 96 fitted paths
+mean queue plus targeting time rose from 97 to 120 ms and mean
+per-game p95 from 218 to 252 ms. The estimator's mean p95 backlog
+there fell from 12.44 to 11.38 paths. Most live decisions came after
+96 paths, beyond the range where the repeat rule saved CPU in replay.
+This is a plausible contributor to the reversal. Keep the current
+search and avoid a blanket switch to wider initial screening.
+
 ### Discovery follow-ups with one joint fit
 
 The following release experiments use explored gravity RMSE divided by

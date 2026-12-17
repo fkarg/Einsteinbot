@@ -29,6 +29,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
   play-best        forecast BEST at impact on learned 60 Hz harness rounds
+  play-wide        retry long predicted hits with a finer angular search
   play-reaim bearing|bracket  try short direct hits on roster-triggered aims
   play-wave        start a progressive 144-tick wave on respawn in a paired game
                    [--direct-grid | --fmm-library PATH] uses a grid after the first checkpoint
@@ -54,6 +55,7 @@ fn main() {
         Some("play-full-angles") => play_angle_experiment(args, false),
         Some("play-reaim") => play_reaim(args),
         Some("play-best") => play_best(args),
+        Some("play-wide") => play_wide(args),
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("flex-replay") => flex::run(args),
@@ -74,6 +76,14 @@ fn main() {
         eprintln!("devtool: {error}");
         std::process::exit(2);
     }
+}
+
+fn play_wide(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let Some(mut config) = einsteinbot::config::load_args(args)? else {
+        return Ok(());
+    };
+    config.targeting_settings.experiment_widen = true;
+    einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }
 
 fn play_best(args: impl Iterator<Item = String>) -> Result<(), String> {

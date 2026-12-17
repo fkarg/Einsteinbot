@@ -843,6 +843,9 @@ pub struct TargetingSettings {
     /// Devtool only, for paced 60 Hz rounds.
     #[serde(skip)]
     pub experiment_best: bool,
+    /// Devtool only. Screen every nonempty map and retry long hits at one degree.
+    #[serde(skip)]
+    pub experiment_widen: bool,
     #[serde(skip)]
     pub reaim_search: ReaimSearch,
     /// Disable the live budget fallback for devtool comparisons.
@@ -871,6 +874,7 @@ impl Default for TargetingSettings {
             opponent_forecast: true,
             experiment_short_angles: false,
             experiment_best: false,
+            experiment_widen: false,
             reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,
             flex: FlexRules::default(),
@@ -1303,7 +1307,24 @@ impl TargetingPolicy {
     ) -> Decision {
         let choose = || {
             on_start();
-            self.choose_candidates(state, energy, budget, &running, experiment)
+            let search =
+                |step| self.choose_candidates(state, energy, budget, &running, experiment, step);
+            if !self.settings.experiment_widen {
+                return search(self.settings.angle_step_degrees);
+            }
+            let first = search(5);
+            // flight_ticks includes the launch sample.
+            if self.reaim_search == ReaimSearch::Full
+                && first
+                    .choice
+                    .as_ref()
+                    .is_some_and(|c| c.predicted_hit && c.flight_ticks > 90)
+                && running()
+            {
+                search(1)
+            } else {
+                first
+            }
         };
         match &self.pool {
             Some(pool) => pool.install(choose),
@@ -1318,6 +1339,7 @@ impl TargetingPolicy {
         budget: Option<&CommandPlanner>,
         running: &(impl Fn() -> bool + Sync),
         experiment: Option<&CandidateExperiment<'_>>,
+        step: u16,
     ) -> Decision {
         use std::sync::atomic::Ordering::Relaxed;
         let mut decision = Decision::default();
@@ -1374,7 +1396,7 @@ impl TargetingPolicy {
         let angle_step = usize::from(if flex_path {
             self.settings.angle_step_degrees.clamp(1, 4)
         } else {
-            self.settings.angle_step_degrees.max(1)
+            step.max(1)
         });
         let max_samples = if flex_path {
             self.settings.max_simulation_ticks.max(flex::HORIZON)
@@ -1951,7 +1973,13 @@ impl TargetingPolicy {
                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
             }
         };
-        let screen_after = if self.aim_pressure { 16 } else { 96 };
+        let screen_after = if self.settings.experiment_widen {
+            0
+        } else if self.aim_pressure {
+            16
+        } else {
+            96
+        };
         if self.reaim_search != ReaimSearch::Full && !flex_path {
             const MAX_FLIGHT: usize = 45;
             let origin = Vec2::new(f64::from(start.x), f64::from(start.y));
@@ -2090,10 +2118,12 @@ impl TargetingPolicy {
                 .take(32)
                 .collect::<Vec<_>>();
             let mut checked = Vec::new();
-            for batch in [
-                &ranked[..ranked.len().min(8)],
-                &ranked[ranked.len().min(8)..],
-            ] {
+            let first = if self.settings.experiment_widen && angle_step == 1 {
+                ranked.len()
+            } else {
+                ranked.len().min(8)
+            };
+            for batch in [&ranked[..first], &ranked[first..]] {
                 if batch.is_empty() {
                     continue;
                 }
@@ -2518,6 +2548,32 @@ mod tests {
             );
         }
         state
+    }
+
+    #[test]
+    fn widening_replaces_only_hits_at_least_ninety_ticks_away() {
+        let trial = TargetingPolicy::new(TargetingSettings {
+            experiment_widen: true,
+            ..Default::default()
+        });
+        for (ticks, step) in [(89_i32, 5), (90, 1)] {
+            let state = straight_line_state(&[(2, 0., f64::from(ticks * 10))]);
+            let count = |angle_step_degrees| {
+                TargetingPolicy::new(TargetingSettings {
+                    angle_step_degrees,
+                    ..Default::default()
+                })
+                .decide(&state, 10.)
+                .candidates
+            };
+            let actual = trial.decide(&state, 10.);
+            assert_eq!(
+                actual.choice.as_ref().unwrap().flight_ticks,
+                ticks as usize + 1
+            );
+            assert_ne!(count(1), count(5));
+            assert_eq!(actual.candidates, count(step));
+        }
     }
 
     #[test]
