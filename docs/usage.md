@@ -368,6 +368,23 @@ The `adaptive` arm starts with the leading candidate when another path arrives w
 
 The timing arms hold spawn clearance fixed. Use `base early_paths` for the same comparison with only path crossings. The `rays` arm tries one centre where unexplained accelerations from distinct paths intersect. The `paths` and `spawns` arms additionally screen that proposal against surviving ticks or spawn clearance. The `both` arm uses both screens. The `potential` arm also downranks a potential spread beyond 40. The ordinary evidence comparison still decides adoption. The `rays` counters track new proposals, shortlist placements (including reuse and backups) and accepted births. A later fit may move or remove an accepted planet.
 
+To isolate the planet limit from the missing-gravity prior, compare
+`one cap24 cap28 count24 learn` with `--period-ms 0 --threads 1`.
+All five use one joint fit. The caps alone leave the prior unchanged.
+`count24` supplies 24 to both, and `learn` adapts the count during the map.
+Each invocation starts fresh. Include worlds such as `synth:8207:30`
+where 24 is wrong.
+
+`remove24` starts the usual weak-planet removal trial at 24 or more
+estimated planets once per path, while still permitting more births.
+`unmatched24` also requires at least one impact outside the estimated
+surface tolerance for that extra trial. Neither changes the hard cap.
+Both use one joint fit. For a paced comparison, run
+
+```sh
+python3 scripts/discovery_panel.py one remove24 unmatched24 --period-ms 85 --threads 2 --checkpoints 12,48,64,96,112,128,160 --reps 2
+```
+
 ### Replaying decisions and discarded fits
 
 ```sh
@@ -377,6 +394,13 @@ python3 scripts/discovery_stalls.py einsteinbot.sqlite3 > stalls.jsonl
 ```
 
 The last schedule row contains `target_lags.decisions` for the recorded dispatches before the last path arrival. Each lag requests the newest map at least that many fitted paths behind the latest available publication. Missing older maps omit that lag. Compare the same dispatches across lags. A null choice means the policy did not fire. The optional oracle gives targeting the disclosed map. These geometric outcomes use default targeting on a frozen roster with the recorded energy and no prepared shots, energy-wait forecast or simulated feedback. Estimator config still applies.
+
+With `--target-oracle`, a predicted hit from a map estimate that strikes a
+planet in truth also reports `choice.planet_blocks`. Each check keeps the
+same launch. `true_field` uses disclosed gravity with estimated disks.
+`true_disks` uses disclosed disks with estimated gravity and its residual
+correction. True means the shot hit any planet. Both checks can succeed
+or fail together. A null value means that simulation failed.
 
 The alternatives script scores a frozen first choice and its backups on explored gravity and up to 64 subsequent paths. Use disclosed captures with at least 64 additional paths for complete horizons. The stall screen reports the first plateau and the first infeasible map per capture, bot and epoch. See [measurements and limitations](experiment-guide.md#stalls-and-the-overlap-barrier).
 

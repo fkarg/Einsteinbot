@@ -1241,6 +1241,211 @@ radii 30, the fit found all 24 in .41 seconds. Mean error ratios were
 measures the cost of discovery. It does not show how to generate those
 starting positions from observations.
 
+### Which estimator errors cost hits?
+
+Release replay of `9fc202b` on Caeli used the 286 dispatches from
+516301–08, recorded arrival times through path 161, three threads and
+zero added lag. Timing changes which estimate is ready, so this is a
+fresh sample. Of 135 launches, 73 hit a player and 57 struck a planet.
+For the 56 predicted hits blocked by a planet, we kept the launch and
+roster fixed and changed one part of the world at a time.
+
+| What revealed a planet block? | Launches |
+| --- | ---: |
+| Only disclosed gravity | 43 |
+| Only disclosed collision disks | 3 |
+| Either substitution | 5 |
+| Neither alone | 5 |
+
+Gravity revealed more blocks on all eight layouts. Disclosed disks alone
+still predicted a player hit in 17/21 cases before path 16 and 11/13
+after path 48. A block can involve a different planet. These substitutions
+diagnose sensitivity and cannot assign independent blame to radius and mass.
+Use [the offline oracle](usage.md#replaying-decisions-and-discarded-fits)
+to repeat the split.
+
+A temporary replay retained 219 affordable alternatives within 20 ticks
+of 134 predicted hits, excluding targets already likely to die. Even
+choosing with hindsight gained one hit overall and rescued none of the
+26 blocked shots with alternatives. Two clearance rules changed one and
+six launches for zero gains. Picking the largest clearance lost four
+hits and minimizing accumulated fog lost three. Keep the ranking.
+Testing genuinely different trajectories would be more informative than
+reordering this shortlist. Frozen hits do not measure kills/min.
+
+### Discovery follow-ups with one joint fit
+
+The following release experiments use explored gravity RMSE divided by
+flat-field RMSE (lower is better). Disclosures enter only when scoring.
+Temporary solver changes were tested against `9fc202b`.
+
+**Impact-guided placement.** On Caeli we tried 17 directions and nine
+radii around up to four recent unexplained contacts. Rank placements by
+how much of the residual acceleration they explain in up to 12 nearby
+trajectory windows. Reject disks contradicted by a surviving path or
+spawn clearance, then require a trajectory χ² gain of at least one and
+the ordinary evidence test. On 16 historical layouts and 512201–08,
+one-worker settled replay produced 349 proposals and 260 accepted births.
+Surviving paths vetoed 3,650 placements and spawns added no vetoes at
+the tested stage.
+
+| Paths | Default | Proposed | Paired median Δ | 95% layout bootstrap interval for mean Δ |
+| --- | ---: | ---: | ---: | ---: |
+| 1–15, averaged within layout | .31050 | .30247 | ≈0 | −.02200 to +.00231 |
+| 48 | .05004 | .04829 | 0 | −.00437 to +.00074 |
+| 64 | .00482 | .00709 | 0 | +.00015 to +.00510 |
+
+Opening differences had SD .032. Capture 70 and 512203 drove much of
+the gain. At 64 paths three layouts regressed by over .005 and none
+improved that much. Capture 78 gained 14 spurious planets. Stopping new
+proposals after path 24 still hurt 78 and 60. Reject both versions.
+
+**Restarting partial discovery.** A temporary fork kept the maintained
+map and noise and either continued queued work or cleared it. We allowed
+up to 24 slices of 300 evaluations. In 20 recorded histories on 18
+layouts only one reached 96 paths with an unchanged count for 32 paths
+and at least 16 unmatched contacts. At path 139 it scored .312. After
+four slices continuing reached .120 and restarting .121. Across layouts
+including controls, continuing scored .02615 vs .02743 after draining.
+Restarting cost less CPU (.45 vs .69 seconds) but discarded a useful
+removal on 512204.
+
+We also forced pauses with pending joint work after finding at least
+ten planets on 15 layouts. At six slices continuing won .201 to .224.
+At drain restarting won .059 to .080, almost entirely from one layout.
+That gain repeated at 96, 100 and 104 paths, but next-16 trajectory
+error got slightly worse each time. Across layouts mean median prediction
+error rose from 10.79 to 11.02. Keep queued work during quiet recovery.
+
+### Is 24 a useful trigger for reconsidering planets?
+
+Four of 26 distinct disclosed layouts with recorded estimates ever
+exceeded 24 estimated planets. At the first dispatch with at least 160
+fitted paths (median 168), none of 25 exceeded 24 but four contained
+a centre more than 15 units from any true planet. This screen used
+mixed historical builds, one disclosed layout per capture, deduplicated
+by centres and radii. A plausible count can hide a misplaced planet.
+
+**Fixed limits.** Jolly replayed eight histories (61, 90, 93, 97,
+512202, 512205, 512206, 516307) and eight synthetic maps (seeds
+8200–07 with 12, 18, 24, 28, 32, 16, 24 and 30 planets) to 160 paths
+with one worker per settled release run. For 516307 the default scored
+.300 with ten spurious planets. Capping at 24 scored .000058. Capping
+at 28 scored .251. Giving the noise model a total of 24 while keeping
+the default cap scored .198, giving both 24 scored .235 and learning
+from 24 scored .291. The learner started fresh on each map. On this
+machine 512205 already solved with the default. We cannot separate
+platform and worker effects from this comparison.
+
+The 24 cap missed four, six and eight planets in the 28, 30 and 32
+planet cases, with errors .209, .293 and .342. The default localized
+all their planets within two units. Reject a universal 24 or 28 cap.
+Learning the count also localized all synthetic planets by 160 but at
+48 the mean error was .02553 against .01131. On the historical eight
+it gave .03694 against .03801 at 160 and .03794 against .02532 at 64.
+Keep the broad prior for unknown servers.
+
+**Removal after fitting.** At path 160 on 20 histories we compared
+the maintained map against each feasible single deletion and nearby
+pair merge. We froze noise and contacts and allowed the parent and
+each child 24 refit evaluations on up to 1,000 rows. The merge kept
+mass and centre of mass, analogous to the
+[flux-preserving merge in PCAT-DE](https://github.com/RichardFeder/pcat-de/blob/033aa43eaa41aa453edda912e4d584c65feaded7/pcat-de/pcat_main.py#L2074-L2134).
+We tested separations up to 100 and resulting radii at most 40.
+Only one of 490 deletions beat its refitted parent
+on log evidence (512204, explored error down .00487 and next-16
+median prediction error down .083). None of 39 merges won. Neither
+rescued 516307. Keeping the first 24 published planets worsened all
+three overfull layouts. Publication order can change during refits.
+
+**Earlier removal.** Reaching the cap also triggers a weak-planet
+removal trial. We isolated that check at 24 while permitting births
+up to 32. On Caeli with two workers the two selected failures
+516307 and 512205 went from .234 and .246 to below .0001 at path
+160. Requiring an unmatched impact still recovered 516307 but left
+512205 at .246. On the synthetic set the unconditional check cost
+37% more solver evaluations with practically unchanged final error.
+
+On 17 additional Jolly histories (55, 59, 60, 68, 70, 76, 78, 84,
+96, 185–187, 512201, 512203, 512204, 512207 and 512208), the
+unconditional check eliminated four spurious planets. Average error
+at 64 paths went from .01033 to .01246, at 96 from .00209 to .00623
+and at 160 from .00083 to .00176. The last difference was driven by
+capture 60 (+.0285). Mean median next-path prediction error improved
+slightly from 4.334 to 4.310. Evaluations rose from 22,977 to 29,395.
+Here each path is predicted before fitting it and the median covers
+the entire prefix.
+
+**Requiring an unmatched impact.** The extra check changed three of
+the 25 historical replays. At 160 paths it removed all 14 spurious
+planets on these three layouts. The remaining 22 matched at all nine
+checkpoints through 160 on accuracy and evaluation count. The check
+also matched all eight synthetic controls. The 25 histories used
+557,411 evaluations vs 586,906, a 5% saving concentrated on three maps.
+
+| History | Explored error at 160, default → gated | Evaluations saved |
+| --- | ---: | ---: |
+| 516307 | .29977 → .00005 | 10,125 |
+| 512204 | .00325 → .00003 | 13,906 |
+| 187 | .00952 → .00008 | 5,464 |
+
+On 512204 there was a temporary loss at 64 paths (.01890 → .03616).
+On the 17 additional layouts the mean paired change at 160 was
+−.000745, median zero, SD .00237, 95% layout bootstrap interval
+−.00205 to zero. A separate one-worker check on all 18 single-fit
+histories from seeds 517101–18 changed only 517109. Its error at 160
+went from .000020 to .000023 and it saved 260 evaluations. The five
+spurious planets on 517108 survived. Recovery is possible but rare.
+
+**Paced replication.** On Caeli we replayed 60, 70, 93, 97, 187,
+512204, 512205 and 516307 at 85 ms per arrival. Each layout ran twice
+with four simultaneous two-worker builds including two identical
+controls. We reversed order on the second pass and averaged repeats
+within layout. These are selected stress cases.
+
+| Mean explored error | 64 | 96 | 112 | 128 | 160 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control A | .1173 | .0600 | .1747 | .1877 | .1264 |
+| Control B | .1045 | .0611 | .1060 | .0690 | .0656 |
+| Extra check | .0931 | .0390 | .0763 | .0656 | .0809 |
+| Require unmatched impact | .0891 | .0654 | .0642 | .0496 | .0426 |
+
+At 160 the gated change against the average control was −.0535,
+median −.00018, SD .230, 95% layout bootstrap interval −.223 to
++.051. The controls differed by .0608. At 96, 112, 128 and 160
+combined, excluding 516307 reverses the mean gain. Timing alone
+can change the result. Keep the two [offline comparisons](usage.md#discovery-replay-panel)
+available in `39fcbe9`.
+
+**Live regression screen.** Eight Jolly pairs (518201–08) used release
+builds of the same search as `39fcbe9`, with extra removal off or
+requiring an unmatched impact. Each played one 40-second round at rate
+4 against native Gravitoast 7aecdfe, Einsteinbot 9cb828c and e3379be.
+Each bot had two logical CPUs, two pairs ran at once, and boundary
+load ranged from 8.5 to 17.33. All eight distinct layouts matched on
+planets, starting positions and focal seat.
+
+| Mean across pairs | Off | Require unmatched impact |
+| --- | ---: | ---: |
+| Kills/min | 36.94 | 32.63 |
+| Shots/min | 78.38 | 71.44 |
+| Points/min | 42.56 | 39.00 |
+| Centres within two units at 20 seconds | 22.63 | 23.38 |
+| Focal CPU seconds | 51.70 | 51.24 |
+
+Paired kills/min differences were −1.5, +7.5, −4.5, −13.5, +9, −16.5,
+−19.5 and +4.5. Mean −4.31, median −3, sample variance 123.71, SD
+11.12 and SE 3.93. A 95% paired bootstrap interval for the mean was
+−11.63 to +2.81. The exact one-sided sign-flip test for a decrease
+gave p=.160, or .125 grouping simultaneous pairs. These games do
+not exclude substantial harm.
+
+Among dispatches with a nonempty estimate, zero of 929 control and
+ten of 871 experimental dispatches had 24–31 planets and an unmatched
+impact. All ten came from 518203 and contained a spurious planet.
+The maintained map during search can differ from the published map.
+This proxy cannot count actual attempts or attribute a loss to one.
+
 ### Learned BEST experiment and independent replays
 
 The [replay index](../scripts/harness/replay-panel.csv) identifies 172
