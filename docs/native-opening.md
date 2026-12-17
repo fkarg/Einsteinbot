@@ -57,7 +57,7 @@ All comparisons use one difference per seed. The intervals are layout
 bootstrap percentiles 2.5 and 97.5 from 10,000 resampled medians using
 Python `random.Random(42).choices`, restarted for each row.
 
-**Observed in [16 fresh pairs](native60.csv), seeds 521101–16.**
+**Observed in [16 fresh pairs](../data/ceilings/native60.csv), seeds 521101–16.**
 Both clients were release builds of the same source. Only the devtool
 arm ran the new estimator. Two pairs ran concurrently with shuffled arm
 order. We measured the full intervention including contention. We did
@@ -84,7 +84,7 @@ referee's median wall-clock offset from kill steps and are approximate.
 
 ### How long should the opening last?
 
-**Observed in [eight four-way comparisons](nativefour.csv), seeds
+**Observed in [eight four-way comparisons](../data/ceilings/nativefour.csv), seeds
 521201–08.** Each row compares with the same control games. Six layouts
 placed Einstein in seat two. The two longer variants add a fit at 60
 and keep using it until path 96.
@@ -101,7 +101,7 @@ search times on sparse decisions from 89 to 61 ms, yet lost to 96 on
 six layouts by a median 8.25 kills/min across all eight. Its worst loss
 to control was 27 kills/min. We chose 96 for a fresh test.
 
-**Observed in [12 confirmation pairs](confirm96.csv), seeds 521301–12.**
+**Observed in [12 confirmation pairs](../data/ceilings/confirm96.csv), seeds 521301–12.**
 Here the CSV arm called sparse uses cutoff 96. Two pairs ran concurrently.
 
 | Window | Paired median [95% interval] | Mean ± sample SD | Better / tied / worse | Range |
@@ -261,7 +261,7 @@ For paired statistics, supply one or more triples of CSV, candidate
 and comparator. Use disjoint seeds and the same game duration.
 
 ```sh
-python3 scripts/ceilings/native_pairs.py docs/confirm96.csv sparse control
-python3 scripts/ceilings/native_pairs.py docs/nativefour.csv long sparse
-python3 scripts/ceilings/native_pairs.py docs/nativefour.csv long control docs/confirm96.csv sparse control
+python3 scripts/ceilings/native_pairs.py data/ceilings/confirm96.csv sparse control
+python3 scripts/ceilings/native_pairs.py data/ceilings/nativefour.csv long sparse
+python3 scripts/ceilings/native_pairs.py data/ceilings/nativefour.csv long control data/ceilings/confirm96.csv sparse control
 ```

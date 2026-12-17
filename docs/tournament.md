@@ -36,7 +36,7 @@ regeneration, byte budget and opponent builds with every result.
 
 ## Why format matters
 
-In the [format pilot](tournament-results/2026-12-09-format-pilot-final.csv),
+In the [format pilot](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/tournament-results/2026-12-09-format-pilot-final.csv),
 104 games represented just 12 independent layouts. Four active players
 with four passive targets worked for initial screening. About half the
 points against active players crossed the nominal duel pairings. Adding

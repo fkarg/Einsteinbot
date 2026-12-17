@@ -32,9 +32,9 @@ def interval(blocks):
 
 
 if __name__ == "__main__":
-    docs = Path(__file__).resolve().parents[2] / "docs"
+    data = Path(__file__).resolve().parents[2] / "data" / "ceilings"
     panels = [
-        differences(docs / name)
+        differences(data / name)
         for name in ("cores1.csv", "confirm96.csv", "cores3.csv", "cores10.csv")
     ]
     assert all(p.keys() == panels[0].keys() for p in panels)

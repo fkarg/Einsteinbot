@@ -167,9 +167,9 @@ Do not count the first eight seeds twice when combining CPU budgets.
 
 | Panel | Median Δ kills/min [interval] | Mean ± SD | Better / tied / worse | Range | Receipt to fitted map ms, median / p95 / max |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Two CPUs](hp2.csv) | +2.25 [−3, 16.5] | +5.81 ± 10.86 | 5 / 0 / 3 | −6 to +24 | 90 / 162 / 228 |
-| [Ten CPUs](hp10.csv) | −5.25 [−13.5, 0] | −5.25 ± 8.14 | 1 / 1 / 6 | −13.5 to +10.5 | 53 / 79 / 105 |
-| [Ten CPUs, fresh layouts](again10.csv) | −7.5 [−9, 3] | −3.19 ± 8.23 | 3 / 0 / 5 | −12 to +12 | 53 / 69 / 113 |
+| [Two CPUs](../data/ceilings/hp2.csv) | +2.25 [−3, 16.5] | +5.81 ± 10.86 | 5 / 0 / 3 | −6 to +24 | 90 / 162 / 228 |
+| [Ten CPUs](../data/ceilings/hp10.csv) | −5.25 [−13.5, 0] | −5.25 ± 8.14 | 1 / 1 / 6 | −13.5 to +10.5 | 53 / 79 / 105 |
+| [Ten CPUs, fresh layouts](../data/ceilings/again10.csv) | −7.5 [−9, 3] | −3.19 ± 8.23 | 3 / 0 / 5 | −12 to +12 | 53 / 69 / 113 |
 | Ten CPUs, all 16 | −6.75 [−9.75, 0] | −4.22 ± 7.98 | 4 / 1 / 11 | −13.5 to +12 | 53 / 76 / 113 |
 
 We also flew the actual launch commands against the player positions
@@ -191,8 +191,8 @@ and −5.59 percentage points. Keeping the numerator and denominator
 separate matters here. The fresh ten-CPU batch lost a median four
 hits despite gaining 1.5 launches. Across all 16 ten-CPU layouts the
 median losses were seven hits and 4.14 percentage points of accuracy.
-Use `python3 scripts/ceilings/whole_shots.py docs/whole-shots.csv hp10 again10`
-on the [per-game launches](whole-shots.csv), or substitute `hp2` for
+Use `python3 scripts/ceilings/whole_shots.py data/ceilings/whole-shots.csv hp10 again10`
+on the [per-game launches](../data/ceilings/whole-shots.csv), or substitute `hp2` for
 both panel names.
 
 **Timing check.** After the 96th distinct finish on the first ten-CPU

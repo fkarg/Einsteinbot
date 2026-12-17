@@ -119,7 +119,7 @@ variation under the observed mix of layouts and run conditions.
 | First 15 seconds | +2 [0, 3] | +1.45 ± 2.89 | 13 / 2 / 5 |
 | Remaining 25 seconds | 0 [−2, 4] | +.60 ± 6.92 | 10 / 0 / 10 |
 
-We [repeated the extremes](evidence-repeats.csv) four more times each.
+We [repeated the extremes](../data/ceilings/evidence-repeats.csv) four more times each.
 On 520108 the original −15 kills became +1, +4, −1 and +2. On 520204
 the original +18 became −17, +9, −2 and +15. Neither extreme was
 consistent. Both layouts had a positive median opening difference among
@@ -141,7 +141,7 @@ The first 15 seconds can include time after the switch back to ordinary
 estimation. Later events depend on the opening.
 
 We checked the focal seat, roster, 24 planets, four initial spawns and
-actual use of the alternative in decision records. [Raw pairs](evidence-live.csv)
+actual use of the alternative in decision records. [Raw pairs](../data/ceilings/evidence-live.csv)
 count referee kills excluding suicide, split at steps 300 and 900. Each
 round lasted 40 seconds. Multiply kills by 1.5 for kills/min. Opponents
 were native Gravitoast `7aecdfe`, Bohr `9cb828c` and Curie `e3379be`,

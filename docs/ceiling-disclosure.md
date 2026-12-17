@@ -52,7 +52,7 @@ The 60-path result beating 30 does not establish a benefit from delay.
 The two arms played different histories and reached the thresholds at
 different times. These short rounds favor early gains.
 
-[Per-game observations](ceiling-live.csv) give the first logical CPU
+[Per-game observations](../data/ceilings/ceiling-live.csv) give the first logical CPU
 of the focal pair, kills before step 300, from 300 through 899 and
 from 900 onward, decision counts by map source and milliseconds to the
 first recorded oracle decision. Multiply kills by 1.5 for kills/min.

@@ -142,11 +142,29 @@ when shifting time between these jobs.
 ## Reproducing a study
 
 Start with the build and workload named in the report. The
-[analysis scripts](../scripts/ceilings/) and raw tables include the
-[opening](confirm96.csv), [refinement at two CPUs](hp2.csv), [first](hp10.csv)
-and [second](again10.csv) ten-CPU batches, and [actual launches](whole-shots.csv).
-Check the report for repeated layouts. Private captures, temporary patches
+[analysis scripts](../scripts/ceilings/) use tables in [data/ceilings](../data/ceilings/),
+including the [opening](../data/ceilings/confirm96.csv), [refinement at two CPUs](../data/ceilings/hp2.csv), [first](../data/ceilings/hp10.csv)
+and [second](../data/ceilings/again10.csv) ten-CPU batches, and [actual launches](../data/ceilings/whole-shots.csv).
+Run `python3 scripts/ceilings/native_scaling.py` from the repository root
+to compare one, two, three and ten CPUs on the same eight layouts.
+Check each report for repeated layouts. Private captures, temporary patches
 and host-local directories may be unavailable.
+
+### Earlier data in Git history
+
+- [Identical builds](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/aapairs.csv) differed by as much as 25.5 kills/min.
+  In [four longer games](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/long90.csv) the sparse bot gained kills
+  in the first 15 seconds of every game. The median gain over the remaining 75 seconds
+  was zero. [Controls and game length](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/native-scaling.md#how-much-can-two-identical-players-differ)
+- The [earlier handoff](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/sw60.csv) lost a median 7.5 kills/min.
+  [Adaptive switching](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/swhigh.csv) gained nine at ten CPUs, but the
+  [repeat](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/swconfirm.csv) split evenly. See the [lower budgets](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/swlow.csv)
+  and [trial design](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/switchover.md) before comparing the panels.
+- [Early estimator baseline](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/p8/p8_results.csv) covers 32 captures.
+  The [tournament format pilot](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/tournament-results/2026-12-09-format-pilot-final.csv)
+  covers 104 games on just 12 layouts. [Why the format matters](tournament.md#why-format-matters)
+
+### Original reports and scripts
 
 The [original experiment guide](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md)
 and [tournament notes](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/tournament.md)
