@@ -1,0 +1,39 @@
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -211,6 +211,7 @@
+             .all(|p| world.events[p[0]].ts <= world.events[p[1]].ts
+                 && world.events[p[0]].seq < world.events[p[1]].seq)
+     );
++    let mut previous: Option<(usize, i64, PlanetMap, PlanetMap)> = None;
+     for d in &world.decisions {
+         let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
+             continue;
+@@ -245,6 +246,28 @@
+             per_step: out["per_step"].as_f64().unwrap_or(4. / 60.),
+         }));
+         let mut row = json!({"seq":d.seq,"n":n,"k":k,"fitted":count,"pending":r["map_pending_paths"],"unmatched":b["unmatched_contacts"],"limit":b["search_limit"],"disks":ordinary.map.planets.len()});
++        if count > k {
++            continue;
++        }
++        let mut paired = Vec::new();
++        if let Some((last, time, a, b)) = &previous {
++            assert!(*last <= k);
++            for j in *last..k {
++                if world.events[ids[j]].ts <= *time || obs[j].points.len() < 8 {
++                    continue;
++                }
++                let error = |map| {
++                    shot_position_rmse(map, &obs[j], WorldParameters::default())
++                        .ok()
++                        .flatten()
++                };
++                if let (Some(x), Some(y)) = (error(a), error(b)) {
++                    paired.push((x, y));
++                }
++            }
++        }
++        row["incoming"] = json!(paired);
++        previous = Some((k, clock, ordinary.map.clone(), alt.map.clone()));
+         let own = state.own_id().unwrap();
+         let recorded = r["choice"]["velocity"]
+             .as_i64()

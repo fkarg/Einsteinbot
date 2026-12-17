@@ -1,0 +1,209 @@
+--- a/src/estimator/sparse.rs
++++ b/src/estimator/sparse.rs
+@@ -257,10 +257,12 @@
+     Reduced,
+     ReducedUnprojected,
+     SingleStep,
++    MoreRows,
+ }
+
+ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
+     let (project, cap, steps) = match mode {
++        Mode::MoreRows => (true, 1200, 24),
+         Mode::Full => (true, 300, 24),
+         Mode::Unprojected => (false, 300, 24),
+         Mode::Reduced => (true, 160, 12),
+@@ -336,4 +338,21 @@
+         assert!((p[0].x - 500.).hypot(p[0].y - 250.) < 1.);
+         assert!((p[0].radius - 25.).abs() < 0.1);
+     }
++}
++
++pub fn polish(shots: &[ShotObservation], p: Vec<Planet>, cap: usize) -> Vec<Planet> {
++    adjust(&rows(shots, cap), p, 24).0
++}
++
++pub fn admissible(shots: &[ShotObservation], p: &[Planet]) -> bool {
++    let rows = rows(shots, 1200);
++    p.iter().enumerate().all(|(i, s)| {
++        let x = V::new(s.x, s.y);
++        p[..i]
++            .iter()
++            .all(|t| (x - V::new(t.x, t.y)).norm_squared() >= 36. * 36.)
++            && rows
++                .iter()
++                .all(|r| (x - r.nodes[0]).norm_squared() > (s.radius - 5.).powi(2))
++    })
+ }
+--- a/src/bin/devtool/sparse.rs
++++ b/src/bin/devtool/sparse.rs
+@@ -16,11 +16,91 @@
+         return Err("need 60 paths and referee geometry".into());
+     }
+     let mut output = json!({});
+-    for n in [5, 8, 12, 15, 16, 24, 30, 32, 44, 60, 96] {
+-        let Some(prefix) = observations.get(..n) else {
++
++    let conn = world::open(&db)?;
++    if args.next().is_some() {
++        use einsteinbot::strategy::{
++            BotState, EnergyOutlook, MapBelief, TargetingPolicy, TargetingSettings,
++        };
++        let truth = PlanetMap {
++            planets: world.truth.clone(),
++        };
++        let policy = TargetingPolicy::new(TargetingSettings {
++            angle_step_degrees: 8,
++            ..Default::default()
++        });
++        let mut maps = std::collections::BTreeMap::new();
++        let mut choices = vec![];
++        for d in &world.decisions {
++            let r = einsteinbot::event_store::read_target_decision(&conn, 2, d.seq).unwrap();
++            if r["map_source"] != "sparse" {
++                continue;
++            }
++            let n = r["map_belief"]["paths_fitted"].as_u64().unwrap() as usize;
++            assert!(world.events[indices[n - 1]].seq < d.seq);
++            let beliefs = maps.entry(n).or_insert_with(|| {
++                let p: Vec<einsteinbot::protocol::Planet> =
++                    serde_json::from_value(r["map_belief"]["planets"].clone()).unwrap();
++                let t = Instant::now();
++                let q = sparse::polish(&observations[..n], p.clone(), 1200);
++                let us = t.elapsed().as_micros();
++                let mut m = json!({"us":us});
++                let mut pair = vec![];
++                for (name, ps) in [("fresh", p), ("polish", q)] {
++                    m[name] = eval::score_map(&world, &ps, &observations[..n]);
++                    m[name]["valid"] = json!(sparse::admissible(&observations[..n], &ps));
++                    let mut b = MapBelief::new(PlanetMap { planets: ps }, None);
++                    b.paths_fitted = Some(n);
++                    pair.push((name, b));
++                }
++                output[n.to_string()] = m;
++                pair
++            });
++            let mut state = BotState::from_diagnostic_snapshot(&r["bot_state"]).unwrap();
++            let budget = r["energy"].as_f64().unwrap();
++            let out = &r["firing"]["outlook"];
++            state.set_energy_outlook(Some(EnergyOutlook {
++                energy: out["energy"].as_f64().unwrap_or((budget - 4.).max(0.)),
++                per_step: out["per_step"].as_f64().unwrap_or(4. / 60.),
++            }));
++            let mut result = json!({"n":n,"seq":d.seq});
++            for (name, b) in beliefs.iter() {
++                state.set_map_belief(Some(b.clone()));
++                let o = crate::targeting::fly_choice(&truth, &state, policy.choose(&state, budget));
++                result[*name] = json!({"hit":o.hit,"fired":o.fired,"v":o.velocity});
++            }
++            choices.push(result);
++        }
++        output["choices"] = json!(choices);
++        println!("{output}");
++        return Ok(());
++    }
++    let mut next = vec![192, 128, 60, 12];
++    let frozen = sparse::fit(&observations[..60], Mode::Full);
++    for d in &world.decisions {
++        let Some(&cut) = next.last() else {
++            break;
++        };
++        let record = einsteinbot::event_store::read_target_decision(&conn, 2, d.seq).unwrap();
++        if record["map_source"] != "online" {
+             continue;
++        }
++        let b = &record["map_belief"];
++        let Some(n) = b["paths_fitted"].as_u64().map(|x| x as usize) else {
++            continue;
+         };
+-        // Score only deliberate shots actually launched after this prefix.
++        if n < cut {
++            continue;
++        }
++        let clock = record["bot_state"]["clock_ms"].as_i64().unwrap();
++        if world.events[indices[n - 1]].ts > clock || world.events[indices[n - 1]].seq >= d.seq {
++            continue;
++        }
++        next.pop();
++        let ordinary: Vec<einsteinbot::protocol::Planet> =
++            serde_json::from_value(b["planets"].clone()).unwrap();
++        let prefix = &observations[..n];
++        let mut row = json!({"n":n,"pending":record["map_pending_paths"]});
+         let start = indices[n - 1] + 1;
+         let future: Vec<_> = observations
+             .iter()
+@@ -31,7 +111,8 @@
+                     return false;
+                 }
+                 world.events[start..**index].iter().any(|e| {
+-                    matches!(&e.event, ServerEvent::ShotBegin { player_id, velocity, angle }
++                    e.seq > d.seq
++                        && matches!(&e.event, ServerEvent::ShotBegin { player_id, velocity, angle }
+                         if *player_id == shot.player_id
+                             && *velocity == shot.velocity
+                             && *angle == shot.angle_degrees)
+@@ -40,31 +121,45 @@
+             .take(24)
+             .map(|(obs, _)| obs)
+             .collect();
+-        for (label, mode) in [
+-            ("native", Mode::Full),
+-            ("plain", Mode::Unprojected),
+-            ("short", Mode::Reduced),
+-            ("quick", Mode::ReducedUnprojected),
+-            ("one", Mode::SingleStep),
+-        ] {
+-            if label != "native" && ![8, 15, 30, 60].contains(&n) {
+-                continue;
+-            }
+-            let timer = Instant::now();
+-            let planets = sparse::fit(prefix, mode);
+-            let us = timer.elapsed().as_micros();
+-            let mut score = eval::score_map(&world, &planets, prefix);
+-            score["us"] = json!(us);
++
++        let mut score = |name: &str,
++                         planets: Vec<einsteinbot::protocol::Planet>,
++                         us: u128|
++         -> Result<(), String> {
++            let mut m = eval::score_map(&world, &planets, prefix);
+             let map = PlanetMap { planets };
+-            score["future"] = json!(
++            m["future"] = json!(
+                 future
+                     .iter()
+-                    .map(|shot| shot_position_rmse(&map, shot, WorldParameters::default()))
++                    .map(|s| shot_position_rmse(&map, s, WorldParameters::default()))
+                     .collect::<Result<Vec<_>, _>>()?
+             );
+-            output[n.to_string()][label] = json!(map.planets);
+-            output[n.to_string()]["metrics"][label] = score;
++            m["us"] = json!(us);
++            row[name] = m;
++            Ok(())
++        };
++        let t = Instant::now();
++        let fresh = sparse::fit(prefix, Mode::Full);
++        score("fresh", fresh.clone(), t.elapsed().as_micros())?;
++        score("ordinary", ordinary.clone(), 0)?;
++        {
++            if n >= 60 {
++                score("frozen", frozen.clone(), 0)?;
++            }
++            for (label, p, cap) in [
++                ("post300", fresh.clone(), 300),
++                ("post1200", fresh.clone(), 1200),
++                ("refit", ordinary, 1200),
++            ] {
++                let t = Instant::now();
++                let fit = sparse::polish(prefix, p, cap);
++                score(label, fit, t.elapsed().as_micros())?;
++            }
++            let t = Instant::now();
++            let fit = sparse::fit(prefix, Mode::MoreRows);
++            score("dense", fit, t.elapsed().as_micros())?;
+         }
++        output[cut.to_string()] = row;
+     }
+     println!("{output}");
+     Ok(())

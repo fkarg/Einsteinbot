@@ -1,0 +1,81 @@
+--- a/src/bin/devtool/schedule.rs
++++ b/src/bin/devtool/schedule.rs
+@@ -360,7 +360,7 @@
+     let (send, recv) = std::sync::mpsc::channel::<usize>();
+     let history = shots
+         .iter()
+-        .take(60)
++        .take(128)
+         .map(|p| p.1.clone())
+         .collect::<Vec<_>>();
+     let t0 = Instant::now();
+@@ -392,13 +392,14 @@
+                 let arrival = t0 + interval(ms);
+                 std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
+                 preempt.store(true, Ordering::SeqCst);
+-                if [5, 8, 12, 16, 24, 32, 44, 60].contains(&(i + 1)) {
++                if [5, 8, 12, 16, 24, 32, 44, 60, 96, 128].contains(&(i + 1)) {
+                     send.send(i + 1).unwrap();
+                 }
+             }
+         })
+     };
+     let mut lags = Vec::with_capacity(total);
++    let mut processed = Vec::with_capacity(total);
+     // Wall-clock times of completed full-row refits, for the gaps between them.
+     let mut completions = Vec::new();
+     let mut completed = 0;
+@@ -452,6 +453,7 @@
+             &world.events[index].event,
+             &never,
+         ));
++        processed.push(t0.elapsed().as_secs_f64() * 1000.);
+         cursor = index + 1;
+         let lag = arrival.elapsed().as_secs_f64() * 1e3;
+         lags.push(lag);
+@@ -550,26 +552,41 @@
+             continue;
+         };
+         let elapsed = clock - start;
+-        let n = offsets.partition_point(|&ms| (ms as i64) <= elapsed);
+-        if n < 5 || n >= total {
++        let n = shots
++            .partition_point(|(i, _)| world.events[*i].ts < clock && world.events[*i].seq < d.seq);
++        let pending =
++            n.saturating_sub(processed.partition_point(|&ms| ms <= elapsed as f64 * scale));
++        if n < 96 || n >= total {
+             continue;
+         }
+         let data = einsteinbot::event_store::read_target_decision(&conn, 2, d.seq).unwrap();
+         let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++        let budget = data["energy"].as_f64().unwrap();
++        let out = &data["firing"]["outlook"];
++        state.set_energy_outlook(Some(einsteinbot::strategy::EnergyOutlook {
++            energy: out["energy"].as_f64().unwrap_or((budget - 4.).max(0.)),
++            per_step: out["per_step"].as_f64().unwrap_or(4. / 60.),
++        }));
+         let mut aim = |b: Option<MapBelief>| {
+             let fitted = b.as_ref().and_then(|b| b.paths_fitted).unwrap_or(0);
+             assert!(fitted <= n);
++            let unmatched = b.as_ref().map(|b| b.unmatched_contacts);
+             state.set_map_belief(b);
+             let outcome = crate::targeting::fly_choice(
+                 &truth,
+                 &state,
+                 policy.choose(&state, data["energy"].as_f64().unwrap()),
+             );
+-            json!({"fitted":fitted,"hit":outcome.hit,"fired":outcome.fired})
++            json!({"fitted":fitted,"unmatched":unmatched,"hit":outcome.hit,"fired":outcome.fired})
+         };
+         let ordinary = aim(at(&timed_beliefs, elapsed as f64));
+         let alternative = at(&sparse, elapsed as f64).map(|b| aim(Some(b)));
+-        rows.push(json!({"seq":d.seq,"n":n,"ordinary":ordinary,"sparse":alternative}));
++        let prior = sparse.partition_point(|(_, b)| b.paths_fitted.unwrap() <= 60);
++        let frozen = at(&sparse[..prior], elapsed as f64).map(|b| aim(Some(b)));
++        rows.push(json!({
++            "seq":d.seq,"n":n,"pending":pending,
++            "ordinary":ordinary,"sparse":alternative,"frozen":frozen,
++        }));
+     }
+     summary["interval"] = json!(scale);
+     summary["aims"] = json!(rows);
