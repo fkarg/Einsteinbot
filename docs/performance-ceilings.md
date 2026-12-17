@@ -2,6 +2,10 @@
 
 December 2026 · Build `b2a6f3e` · No change to the live policy
 
+**Follow-up.** The [fixed-evidence study](evidence-review.md) found that a
+different gravity fit can recover much of the opening opportunity. It
+also tests the result in live games and revisits shot speed after recharge.
+
 ## What the evidence supports
 
 **Prioritize the opening.** The most useful next experiment is to determine
@@ -13,7 +17,7 @@ never have at the start. Only some of that advantage may be recoverable.
 | --- | --- | --- |
 | [Where do kills go?](ceiling-replay.md) | The first 485 of 2,935 recorded decisions accounted for 193 of 402 extra geometric hits from disclosing the map. [Race analysis](ceiling-races.md) found 62 of 81 winning rivals fired later. | Separate map error from being overtaken. Removing all aim delay recovered only five plausible opportunities across 26 games under energy and event constraints. |
 | [Are we optimizing the right thing?](ceiling-energy.md) | The median life between deaths contained two paid shots. With immediate outcomes known, perfect planning gained a median zero over greedy at 8° and one at 1°. | The useful decision is often whether a shot can arrive before a target disappears at a cost that preserves the next launch. Long plans are hard to justify in this field. |
-| [What does Gravitoast do better?](ceiling-gravitoast.md) | Shorter successful flights on all 26 layouts. It also took roughly half as many shots. | Keep cheap shots. Blindly replacing a command with the fastest affordable route to its victim added a median zero in replay. |
+| [What does Gravitoast do better?](ceiling-gravitoast.md) | Shorter successful flights on all 26 layouts. It also took roughly half as many shots. | Keep cheap shots. Blindly replacing a command with the shortest flight within the projected energy budget to its victim added a median zero in replay. |
 | [Is one map enough?](ceiling-uncertainty.md) | Fog and sensitivity to the residual correction predicted misses. Nearby routes often failed together. Ranking by individual hit probability gained three geometric hits on Jolly and lost two on Caeli. | A single fitted map leaves uncertainty over missing planets unresolved. Require an alternative model to predict when one route succeeds where another fails. |
 | [Can our experiments resolve a gain?](ceiling-measurement.md) | A previous eight-layout comparison changed winner on four layouts when repeated. | Use live pilots for large effects and mechanism checks. Keep smaller improvements unresolved when the data allow substantial loss. |
 
@@ -103,7 +107,7 @@ arm. Check all 24 entries against the game's rounded referee coordinates.
 The normal game server and opponents never received extra disclosure.
 The experiment does not separate collision geometry from gravity.
 
-## What to do next
+## Follow-up questions from the original review
 
 1. **Measure recoverable opening information.** Freeze the first 15, 30
    and 60 paths and roster updates. Compare the timed publication with a
