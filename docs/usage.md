@@ -419,9 +419,12 @@ predicted hits, including successful ones. All use the recorded roster.
   scores, not calibrated miss probabilities. Missing fog gives null.
 
 For one targeting client with the default planet prior, the regular
-binary uses the sparse opening until 96 distinct paths. To compare
-policies run `devtool play-sparse MODE [client options]`. Modes
-`ordinary`, `60` and `96` disable the opening or choose its endpoint.
+binary keeps [refining sparse fits](whole.md) throughout the map when
+ordinary estimation has one worker. Otherwise it hands off at 96 paths.
+To compare policies run `devtool play-sparse MODE [client options]`. Mode
+`refined` forces the single-worker policy with timing logs. Mode `always` keeps
+refined sparse even when ordinary has low residual gravity. Modes
+`ordinary`, `60` and `96` disable sparse or end unrefined sparse at that path count.
 `96-screen` screens trajectories earlier. The experimental modes
 `adaptive` and `recover` refit at 96 and 128. From 60 or 96 respectively
 through path 191 they choose sparse only when the ordinary map is

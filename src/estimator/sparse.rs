@@ -1,4 +1,4 @@
-//! Sparse opening inversion of completed paths. The proposal grid seeds
+//! Sparse inversion of completed paths. The proposal grid seeds
 //! continuous joint fits. No planet positions, counts or deadlines are inputs.
 use crate::{
     protocol::Planet,
@@ -14,15 +14,25 @@ struct Row {
 }
 
 fn rows(shots: &[ShotObservation], cap: usize) -> Vec<Row> {
-    let mut rows = Vec::new();
+    // Select windows before computing quadrature, including both endpoints.
+    let windows = |shot: &ShotObservation| {
+        let points = &shot.points[..shot.points.len().saturating_sub(1)];
+        let skip = usize::from(points.len() > 1 && points[0] == points[1]);
+        (skip, points.len().saturating_sub(skip + 2))
+    };
+    let total: usize = shots.iter().map(|shot| windows(shot).1).sum();
+    let count = cap.min(total);
+    let mut rows = Vec::with_capacity(count);
+    let mut offset = 0;
     for shot in shots {
-        let Some((_, mut points)) = shot.points.split_last() else {
-            continue;
-        };
-        if points.len() > 1 && points[0] == points[1] {
-            points = &points[1..];
-        }
-        for w in points.windows(3) {
+        let (skip, len) = windows(shot);
+        while rows.len() < count {
+            let index = rows.len() * (total - 1) / (count - 1).max(1);
+            if index >= offset + len {
+                break;
+            }
+            let start = skip + index - offset;
+            let w = &shot.points[start..start + 3];
             let at = |i: usize| V::new(w[i].x as f64, w[i].y as f64);
             let mid = at(1);
             let acc = (at(0) - mid) + (at(2) - mid);
@@ -34,18 +44,7 @@ fn rows(shots: &[ShotObservation], cap: usize) -> Vec<Row> {
                 weight: 1. / (1. + acc.norm_squared()),
             });
         }
-    }
-    // Include both endpoints with exact integer spacing.
-    if rows.len() > cap {
-        let n = rows.len();
-        let mut next = 0;
-        let mut i = 0;
-        rows.retain(|_| {
-            let take = i == next * (n - 1) / (cap - 1);
-            next += usize::from(take);
-            i += 1;
-            take
-        });
+        offset += len;
     }
     rows
 }
@@ -249,9 +248,22 @@ impl Dictionary {
     }
 }
 
-/// Only Full runs live. The other modes isolate the cost of each stage.
+fn admissible(rows: &[Row], q: &[Planet]) -> bool {
+    q.iter().enumerate().all(|(i, s)| {
+        let x = V::new(s.x, s.y);
+        q[..i]
+            .iter()
+            .all(|t| (x - V::new(t.x, t.y)).norm_squared() >= 36. * 36.)
+            && rows
+                .iter()
+                .all(|r| (x - r.nodes[0]).norm_squared() > (s.radius - 5.).powi(2))
+    })
+}
+
+/// Full reproduces the original discovery pass without final refinement.
 #[derive(Clone, Copy)]
 pub enum Mode {
+    Refined,
     Full,
     Unprojected,
     Reduced,
@@ -261,7 +273,7 @@ pub enum Mode {
 
 pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
     let (project, cap, steps) = match mode {
-        Mode::Full => (true, 300, 24),
+        Mode::Full | Mode::Refined => (true, 300, 24),
         Mode::Unprojected => (false, 300, 24),
         Mode::Reduced => (true, 160, 12),
         Mode::ReducedUnprojected => (false, 160, 12),
@@ -283,17 +295,7 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
             let mut trial = p.clone();
             trial.push(planet(pos.x, pos.y, (10. * mass).cbrt()));
             let (q, next) = adjust(&rows, trial, steps);
-            if next.cost < cur.cost * 0.975
-                && q.iter().enumerate().all(|(i, s)| {
-                    let x = V::new(s.x, s.y);
-                    q[..i]
-                        .iter()
-                        .all(|t| (x - V::new(t.x, t.y)).norm_squared() >= 36. * 36.)
-                        && rows
-                            .iter()
-                            .all(|r| (x - r.nodes[0]).norm_squared() > (s.radius - 5.).powi(2))
-                })
-            {
+            if next.cost < cur.cost * 0.975 && admissible(&rows, &q) {
                 p = q;
                 cur = next;
                 continue 'sources;
@@ -302,6 +304,13 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
         }
         break;
     }
+    if matches!(mode, Mode::Refined) && !p.is_empty() {
+        let dense = self::rows(shots, 1200);
+        let refined = adjust(&dense, p.clone(), 24).0;
+        if admissible(&dense, &refined) {
+            return refined;
+        }
+    }
     p
 }
 
@@ -309,6 +318,36 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
 mod tests {
     use super::*;
     use crate::{map::PlanetMap, protocol::Point, simulation::simulate_shot};
+
+    #[test]
+    fn sample_spacing_counts_only_valid_windows_across_shots() {
+        let shot = |xs: &[f32]| ShotObservation {
+            player_id: 1,
+            velocity: 8.,
+            angle_degrees: 0.,
+            points: xs.iter().map(|&x| Point { x, y: 0. }).collect(),
+        };
+        let shots = [
+            shot(&[]),
+            shot(&[1., 1., 2., 3., 4., 5., 6.]),
+            shot(&[7., 8.]),
+            shot(&[10., 11., 12., 13., 14.]),
+        ];
+        let centers = |cap| {
+            rows(&shots, cap)
+                .iter()
+                .map(|r| r.nodes[0].x)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(centers(10), [2., 3., 4., 11., 12.]);
+        assert_eq!(centers(4), [2., 3., 4., 12.]);
+        assert!(!admissible(&rows(&shots, 4), &[planet(12., 0., 20.)]));
+        assert!(!admissible(
+            &[],
+            &[planet(50., 50., 20.), planet(60., 50., 20.)]
+        ));
+    }
+
     #[test]
     fn reconstructs_a_source_from_flight_alone() {
         let truth = PlanetMap {
@@ -331,7 +370,7 @@ mod tests {
                 .points;
             shot
         });
-        let p = fit(&shots, Mode::Full);
+        let p = fit(&shots, Mode::Refined);
         assert_eq!(p.len(), 1);
         assert!((p[0].x - 500.).hypot(p[0].y - 250.) < 1.);
         assert!((p[0].radius - 25.).abs() < 0.1);

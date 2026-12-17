@@ -1,0 +1,97 @@
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -190,8 +190,7 @@
+     let truth = PlanetMap {
+         planets: world.truth.clone(),
+     };
+-    let fits = [32, 44, 60, 96, 128]
+-        .into_iter()
++    let fits = [5, 8, 12, 16, 24, 32, 44, 60, 96, 128].into_iter().chain((192..=obs.len()).step_by(64))
+         .filter(|n| *n <= obs.len())
+         .map(|n| {
+             let map = PlanetMap {
+@@ -214,19 +213,20 @@
+     let variants = fits
+         .iter()
+         .map(|(n, b)| {
+-            let mut corrected = b.clone();
+-            corrected.residual_correction =
+-                einsteinbot::estimator::residual_correction(&b.map, &obs[..*n], None)
+-                    .1
+-                    .ok();
+             let mut polish = b.clone();
+             polish.map.planets = sparse::polish(&obs[..*n], b.map.planets.clone(), 1200);
++            if !sparse::admissible(&obs[..*n], &polish.map.planets) {
++                polish = b.clone();
++            }
++            let (model, correction) =
++                einsteinbot::estimator::residual_correction(&polish.map, &obs[..*n], None);
+             let mut both = polish.clone();
+-            both.residual_correction =
+-                einsteinbot::estimator::residual_correction(&polish.map, &obs[..*n], None)
+-                    .1
+-                    .ok();
+-            (*n, (corrected, polish, both))
++            both.residual_correction = correction.ok();
++            let mut rank = polish.clone();
++            rank.residual_model = Some(model);
++            let mut combo = both.clone();
++            combo.residual_model = Some(model);
++            (*n, (polish, both, rank, combo))
+         })
+         .collect::<std::collections::BTreeMap<_, _>>();
+     for d in &world.decisions {
+@@ -234,7 +234,7 @@
+             continue;
+         };
+         let k = ids.partition_point(|&i| world.events[i].ts < clock && world.events[i].seq < d.seq);
+-        if !(44..192).contains(&k) {
++        if k < 5 {
+             continue;
+         }
+         let Some((n, alt)) = fits
+@@ -245,7 +245,7 @@
+             continue;
+         };
+         let r = read_target_decision(&reader, 2, d.seq).unwrap();
+-        if r["map_source"] != "online" {
++        if !matches!(r["map_source"].as_str(), Some("online" | "sparse")) {
+             continue;
+         }
+         assert_eq!(r["angle_step_degrees"], 8);
+@@ -255,6 +255,10 @@
+         };
+         let mut ordinary = targeting::BeliefRecord::recorded(&r).belief(&obs[..count]);
+         ordinary.paths_fitted = Some(count);
++        ordinary.residual_model = targeting::BeliefRecord::recorded(&r).model;
++        if let Ok(contacts) = serde_json::from_value(b["contact_points"].clone()) {
++            ordinary.set_contact_points(contacts);
++        }
+         let mut state = BotState::from_diagnostic_snapshot(&r["bot_state"]).unwrap();
+         let budget = r["energy"].as_f64().unwrap();
+         let out = &r["firing"]["outlook"];
+@@ -272,20 +276,16 @@
+             matches!(path.termination, einsteinbot::simulation::Termination::PlayerCollision(id) if id != own)
+         });
+         row["logged"] = json!({"cmd":recorded,"hit":hit,"paid":recorded.is_some()});
+-        let mut raw = ordinary.clone();
+-        raw.residual_correction = None;
+-        let (corrected, polish, both) = &variants[n];
++        let (polish, both, rank, combo) = &variants[n];
++        row["source"] = r["map_source"].clone();
+         let mut choices = vec![
+             ("ordinary", &ordinary),
+             ("sparse", alt),
+-            ("raw", &raw),
+-            ("corrected", corrected),
+             ("polish", polish),
+             ("both", both),
++            ("rank", rank),
++            ("combo", combo),
+         ];
+-        if *n > 60 {
+-            choices.push(("frozen", &fits.iter().find(|f| f.0 == 60).unwrap().1));
+-        }
+         if std::env::var_os("REVERSE").is_some() {
+             choices.reverse();
+         }

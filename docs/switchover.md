@@ -1,7 +1,7 @@
 # Choosing the aiming map after a sparse opening
 
-**The sparse opening is now the default at `93769ae`.** The results support
-keeping the fixed return at 96 for now. Switching according to the
+**The sparse opening became the default at `93769ae`.** This study kept
+the fixed return at 96. The [full-game follow-up](whole.md) tests later fits. Switching according to the
 ordinary worker's backlog and unexplained contacts helped in the first
 ten-CPU batch. The independent repeat split four wins to four losses.
 Both policies keep the ordinary estimator working from the first shot.

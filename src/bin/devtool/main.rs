@@ -30,7 +30,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
-  play-sparse ordinary|60|96|96-screen|adaptive|recover  run a single live client with asynchronous opening fits
+  play-sparse ordinary|refined|always|60|96|96-screen|adaptive|recover  run a single live client with asynchronous opening fits
   play-best        forecast BEST at impact on learned 60 Hz harness rounds
   play-wide        retry long predicted hits with a finer angular search
   play-fog-wait    wait on predicted hits with high cumulative fog exposure
@@ -136,15 +136,18 @@ fn play_angle_experiment(
 }
 
 fn play_sparse(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (end, gate, screen) = match args.next().as_deref() {
-        Some("ordinary") => (None, None, false),
-        Some("60") => (Some(60), None, false),
-        Some("96") => (Some(96), None, false),
-        Some("96-screen") => (Some(96), None, true),
-        Some("adaptive") => (Some(192), Some(60), false),
-        Some("recover") => (Some(192), Some(96), false),
+    use einsteinbot::strategy::SparsePolicy::{AlwaysRefined, Ordinary, Refined, Until};
+    let (policy, gate, screen) = match args.next().as_deref() {
+        Some("ordinary") => (Some(Ordinary), None, false),
+        Some("always") => (Some(AlwaysRefined), None, false),
+        Some("refined") => (Some(Refined), None, false),
+        Some("60") => (Some(Until(60)), None, false),
+        Some("96") => (Some(Until(96)), None, false),
+        Some("96-screen") => (Some(Until(96)), None, true),
+        Some("adaptive") => (Some(Until(192)), Some(60), false),
+        Some("recover") => (Some(Until(192)), Some(96), false),
         _ => return Err(
-            "Usage: devtool play-sparse ordinary|60|96|96-screen|adaptive|recover [client options]"
+            "Usage: devtool play-sparse ordinary|refined|always|60|96|96-screen|adaptive|recover [client options]"
                 .into(),
         ),
     };
@@ -157,7 +160,7 @@ fn play_sparse(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 .into(),
         );
     }
-    config.targeting_settings.sparse_until = end;
+    config.targeting_settings.sparse_policy = policy;
     config.targeting_settings.sparse_gate_from = gate;
     config.targeting_settings.sparse_timings = true;
     config.targeting_settings.sparse_screen = screen;

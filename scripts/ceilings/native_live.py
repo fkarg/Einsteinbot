@@ -54,11 +54,12 @@ def collect(directory):
         prefixes = (5, 8, 12, 16, 24, 32, 44)
         if arm != "early":
             prefixes += (60,)
-        if arm in {"recover", "adaptive"}:
+        if arm in {"recover", "adaptive", "refined"}:
             prefixes += (96, 128)
         for r in uses:
             assert r["map_belief_version"] is None and r["map_update_report"] is None
-            assert r["map_belief"]["paths_fitted"] in prefixes
+            n = r["map_belief"]["paths_fitted"]
+            assert n in prefixes or (arm == "refined" and n >= 192 and n % 64 == 0)
         times = [
             line.split()[1:]
             for line in (path.parent / "einstein.log")

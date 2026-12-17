@@ -57,19 +57,34 @@ still gives the search a reason to look for a new planet. [Noise model and map s
 
 ## Use the map while it is still incomplete
 
-By default a single bot runs two estimators during the opening. The
-**sparse solver** repeatedly starts from an empty map. It looks for a
+A single bot with the default planet prior runs two estimators in the
+opening. If ordinary estimation has multiple workers, sparse discovery
+ends at 96 completed paths and ordinary takes over. With a single
+estimator worker, sparse discovery and refinement continue throughout
+the map.
+
+The **sparse solver** repeatedly starts from an empty map. It looks for a
 small set of masses that explain the observed pull, discounting the part
 that moving existing planets could already explain. This can give an
 accurate field along observed shots even with a few misplaced disks.
-It uses up to 300 samples to keep the work short.
+It uses up to 300 acceleration samples to discover planets. With a
+single estimator worker it then adjusts their centers and radii together
+on up to 1,200 samples. It keeps the
+original fit if this last step puts centers too close together or a
+sampled path too far inside a disk.
 
-The first fit starts after five distinct completed paths. The bot uses
-the latest available sparse fit while the ordinary estimator continues to
-learn. At 96 paths new decisions switch to the ordinary map. The ordinary
-estimator can use much more of the history to refine the positions and
-sizes of planets. It also learns from spawns and contacts. [Why the two
-fits differ](late-mechanism.md)
+The continuing sparse worker fits after 5, 8, 12, 16, 24, 32, 44, 60, 96 and 128
+distinct completed paths, then every 64. If it falls behind, it skips
+intermediate fits but keeps the observations. The ordinary estimator
+continues learning from trajectories, spawns and contacts. It provides
+the fallback until the first sparse result arrives.
+
+With one estimator worker, from 96 paths onward the bot prefers the
+ordinary map when the estimated
+strength of the remaining gravity is below the existing threshold for
+residual correction. Otherwise it keeps using sparse. It checks each new
+decision because later observations can reveal missing planets.
+[Why the two fits differ](late-mechanism.md) · [Full-game tests](whole.md)
 
 Targeting uses one complete map per decision. On the ordinary map it
 can also account for gravity the planets leave unexplained.

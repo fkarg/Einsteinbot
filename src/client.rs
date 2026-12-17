@@ -267,7 +267,15 @@ fn run_with_startup(
             previous_admission = Some((admission, spacing));
             ready
         });
-        let config = config.clone();
+        let mut config = config.clone();
+        if config.supports_sparse_opening() {
+            config
+                .targeting_settings
+                .sparse_policy
+                .get_or_insert_with(|| opening::live_policy(estimator_workers));
+        } else {
+            config.targeting_settings.sparse_policy = None;
+        }
         let target_pool = target_pool.clone();
         let routes = routes.clone();
         let running = Arc::clone(&running);
@@ -434,10 +442,6 @@ fn run_worker(
         Some(peer) => TcpStream::connect_timeout(&peer, STARTUP_TIMEOUT)?,
         None => connect::open(&config.host, config.port)?,
     };
-    let mut settings = config.targeting_settings;
-    if !config.supports_sparse_opening() {
-        settings.sparse_until = None;
-    }
     run_session(
         &mut stream,
         name,
@@ -445,7 +449,7 @@ fn run_worker(
         config.dummy,
         config.targeting,
         config.oracle_map_for_policy,
-        settings,
+        config.targeting_settings,
         running,
         event_log,
         map_feed,
@@ -530,9 +534,11 @@ fn run_session(
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
     let mut opening = targeting_settings
-        .sparse_until
-        .filter(|_| aiming && !oracle_map_for_policy)
-        .map(|end| opening::Opening::start(end, targeting_settings.sparse_timings));
+        .sparse_policy
+        .filter(|policy| {
+            aiming && !oracle_map_for_policy && *policy != crate::strategy::SparsePolicy::Ordinary
+        })
+        .map(|policy| opening::Opening::start(policy, targeting_settings.sparse_timings));
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let mut target_wake = None;
     let mut aim = if aiming {

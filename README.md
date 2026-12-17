@@ -29,7 +29,15 @@ map to simulate shots and choose when to fire. [Walk through one decision](docs/
 ## How well it works
 
 The default single client uses a [sparse opening fit](docs/how-it-works.md#use-the-map-while-it-is-still-incomplete)
-while the ordinary estimator learns in parallel. In the release trial
+while the ordinary estimator learns in parallel. With one ordinary estimator
+worker, the bot now [keeps refining sparse maps](docs/whole.md). Release
+trials of the two policies on `1e9e768` plus the refinement changes gave
+a median +2.25 kills/min on eight paired layouts at two CPUs. At ten CPUs
+the same change lost a median 6.75 kills/min across 16 layouts, including
+the first eight. The bot retains the 96-path handoff with multiple
+estimator workers. Intermediate worker counts remain untested live.
+
+In the earlier opening trial
 (`16418fd` policy versus ordinary estimation), the paired median gain
 was 4.5 kills in the first 15 seconds across 12 fresh layouts at rate 4
 with two logical CPUs. Full-game results were less certain. The

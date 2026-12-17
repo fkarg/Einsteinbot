@@ -7,6 +7,10 @@ consistent effects. In particular it lost two hits on the ten-CPU
 replays. Keep correction on the ordinary map. There is no clear case
 for adding it to every sparse fit.
 
+The replay below used heuristic shot ranking on both maps. See the
+[full-game replay](whole.md) for ordinary aiming with the recorded
+noise model and contacts restored.
+
 ## Observed
 
 The [readiness study](native-readiness.md) restored the recorded

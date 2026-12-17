@@ -1,8 +1,11 @@
-//! Single-client opening. A worker consumes the newest pending prefix.
+//! Single-client sparse estimation. A worker consumes the newest pending prefix.
 //! Ordinary estimation continues independently and is always the fallback.
 use crate::{
-    estimator::sparse, map::PlanetMap, protocol::ServerEvent, simulation::ShotObservation,
-    strategy::MapBelief,
+    estimator::{ResidualGate, sparse},
+    map::PlanetMap,
+    protocol::ServerEvent,
+    simulation::ShotObservation,
+    strategy::{MapBelief, SparsePolicy},
 };
 use std::{sync::mpsc, time::Instant};
 
@@ -24,32 +27,63 @@ pub(super) struct Opening {
     requests: mpsc::Sender<Request>,
     results: mpsc::Receiver<ResultMap>,
     current: Option<MapBelief>,
-    end: usize,
+    policy: SparsePolicy,
+    sent: usize,
+}
+
+pub(super) fn live_policy(workers: usize) -> SparsePolicy {
+    if workers == 1 {
+        SparsePolicy::Refined
+    } else {
+        SparsePolicy::Until(96)
+    }
+}
+
+fn checkpoint(n: usize) -> bool {
+    matches!(n, 5 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96) || (n >= 128 && n.is_multiple_of(64))
 }
 
 impl Opening {
-    pub fn start(end: usize, timings: bool) -> Self {
+    fn finished(&self) -> bool {
+        matches!(self.policy, SparsePolicy::Until(end) if self.seen.len() >= end)
+    }
+
+    pub fn start(policy: SparsePolicy, timings: bool) -> Self {
         let (requests, rx) = mpsc::channel::<Request>();
         let (tx, results) = mpsc::channel();
         std::thread::spawn(move || {
-            while let Ok(mut job) = rx.recv() {
-                for newer in rx.try_iter() {
-                    job = newer;
+            let mut paths = Vec::new();
+            let mut epoch = 0;
+            let mode = if matches!(policy, SparsePolicy::Until(_)) {
+                sparse::Mode::Full
+            } else {
+                sparse::Mode::Refined
+            };
+            while let Ok(first) = rx.recv() {
+                // Each batch contains only new paths. Coalesce fits, never evidence.
+                let mut received = first.received;
+                for batch in std::iter::once(first).chain(rx.try_iter()) {
+                    if epoch != batch.epoch {
+                        paths.clear();
+                        epoch = batch.epoch;
+                    }
+                    paths.extend(batch.paths);
+                    received = batch.received;
                 }
-                let n = job.paths.len();
+                let n = paths.len();
                 let start = Instant::now();
-                let planets = sparse::fit(&job.paths, sparse::Mode::Full);
+                let planets = sparse::fit(&paths, mode);
                 if timings {
                     eprintln!(
                         "SPARSE {n} {} {}",
                         start.elapsed().as_micros(),
-                        job.received.elapsed().as_micros()
+                        received.elapsed().as_micros()
                     );
                 }
                 if !planets.is_empty()
                     && tx
                         .send(ResultMap {
-                            epoch: job.epoch,
+                            epoch,
                             n,
                             map: PlanetMap { planets },
                         })
@@ -65,18 +99,20 @@ impl Opening {
             requests,
             results,
             current: None,
-            end,
+            policy,
+            sent: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.epoch += 1;
         self.seen.clear();
+        self.sent = 0;
         self.current = None;
     }
 
     pub fn observe(&mut self, event: &ServerEvent, received: Instant) {
-        if self.seen.len() >= self.end {
+        if self.finished() {
             return;
         }
         if let Ok(shot) = ShotObservation::try_from(event)
@@ -84,18 +120,19 @@ impl Opening {
         {
             self.seen.push(shot);
             let n = self.seen.len();
-            if n < self.end && [5, 8, 12, 16, 24, 32, 44, 60, 96, 128].contains(&n) {
+            if !self.finished() && checkpoint(n) {
                 let _ = self.requests.send(Request {
                     epoch: self.epoch,
-                    paths: self.seen.clone(),
+                    paths: self.seen[self.sent..].to_vec(),
                     received,
                 });
+                self.sent = n;
             }
         }
     }
 
     pub fn poll(&mut self) -> bool {
-        if self.seen.len() >= self.end {
+        if self.finished() {
             return self.current.take().is_some();
         }
         let mut changed = false;
@@ -123,6 +160,19 @@ impl Opening {
         pending: usize,
         ordinary: Option<&MapBelief>,
     ) -> Option<&MapBelief> {
+        // A low residual is evidence for this publication only. Reconsider
+        // when new observations expose errors in the ordinary map.
+        if self.policy == SparsePolicy::Refined
+            && self.seen.len() >= 96
+            && ordinary.is_some_and(|b| {
+                matches!(
+                    b.residual_correction_unavailable_reason,
+                    Some(ResidualGate::ScaleBelowThreshold)
+                )
+            })
+        {
+            return None;
+        }
         if gate_from.is_some_and(|start| self.seen.len() >= start)
             && pending < 3
             && ordinary.is_some_and(|b| b.unmatched_contacts == 0)
@@ -133,7 +183,7 @@ impl Opening {
     }
 
     fn belief(&self) -> Option<&MapBelief> {
-        self.current.as_ref().filter(|_| self.seen.len() < self.end)
+        self.current.as_ref().filter(|_| !self.finished())
     }
 }
 
@@ -142,16 +192,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_client_uses_sparse_until_96() {
-        let settings = crate::strategy::TargetingSettings::default();
-        assert_eq!(settings.sparse_until, Some(96));
+    fn serial_estimation_keeps_refining_and_parallel_estimation_hands_off() {
         let parsed: crate::strategy::TargetingSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed.sparse_until, Some(96));
+        assert_eq!(parsed.sparse_policy, None);
+        for cores in [1, 2, 3, 4, 10] {
+            let (_, workers) = crate::strategy::live_compute_workers(cores, 1, true);
+            assert_eq!(
+                live_policy(workers),
+                if cores <= 3 {
+                    SparsePolicy::Refined
+                } else {
+                    SparsePolicy::Until(96)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn late_fits_continue_at_regular_intervals() {
+        let checkpoints: Vec<_> = (96..=321).filter(|&n| checkpoint(n)).collect();
+        assert_eq!(checkpoints, [96, 128, 192, 256, 320]);
+    }
+
+    #[test]
+    fn checkpoints_send_only_new_evidence_and_restart_on_reset() {
+        let (requests, rx) = mpsc::channel();
+        let mut worker = Opening {
+            requests,
+            ..Opening::start(SparsePolicy::Refined, false)
+        };
+        for epoch in 0..2 {
+            for i in 0..8 {
+                let event = ServerEvent::ShotFin {
+                    player_id: 1,
+                    angle: f64::from(i),
+                    velocity: 4.,
+                    points: vec![],
+                };
+                worker.observe(&event, Instant::now());
+                worker.observe(&event, Instant::now());
+            }
+            let batches: Vec<_> = rx.try_iter().map(|r| (r.epoch, r.paths.len())).collect();
+            assert_eq!(batches, [(epoch, 5), (epoch, 3)]);
+            worker.reset();
+        }
+    }
+
+    #[test]
+    fn a_quiet_ordinary_map_is_preferred_only_while_the_evidence_supports_it() {
+        let mut worker = Opening::start(SparsePolicy::Refined, false);
+        let mut ordinary = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        worker.current = Some(ordinary.clone());
+        ordinary.residual_correction_unavailable_reason = Some(ResidualGate::ScaleBelowThreshold);
+        let shot = ShotObservation {
+            player_id: 1,
+            velocity: 5.,
+            angle_degrees: 0.,
+            points: vec![],
+        };
+        worker.seen = vec![shot.clone(); 95];
+        assert!(worker.select(None, 0, Some(&ordinary)).is_some());
+        worker.seen.push(shot);
+        assert!(worker.select(None, 0, Some(&ordinary)).is_none());
+        assert!(worker.select(None, 0, None).is_some());
+        ordinary.residual_correction_unavailable_reason =
+            Some(ResidualGate::MagnitudeBelowThreshold);
+        assert!(worker.select(None, 0, Some(&ordinary)).is_some());
     }
 
     #[test]
     fn only_distinct_finishes_advance_the_cutoff() {
-        let mut worker = Opening::start(60, false);
+        let mut worker = Opening::start(SparsePolicy::Until(60), false);
         let event = |id| ServerEvent::ShotFin {
             player_id: 1,
             angle: f64::from(id),
@@ -172,7 +283,7 @@ mod tests {
 
     #[test]
     fn overlap_uses_ordinary_when_it_has_caught_up_and_explains_contacts() {
-        let mut worker = Opening::start(192, false);
+        let mut worker = Opening::start(SparsePolicy::Until(192), false);
         let mut ordinary = MapBelief::new(PlanetMap { planets: vec![] }, None);
         worker.current = Some(ordinary.clone());
         let event = ServerEvent::ShotFin {
@@ -197,7 +308,7 @@ mod tests {
         let (tx, results) = mpsc::channel();
         let mut worker = Opening {
             results,
-            ..Opening::start(60, false)
+            ..Opening::start(SparsePolicy::Until(60), false)
         };
         tx.send(ResultMap {
             epoch: 0,
@@ -217,7 +328,7 @@ mod tests {
         let (tx, results) = mpsc::channel();
         let mut worker = Opening {
             results,
-            ..Opening::start(60, false)
+            ..Opening::start(SparsePolicy::Until(60), false)
         };
         worker.reset();
         tx.send(ResultMap {

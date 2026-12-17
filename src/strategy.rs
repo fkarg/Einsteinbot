@@ -797,6 +797,16 @@ pub enum ReaimSearch {
     Bracket,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SparsePolicy {
+    Ordinary,
+    Refined,
+    /// Devtool comparison without the low-residual handoff.
+    AlwaysRefined,
+    /// Stop the original unrefined opening at this path count.
+    Until(usize),
+}
+
 /// Loadable from JSON (`devtool eval --config`): missing keys take the defaults, unknown keys are
 /// errors.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -849,9 +859,9 @@ pub struct TargetingSettings {
     /// Devtool only. Wait on a predicted hit with a high summed fog risk.
     #[serde(skip)]
     pub experiment_fog_wait: bool,
-    /// Use sparse fits until this many distinct paths arrive.
+    /// None selects the live policy from the allocated estimator workers.
     #[serde(skip)]
-    pub sparse_until: Option<usize>,
+    pub sparse_policy: Option<SparsePolicy>,
     /// Devtool only. Require ordinary backlog or unresolved contacts from this path.
     #[serde(skip)]
     pub sparse_gate_from: Option<usize>,
@@ -889,7 +899,7 @@ impl Default for TargetingSettings {
             experiment_best: false,
             experiment_widen: false,
             experiment_fog_wait: false,
-            sparse_until: Some(96),
+            sparse_policy: None,
             sparse_gate_from: None,
             sparse_timings: false,
             sparse_screen: false,
