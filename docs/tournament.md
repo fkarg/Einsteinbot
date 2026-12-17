@@ -4,8 +4,9 @@ For new seeded local matches, use the tournament runner and scorer in the
 sibling checkout at `../NeumannWars/scripts/tournament/README.md`. It runs
 the Rust arena headlessly, withholds planets and starts after all entrants
 have negotiated. It can also score the earlier C referee league logs in a
-separate report. Keep using the tooling below for the historical campaigns,
-Einsteinbot ablations and experiments that depend on the C referee's settings.
+separate report. The C referee campaigns now live under
+`../NeumannWars/scripts/tournament/legacy/`. Einsteinbot keeps its own build,
+capture and estimator analysis scripts under `scripts/harness/`.
 
 The [December 9 tournament protocol](#9-history-and-strength-tournament-protocol) covers the Git history ladder, flex modes, passive targets, and compute limits. The protocol describes the planned strength comparison.
 
@@ -166,7 +167,7 @@ itself may use loopback only to read stdout; it sends no commands.
 
 ## 6. Harness (P27): how to run
 
-Everything lives under `scripts/tournament/`; the run host is jolly (32 cores, NixOS), root
+The historical runner lives under `../NeumannWars/scripts/tournament/legacy/`. The run host is jolly (32 cores, NixOS), root
 `~/nw-tournament` (persistent; override with `NW_TOURNAMENT_ROOT`).
 
 | Piece | What it does |
@@ -175,7 +176,7 @@ Everything lives under `scripts/tournament/`; the run host is jolly (32 cores, N
 | `bindshim.c` | `LD_PRELOAD` shim: binds each bot's outgoing socket to `NW_BIND_ADDR`. The server exempts only the exact strings `127.0.0.1`, `::ffff:127.0.0.1` and `::1` (**observed**, `network.c`), so bots on `127.0.S.K` are remote: rate limit (and disconnect when exceeded), no admin commands, one connection per address, the 5-minute idle drop. The referee log shows `local=0` for every bot (**observed**). No root or containers needed; works for Rust, Node, Python and Perl. |
 | `setup.sh` | Builds the server, the shim and the Einsteinbot release binary; clones newton-bot and appleBot (uv venv with numpy/numba/scipy), writes port-and-name copies of the upstream example bot. |
 | `run.py` | Orchestrator. `--servers N` parallel server instances (one Xvfb each), `--blocks B` server runs of `--rounds R` rounds, lobby shuffled per block (connection order = slot), heavy bots pinned to `--cores-heavy` cores each (`taskset`; Einsteinbot and newton-bot size their thread pools from the affinity mask). Writes `OUT/<league>-bNN/` with `server.log`, bot logs, Einsteinbot captures and `block.json` (settings, seed, lobby, addresses, cores, revisions, missing joins). |
-| `score.py` | Per-round rows from the referee log (slot to entry by join address; presence by connection interval), self-check of the server's end-of-round scores against the summed kill lines, sanity table, Plackett-Luce (choix ILSR, alpha 0.05), paired per-round effects in points/min against `--reference` (default `E-full`), rounds needed per interval width, kill matrix, `ratings.png`. `--resample block` bootstraps whole blocks (use it once there are 10 or more blocks). |
+| `score.py` | Per-round rows from the referee log (slot to entry by join address; presence by connection interval), self-check of the server's end-of-round scores against the summed kill lines, sanity table, Plackett-Luce (choix ILSR, alpha 0.05), paired per-round effects in points/min against `--reference` (use `E-full` for the pilot), rounds needed per interval width, kill matrix, `ratings.png`. `--resample block` bootstraps whole blocks (use it once there are 10 or more blocks). |
 | `reconstruct.py` | Applies the capture-side kill rule (a reposition right after a shot ended within 12 units of the old position) to an Einsteinbot capture and compares per-round (killer, victim) counts with the referee. |
 
 **Server settings** (all leagues, passed as arguments and recorded): `rate 3` (the user asked
@@ -203,15 +204,15 @@ parse the planets message: in the oracle league it stops sending and the server 
 # once, and after changing the bot or the fork (the fork is copied in, not pulled):
 rsync -a --exclude target --exclude .git ./ jolly:nw-tournament/einsteinbot-src/   # from the worktree
 rsync -a ../NewtonWars-fork/ jolly:nw-tournament/NewtonWars-fork/
-rsync -a scripts/tournament/ jolly:nw-tournament/scripts/
-ssh jolly "cd ~/nw-tournament && EINSTEINBOT_REV=$(git rev-parse HEAD) bash scripts/setup.sh"
+rsync -a ../NeumannWars/scripts/tournament/ jolly:nw-tournament/tournament/
+ssh jolly "cd ~/nw-tournament && EINSTEINBOT_REV=$(git rev-parse HEAD) bash tournament/legacy/setup.sh"
 # a run (main: 6 heavy bots x 2 cores = 12 cores per server; oracle: 6 cores):
-python3 scripts/run.py --league main --servers 2 --blocks 8 --rounds 5 --out runs/NAME
-python3 scripts/run.py --league oracle --servers 1 --blocks 2 --rounds 5 --out runs/NAME \
+python3 tournament/legacy/run.py --league main --servers 2 --blocks 8 --rounds 5 --out runs/NAME
+python3 tournament/legacy/run.py --league oracle --servers 1 --blocks 2 --rounds 5 --out runs/NAME \
   --cpu-offset 24 --base-port 3610 --display-base 110 --http-base 8700
-uv run --with numpy --with scipy --with choix --with matplotlib python scripts/score.py runs/NAME
-uv run ... python scripts/score.py runs/NAME --league oracle --reference E-oracle
-python3 scripts/reconstruct.py runs/NAME/main-b00
+uv run --with numpy --with scipy --with choix --with matplotlib python tournament/score.py runs/NAME --reference E-full
+uv run --with numpy --with scipy --with choix --with matplotlib python tournament/score.py runs/NAME --league oracle --reference E-oracle
+python3 tournament/legacy/reconstruct.py runs/NAME/main-b00
 ```
 
 A block takes about `startpause + R x (roundtime + boardtime)` plus about 25 s to stop: 27.5
@@ -367,7 +368,9 @@ The execution order is format and duration pilot, coarse history ladder, targete
 
 ### Running the format pilot
 
-Use [`history_plan.py`](../scripts/tournament/history_plan.py) to freeze 12 layout seeds and both seat orientations. The 104 scheduled games include 72 four-active games across the three passive counts, 24 standalone duels with two passives and eight standalone duels without passives. Each scored game runs 300 seconds with hidden planets at regeneration rate 3. The four-game smoke uses its own seed and runs 75 scored seconds per game.
+The commands below refer to the original deployments on Jolly. For new deployments, copy the full legacy folder so `history_run.py` has `lanes.py` alongside it.
+
+Use `../NeumannWars/scripts/tournament/legacy/history_plan.py` to freeze 12 layout seeds and both seat orientations. The 104 scheduled games include 72 four-active games across the three passive counts, 24 standalone duels with two passives and eight standalone duels without passives. Each scored game runs 300 seconds with hidden planets at regeneration rate 3. The four-game smoke uses its own seed and runs 75 scored seconds per game.
 
 The reference uses one process per active seat and one physical CPU per active process. Each connection has its own source address and is charged by the normal referee limiter. Einsteinbot's `--clients 2` shares a belief, process CPU allocation and source address under the current shim and uses different targeting angle grids on the two sessions. A shared-estimator comparison would need its own network setup and manifest.
 
