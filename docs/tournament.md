@@ -1,5 +1,12 @@
 # Bot tournament: opponents, rating and plan
 
+For new seeded local matches, use the tournament runner and scorer in the
+sibling checkout at `../NeumannWars/scripts/tournament/README.md`. It runs
+the Rust arena headlessly, withholds planets and starts after all entrants
+have negotiated. It can also score the earlier C referee league logs in a
+separate report. Keep using the tooling below for the historical campaigns,
+Einsteinbot ablations and experiments that depend on the C referee's settings.
+
 The [December 9 tournament protocol](#9-history-and-strength-tournament-protocol) covers the Git history ladder, flex modes, passive targets, and compute limits. The protocol describes the planned strength comparison.
 
 The November 28 pilot and its pause are historical. See [harness usage](#6-harness-p27-how-to-run) for that pilot's runner and [the December 9 protocol](#9-history-and-strength-tournament-protocol) for the later match formats and comparison rules.
