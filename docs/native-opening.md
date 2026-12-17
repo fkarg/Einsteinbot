@@ -9,6 +9,12 @@ CPU budgets. The [Caeli replay](native-pressure.md) controls observation
 timing, and the [handoff replay](native-readiness.md) tests whether the
 ordinary map was ready at the decision itself.
 
+**Follow-up.** The [live switchover trials](switchover.md) compare
+the new default at `93769ae` with switching according to ordinary
+estimator pressure. They also cover mixing fields and commands,
+residual correction, and the other research directions. The original
+experiments below predate default activation.
+
 ## Run it
 
 Build with `cargo build --release --bin devtool`. For one targeting

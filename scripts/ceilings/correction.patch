@@ -1,0 +1,55 @@
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -211,6 +211,24 @@
+             .all(|p| world.events[p[0]].ts <= world.events[p[1]].ts
+                 && world.events[p[0]].seq < world.events[p[1]].seq)
+     );
++    let variants = fits
++        .iter()
++        .map(|(n, b)| {
++            let mut corrected = b.clone();
++            corrected.residual_correction =
++                einsteinbot::estimator::residual_correction(&b.map, &obs[..*n], None)
++                    .1
++                    .ok();
++            let mut polish = b.clone();
++            polish.map.planets = sparse::polish(&obs[..*n], b.map.planets.clone(), 1200);
++            let mut both = polish.clone();
++            both.residual_correction =
++                einsteinbot::estimator::residual_correction(&polish.map, &obs[..*n], None)
++                    .1
++                    .ok();
++            (*n, (corrected, polish, both))
++        })
++        .collect::<std::collections::BTreeMap<_, _>>();
+     for d in &world.decisions {
+         let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
+             continue;
+@@ -254,7 +272,17 @@
+             matches!(path.termination, einsteinbot::simulation::Termination::PlayerCollision(id) if id != own)
+         });
+         row["logged"] = json!({"cmd":recorded,"hit":hit,"paid":recorded.is_some()});
+-        let mut choices = vec![("ordinary", &ordinary), ("sparse", alt)];
++        let mut raw = ordinary.clone();
++        raw.residual_correction = None;
++        let (corrected, polish, both) = &variants[n];
++        let mut choices = vec![
++            ("ordinary", &ordinary),
++            ("sparse", alt),
++            ("raw", &raw),
++            ("corrected", corrected),
++            ("polish", polish),
++            ("both", both),
++        ];
+         if *n > 60 {
+             choices.push(("frozen", &fits.iter().find(|f| f.0 == 60).unwrap().1));
+         }
+@@ -277,7 +305,7 @@
+                         .flatten()
+                 })
+                 .collect();
+-            row[label] = json!({"cmd":xy,"hit":o.hit,"paid":o.fired,"errors":errors});
++            row[label] = json!({"enabled":belief.residual_correction.is_some(),"cmd":xy,"hit":o.hit,"paid":o.fired,"errors":errors});
+         }
+         println!("{row}");
+     }
