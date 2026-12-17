@@ -2,7 +2,7 @@
 
 **Energy matters, but long-range planning has little room once the
 bot can identify a cheap shot that will land.** On the ordinary fitted
-map searches, perfect planning beat that greedy rule on eight of 26
+map searches, perfect planning beat that greedy rule on 12 of 26
 layouts. The median gain was zero. I would first investigate how to
 find and recognize more of those shots within the launch deadline.
 

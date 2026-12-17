@@ -1,0 +1,162 @@
+--- a/src/estimator/mod.rs
++++ b/src/estimator/mod.rs
+@@ -1396,3 +1396,16 @@
+
+ #[cfg(test)]
+ mod diagnose;
++
++pub fn export_gp(
++    map: &PlanetMap,
++    observations: &[ShotObservation],
++    c: &ResidualCorrection,
++) -> serde_json::Value {
++    let shots: Vec<Shot> = observations
++        .iter()
++        .map(|o| Shot::new(o.clone(), None, WorldParameters::default()))
++        .collect();
++    let noise = Noise::new(c.model.into(), &map.planets, &shots, c.model.total_planets);
++    residual::export(&map.planets, &shots, &noise, c)
++}
+--- a/src/estimator/residual.rs
++++ b/src/estimator/residual.rs
+@@ -1060,3 +1060,20 @@
+         assert!(json["residual_model"].is_null());
+     }
+ }
++
++pub(super) fn export(
++    planets: &[Planet],
++    shots: &[Shot],
++    noise: &Noise,
++    c: &ResidualCorrection,
++) -> serde_json::Value {
++    let rows = observed_rows(planets, shots, noise, 1, false);
++    serde_json::json!({"origin":c.origin,"nx":c.nx,"ny":c.ny,"cell":c.cell,"values":c.values.as_ref(),"length":c.length,"rows":rows.iter().map(|r|[r.center[0],r.center[1],r.mean[0],r.mean[1]]).collect::<Vec<_>>()})
++}
++impl ResidualCorrection {
++    pub fn replace_values(&mut self, values: Vec<[f64; 2]>) {
++        assert_eq!(values.len(), self.values.len());
++        self.values = values.into();
++        self.short_range = None;
++    }
++}
+--- a/src/estimator/work.rs
++++ b/src/estimator/work.rs
+@@ -268,7 +268,7 @@
+     if TEST_THREADS.load(Ordering::Relaxed) > 0 {
+         return TEST_THREADS.load(Ordering::Relaxed);
+     }
+-    std::thread::available_parallelism().map_or(1, usize::from)
++    1
+ }
+
+ /// `f` over `items` on up to `workers` threads (none are spawned for one), results in item order.
+--- a/src/bin/devtool/eval.rs
++++ b/src/bin/devtool/eval.rs
+@@ -356,6 +356,29 @@
+             row["search_limit"] = json!(belief.and_then(|b| b.search_limit));
+             row["count_limit_detected_at"] =
+                 json!(belief.and_then(|b| b.count_limit.as_ref()?.detected_at_path));
++
++            // Export the same settled path smoother for both spatial interpolants.
++            if std::env::var("GP_READ").is_err() {
++                let b = record.belief(&observed);
++                let mut gp = if let Some(c) = b.residual_correction.as_ref() {
++                    einsteinbot::estimator::export_gp(&b.map, &observed, c)
++                } else {
++                    json!({})
++                };
++                gp["planets"] = json!(record.planets);
++                gp["cells"] = json!(
++                    observed
++                        .iter()
++                        .flat_map(|o| einsteinbot::coverage::path_cells(
++                            &o.points[..o.points.len() - 1]
++                        ))
++                        .collect::<std::collections::BTreeSet<_>>()
++                );
++                gp["width"] = json!(world_params.battlefield_width);
++                gp["height"] = json!(world_params.battlefield_height);
++                gp["truth"] = json!(world.truth);
++                std::fs::write(format!("{n}.json"), serde_json::to_string(&gp).unwrap()).unwrap();
++            }
+             out.checkpoints.push(row);
+         }
+         out.after_path.push(record);
+@@ -495,6 +518,76 @@
+             out["estimator"]["contacts"] = contact_metrics(world, r, r.first_unprocessed_seq);
+         }
+     }
++
++    // One arm per correction on the same recorded decisions and prefix.
++    if std::env::var("GP_READ").is_ok() {
++        assert_eq!(args.world, "capture:2");
++        use einsteinbot::strategy::{BotState, TargetingSettings};
++        let r = replay.as_ref().unwrap();
++        let db = world::open(&args.db).unwrap();
++        let truth = PlanetMap {
++            planets: world.truth.clone(),
++        };
++        let paths = world.paths();
++        let mut results = vec![];
++        let policy = TargetingPolicy::new(TargetingSettings {
++            angle_step_degrees: 8,
++            ..Default::default()
++        });
++        for d in &world.decisions {
++            let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++                continue;
++            };
++            // Exclude ambiguous same-millisecond arrivals.
++            let n = paths.partition_point(|(i, _)| {
++                world.events[*i].ts < clock && world.events[*i].seq < d.seq
++            });
++            if n > args.paths {
++                continue;
++            }
++            let Some(cp) = args.checkpoints.iter().filter(|&&c| c <= n).copied().max() else {
++                continue;
++            };
++            let data = einsteinbot::event_store::read_target_decision(&db, 2, d.seq).unwrap();
++            let Ok(mut state) = BotState::from_diagnostic_snapshot(&data["bot_state"]) else {
++                continue;
++            };
++            let Some(_) = state
++                .own_id()
++                .filter(|id| state.player_positions().contains_key(id))
++            else {
++                continue;
++            };
++            let hist = paths[..cp]
++                .iter()
++                .map(|(_, obs)| obs.clone())
++                .collect::<Vec<_>>();
++            let mut b = r.after_path[cp - 1].belief(&hist);
++            b.paths_fitted = Some(cp);
++            let mut ans = json!({"at":n,"cp":cp,"seq":d.seq});
++            for variant in ["base", "gp", "ind", "raw"] {
++                let mut bv = b.clone();
++                if variant == "raw" {
++                    bv.residual_correction = None;
++                }
++                if variant != "base"
++                    && let Some(c) = &mut bv.residual_correction
++                {
++                    c.replace_values(
++                        serde_json::from_slice(&std::fs::read(format!("{cp}.{variant}")).unwrap())
++                            .unwrap(),
++                    );
++                }
++                state.set_map_belief(Some(bv));
++                let cmd = policy.choose(&state, data["energy"].as_f64().unwrap());
++                let speed = cmd.as_ref().map_or(0, |c| c.velocity);
++                let scored = targeting::fly_choice(&truth, &state, cmd);
++                ans[variant] = json!([scored.hit, speed]);
++            }
++            results.push(ans);
++        }
++        out["choices"] = json!(results);
++    }
+     if !wants_targeting {
+         return out;
+     }

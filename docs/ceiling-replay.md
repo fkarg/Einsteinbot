@@ -81,7 +81,11 @@ credible improvement must retain them through selection and launch.
 ### Are we choosing shots that are too slow?
 
 At 8° with measured delays, we restricted replacements to requests that
-already chose a command. A replacement must be affordable at dispatch.
+already chose a command. Here the spending cap is the recorded search budget, which can include
+60 ticks of projected regeneration. It can exceed the current balance.
+The scheduler separately checks cumulative spending against income.
+See the [server replay](evidence-branching.md) for what happens to actual
+launch times.
 The scheduler can still skip any launch, including a bad replacement.
 These are separate comparisons against having only the selected command.
 
