@@ -846,6 +846,9 @@ pub struct TargetingSettings {
     /// Devtool only. Screen every nonempty map and retry long hits at one degree.
     #[serde(skip)]
     pub experiment_widen: bool,
+    /// Devtool only. Wait on a predicted hit with a high summed fog risk.
+    #[serde(skip)]
+    pub experiment_fog_wait: bool,
     #[serde(skip)]
     pub reaim_search: ReaimSearch,
     /// Disable the live budget fallback for devtool comparisons.
@@ -875,6 +878,7 @@ impl Default for TargetingSettings {
             experiment_short_angles: false,
             experiment_best: false,
             experiment_widen: false,
+            experiment_fog_wait: false,
             reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,
             flex: FlexRules::default(),
@@ -1924,6 +1928,19 @@ impl TargetingPolicy {
             })
         };
         let finish_hit = |mut decision: Decision, hit: ShotChoice| {
+            if self.settings.experiment_fog_wait
+                && let Some(fog) = state.map_belief.as_ref().and_then(|b| b.fog.as_ref())
+                && let Some(path) = simulate(hit.velocity, hit.angle_degrees)
+            {
+                let risk: f64 = path
+                    .points
+                    .iter()
+                    .map(|p| fog.risk_at(Vec2::new(p.x.into(), p.y.into())))
+                    .sum();
+                if risk >= 8. {
+                    return decision.waiting(WaitReason::NoCandidate);
+                }
+            }
             if budget.is_none() && !self.settings.experiment_short_angles {
                 return decision.firing(hit);
             }
@@ -2548,6 +2565,29 @@ mod tests {
             );
         }
         state
+    }
+
+    #[test]
+    fn fog_experiment_waits_on_exposed_hits_but_allows_short_ones() {
+        use crate::estimator::{FogModel, unseen_fog};
+        let trial = TargetingPolicy::new(TargetingSettings {
+            experiment_fog_wait: true,
+            ..Default::default()
+        });
+        let mut b = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        b.set_fog(unseen_fog(&[], &[], FogModel::DEFAULT), 0);
+        for (distance, expected) in [(50., true), (1200., false)] {
+            let mut state = straight_line_state(&[(2, 0., distance)]);
+            assert!(trial.choose(&state, 10.).is_some());
+            state.set_map_belief(Some(b.clone()));
+            assert!(
+                TargetingPolicy::default()
+                    .choose(&state, 10.)
+                    .unwrap()
+                    .predicted_hit
+            );
+            assert_eq!(trial.choose(&state, 10.).is_some(), expected);
+        }
     }
 
     #[test]

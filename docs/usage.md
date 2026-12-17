@@ -425,6 +425,12 @@ checking up to 32 shortlisted controls together. The second pass may
 choose to wait. It does not use earlier maps or disclosed planets.
 See [route experiments](experiment-guide.md#route-reliability-and-wider-search).
 
+`devtool play-fog-wait [client options]` uses the ordinary targeting
+search and waits when the chosen hit's modeled route has a fog risk
+sum of at least eight. It checks the centered launch before any angle
+shortening for the command budget. Missing fog leaves the choice alone.
+This arm does not widen search.
+
 The alternatives script scores a frozen first choice and its backups on explored gravity and up to 64 subsequent paths. Use disclosed captures with at least 64 additional paths for complete horizons. The stall screen reports the first plateau and the first infeasible map per capture, bot and epoch. See [measurements and limitations](experiment-guide.md#stalls-and-the-overlap-barrier).
 
 ## Paired games on jolly

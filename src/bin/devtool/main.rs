@@ -30,6 +30,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   play-full-angles  run the live client with the byte-budget angle fallback disabled
   play-best        forecast BEST at impact on learned 60 Hz harness rounds
   play-wide        retry long predicted hits with a finer angular search
+  play-fog-wait    wait on predicted hits with high cumulative fog exposure
   play-reaim bearing|bracket  try short direct hits on roster-triggered aims
   play-wave        start a progressive 144-tick wave on respawn in a paired game
                    [--direct-grid | --fmm-library PATH] uses a grid after the first checkpoint
@@ -54,8 +55,11 @@ fn main() {
         Some("play-short-angles") => play_angle_experiment(args, true),
         Some("play-full-angles") => play_angle_experiment(args, false),
         Some("play-reaim") => play_reaim(args),
-        Some("play-best") => play_best(args),
-        Some("play-wide") => play_wide(args),
+        Some("play-best") => play_targeting(args, |settings| settings.experiment_best = true),
+        Some("play-wide") => play_targeting(args, |settings| settings.experiment_widen = true),
+        Some("play-fog-wait") => {
+            play_targeting(args, |settings| settings.experiment_fog_wait = true)
+        }
         Some("eval") => eval::parse(args).and_then(|a| a.map_or(Ok(()), eval::run)),
         Some("degrade") => degrade::run(args),
         Some("flex-replay") => flex::run(args),
@@ -78,19 +82,14 @@ fn main() {
     }
 }
 
-fn play_wide(args: impl Iterator<Item = String>) -> Result<(), String> {
+fn play_targeting(
+    args: impl Iterator<Item = String>,
+    configure: impl FnOnce(&mut einsteinbot::strategy::TargetingSettings),
+) -> Result<(), String> {
     let Some(mut config) = einsteinbot::config::load_args(args)? else {
         return Ok(());
     };
-    config.targeting_settings.experiment_widen = true;
-    einsteinbot::client::run(&config).map_err(|error| error.to_string())
-}
-
-fn play_best(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let Some(mut config) = einsteinbot::config::load_args(args)? else {
-        return Ok(());
-    };
-    config.targeting_settings.experiment_best = true;
+    configure(&mut config.targeting_settings);
     einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }
 

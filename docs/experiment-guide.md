@@ -1375,6 +1375,47 @@ there fell from 12.44 to 11.38 paths. Most live decisions came after
 This is a plausible contributor to the reversal. Keep the current
 search and avoid a blanket switch to wider initial screening.
 
+**Waiting on high fog exposure.** Of the 91 Jolly launches with a
+risk sum of at least eight, just five misses could be recovered with
+hindsight even using all five menus at no extra energy and at most
+20 extra ticks. On Caeli that number was zero of 35 misses. Waiting
+on all flagged hits would have withheld a median 14.5 energy per
+Jolly layout in replay. That calculation ignores the value of the
+observations and the bot's next decision.
+
+We tested that rule alone on seeds 519401–08 with the same live
+opponents, timing and server settings as the widening pilot. The
+temporary build logged 42 vetoes, including repeat decisions. The
+first trial gained 7.5, −13.5, 21, −18, 37.5, −7.5, 12 and −6
+kills/min. The paired median was +.75 and the mean +4.13.
+All four first pairs in concurrent batches improved and all four
+second pairs lost. To check for a CPU assignment effect we repeated
+the layouts and seats with CPU groups 0–15 and 16–31 exchanged.
+
+The repeat gave −1.5, −6, −7.5, +7.5, +1.5, −13.5, +1.5 and +18
+kills/min. The split by CPU group did not reproduce. Neither run
+showed a consistent winner. The median paired change was zero in
+the repeat, as was its mean.
+
+| Median kills/min | Control | Wait | Median paired change |
+| --- | ---: | ---: | ---: |
+| All 16 games per arm | 36.00 | 38.25 | 0 |
+| Eight layouts after averaging repeats | 37.50 | 34.50 | +4.50 |
+
+With one vote per layout, waiting won five and lost three. The paired
+mean was +2.06, SD 10.11. The median paired change had a 95% bootstrap
+interval of −3.38 to +6.38 resampling the four concurrent batches.
+Dropping the last batch changed that median to −1.13. The two arms
+can have different middle layouts, which is why subtracting their
+medians can even give a different sign. The data are too sparse to
+call a reliable median gain.
+
+In the first 15 seconds the paired median change in launch energy
+was −28 in the first run and +1 in the repeat. Over the whole round
+it was +12 and +14 respectively. Energy withheld in frozen replay
+does not translate directly into lower spending in games. The
+comparison is available as `devtool play-fog-wait`.
+
 ### Discovery follow-ups with one joint fit
 
 The following release experiments use explored gravity RMSE divided by
