@@ -7,8 +7,10 @@ use crate::{
 };
 use einsteinbot::event_store::read_target_decision;
 use einsteinbot::map::{PlanetMap, Vec2};
+use einsteinbot::protocol::Point;
 use einsteinbot::simulation::{
-    ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
+    PredictedTrajectory, ShotObservation, Termination, WorldParameters,
+    simulate_corrected_targeting_shot,
 };
 use einsteinbot::strategy::{BotState, MapBelief, TargetingPolicy, TargetingSettings};
 use serde_json::{Value, json};
@@ -60,6 +62,53 @@ fn snapshot(pubs: &[Publication], deadline: f64, lag: usize) -> Option<&Publicat
         .iter()
         .rev()
         .find(|(_, b)| b.paths_fitted.is_some_and(|n| n <= cap))
+}
+
+fn route_fog(b: &MapBelief, points: &[Point]) -> Value {
+    let Some(fog) = &b.fog else {
+        return Value::Null;
+    };
+    let (mut risk, mut pull) = (0., 0.);
+    for (i, p) in points.iter().enumerate() {
+        let x = Vec2::new(p.x.into(), p.y.into());
+        risk += fog.risk_at(x);
+        pull += fog.pull_at(x) * (points.len() - i) as f64;
+    }
+    json!({"risk_sum":risk, "weighted_pull":pull})
+}
+
+fn forecast(
+    b: &MapBelief,
+    shot: &ShotObservation,
+    players: &[(u32, Vec2)],
+) -> Option<PredictedTrajectory> {
+    simulate_corrected_targeting_shot(
+        &b.map,
+        b.residual_correction.as_ref(),
+        shot,
+        WorldParameters::default(),
+        TargetingSettings::default().max_simulation_ticks,
+        players,
+        targeting::PLAYER_RADIUS,
+    )
+    .ok()
+}
+
+// Keep the roster and control fixed. A publication gap can make multiple
+// lags select the same map, so report the actual path count with each hit.
+fn previous_hits(
+    pubs: &[Publication],
+    deadline: f64,
+    shot: &ShotObservation,
+    players: &[(u32, Vec2)],
+) -> Value {
+    json!([1, 4, 12].map(|lag| {
+        let (_, b) = snapshot(pubs, deadline, lag)?;
+        let path = forecast(b, shot, players)?;
+        let hit =
+            matches!(path.termination, Termination::PlayerCollision(id) if id != shot.player_id);
+        Some(json!({"paths_fitted":b.paths_fitted, "hit":hit}))
+    }))
 }
 
 pub fn report(
@@ -120,7 +169,8 @@ pub fn report(
     let rows = targeting::par_map(cases.len(), threads, |i| {
         let (seq, clock, state, energy, own) = &cases[i];
         let mut current = state.clone();
-        let mut aim = |belief: Option<&MapBelief>| {
+        let elapsed = (clock - start) as f64;
+        let mut aim = |belief: Option<&MapBelief>, latest: bool| {
             current.set_map_belief(belief.cloned());
             let Some(c) = policy.choose(&current, *energy) else {
                 return Value::Null;
@@ -146,7 +196,6 @@ pub fn report(
             });
             if oracle
                 && c.predicted_hit
-                && matches!(path.termination, Termination::PlanetCollision(_))
                 && let Some(b) = belief
             {
                 let shot = ShotObservation {
@@ -155,11 +204,19 @@ pub fn report(
                     velocity: c.velocity.into(),
                     points: vec![current.player_positions()[own].clone()],
                 };
-                choice["planet_blocks"] = planet_blocks(b, &truth, &shot, &players);
+                if latest {
+                    choice["previous_hits"] = previous_hits(publications, elapsed, &shot, &players);
+                    if let Some(prediction) = forecast(b, &shot, &players) {
+                        choice["route_fog"] = route_fog(b, &prediction.points);
+                        choice["predicted_ticks"] = json!(prediction.points.len() - 1);
+                    }
+                }
+                if matches!(path.termination, Termination::PlanetCollision(_)) {
+                    choice["planet_blocks"] = planet_blocks(b, &truth, &shot, &players);
+                }
             }
             choice
         };
-        let elapsed = (clock - start) as f64;
         let mut shots = json!({});
         for &lag in lags {
             let at = snapshot(publications, elapsed, lag);
@@ -169,11 +226,11 @@ pub fn report(
             shots[lag.to_string()] = json!({
                 "paths_fitted": at.and_then(|(_, b)| b.paths_fitted).unwrap_or(0),
                 "published_ms": at.map(|p| p.0),
-                "choice": aim(at.map(|p| &p.1))
+                "choice": aim(at.map(|p| &p.1), lag == 0)
             });
         }
         if let Some(b) = &exact {
-            shots["oracle"] = json!({"choice":aim(Some(b))});
+            shots["oracle"] = json!({"choice":aim(Some(b), false)});
         }
         json!({
             "seq": seq, "ms": elapsed, "paths": arrivals.partition_point(|t| t <= clock),
@@ -186,6 +243,67 @@ pub fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_fog_weights_early_pull_and_preserves_missing_data() {
+        use einsteinbot::estimator::{FogModel, unseen_fog};
+        use einsteinbot::protocol::Point;
+        let mut b = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        let points = [Point { x: 200., y: 200. }, Point { x: 210., y: 200. }];
+        assert_eq!(route_fog(&b, &points), Value::Null);
+        let fog = unseen_fog(&[], &[], FogModel::DEFAULT);
+        let first = Vec2::new(200., 200.);
+        let last = Vec2::new(210., 200.);
+        let risk = fog.risk_at(first) + fog.risk_at(last);
+        let pull = 2. * fog.pull_at(first) + fog.pull_at(last);
+        assert!(pull > 0. && risk > 0.);
+        b.set_fog(fog, 0);
+        assert_eq!(
+            route_fog(&b, &points),
+            json!({"risk_sum":risk,"weighted_pull":pull})
+        );
+    }
+
+    #[test]
+    fn stability_keeps_the_launch_fixed_and_excludes_future_maps() {
+        use einsteinbot::protocol::{Planet, Point};
+        let shot = ShotObservation {
+            player_id: 1,
+            angle_degrees: 0.,
+            velocity: 10.,
+            points: vec![Point { x: 100., y: 100. }],
+        };
+        let belief = |n, blocked| {
+            let mut b = MapBelief::new(
+                PlanetMap {
+                    planets: if blocked {
+                        vec![Planet {
+                            x: 150.,
+                            y: 100.,
+                            radius: 8.,
+                            mass: 0.,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                },
+                None,
+            );
+            b.paths_fitted = Some(n);
+            b
+        };
+        let pubs = [
+            (1., belief(3, true)),
+            (2., belief(6, false)),
+            (3., belief(7, false)),
+            (4., belief(12, true)),
+        ];
+        let players = [(1, Vec2::new(100., 100.)), (2, Vec2::new(200., 100.))];
+        assert_eq!(
+            previous_hits(&pubs, 3., &shot, &players),
+            json!([{"paths_fitted":6,"hit":true},{"paths_fitted":3,"hit":false},null])
+        );
+    }
 
     #[test]
     fn oracle_separates_missing_gravity_from_a_missing_disk() {
