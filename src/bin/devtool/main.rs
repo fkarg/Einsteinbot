@@ -9,6 +9,7 @@ mod config;
 mod counterfactual;
 mod degrade;
 mod eval;
+mod evidence;
 mod firing;
 mod flex;
 mod games;

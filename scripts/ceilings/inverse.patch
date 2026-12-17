@@ -1,0 +1,63 @@
+--- a/src/bin/devtool/eval.rs
++++ b/src/bin/devtool/eval.rs
+@@ -349,6 +349,45 @@
+         if cps.contains(&n) {
+             let mut row = score_map(world, &record.planets, &observed);
+             row["paths"] = json!(n);
++            row["planets"] = json!(record.planets);
++            let held = |p: &[Planet]| {
++                let map = PlanetMap {
++                    planets: p.to_vec(),
++                };
++                let start = world.events[paths[n - 1].0].seq;
++                let late = paths[n..]
++                    .iter()
++                    .filter(|(index, obs)| {
++                        if obs.velocity == 3. && obs.angle_degrees.fract() != 0. {
++                            return false;
++                        }
++                        world.events[..*index]
++                            .iter()
++                            .rev()
++                            .take_while(|e| e.seq > start)
++                            .any(|e| {
++                                matches!(&e.event,
++                                ServerEvent::ShotBegin { player_id, angle, velocity }
++                                if *player_id == obs.player_id
++                                    && *angle == obs.angle_degrees
++                                    && *velocity == obs.velocity)
++                            })
++                    })
++                    .take(24)
++                    .map(|(_, obs)| shot_position_rmse(&map, obs, world_params).unwrap())
++                    .collect::<Vec<_>>();
++                json!(late)
++            };
++            row["future"] = held(&record.planets);
++            if let Ok(path) = std::env::var("CANDIDATES") {
++                let alt: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++                for (key, items) in alt[n.to_string()].as_object().unwrap() {
++                    let planets: Vec<Planet> = serde_json::from_value(items.clone()).unwrap();
++                    let mut a = score_map(world, &planets, &observed);
++                    a["future"] = held(&planets);
++                    row[key] = a;
++                }
++            }
+             row["evaluations"] = json!(evaluations);
+             row["cpu_s"] = json!(cpu_seconds() - cpu0);
+             row["pred_rmse_median"] = json!(median(pred.clone()));
+--- a/src/map.rs
++++ b/src/map.rs
+@@ -84,6 +84,12 @@
+             let distance = distance_squared.sqrt();
+             if distance == 0.0 {
+                 return Err(SingularFieldError { planet_index });
++            }
++            if planet.radius < 0. {
++                let w = planet.mass / distance.max(-planet.radius).powi(3);
++                result.x += dx * w;
++                result.y += dy * w;
++                continue;
+             }
+             // Keep NewtonWars' arithmetic order: normalize the direction, then
+             // multiply by mass / distance². Long close approaches amplify tiny

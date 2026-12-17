@@ -1,0 +1,128 @@
+--- a/src/bin/devtool/main.rs
++++ b/src/bin/devtool/main.rs
+@@ -48,6 +48,7 @@
+ fn main() {
+     let mut args = std::env::args().skip(1);
+     let result = match args.next().as_deref() {
++        Some("cold") => evidence::cold(args),
+         Some("aim-data") => aim_data::run(args),
+         Some("aim-fractional-data") => aim_fractional::run(args),
+         Some("aim-pilot") => aim_pilot::run(args),
+--- a/src/bin/devtool/evidence.rs
++++ b/src/bin/devtool/evidence.rs
+@@ -176,3 +176,80 @@
+         }
+     }
+ }
++pub fn cold(mut args: impl Iterator<Item = String>) -> Result<(), String> {
++    let db = args.next().unwrap();
++    let world = world::load("capture:2", 80, &db)?;
++    let paths = world.paths();
++    let obs: Vec<_> = paths.iter().map(|(_, x)| x.clone()).collect();
++    let mut estimator = Estimator::new(Settings {
++        slice_ceiling: None,
++        threads: 1,
++        ..Default::default()
++    });
++    let never = AtomicBool::new(false);
++    let mut cursor = 0;
++    let reader = world::open(&db)?;
++    let truth = PlanetMap {
++        planets: world.truth.clone(),
++    };
++    let policy = TargetingPolicy::new(TargetingSettings {
++        angle_step_degrees: 8,
++        ..Default::default()
++    });
++    for (j, &(index, _)) in paths.iter().enumerate().take(60) {
++        observe_path(
++            &mut estimator,
++            world.events[cursor..index].iter().map(|e| &e.event),
++            &world.events[index].event,
++            &never,
++        );
++        while estimator.search_pending() || estimator.recovery_pending() {
++            estimator.step(&never);
++        }
++        cursor = index + 1;
++        let n = j + 1;
++        if ![8, 15, 30, 60].contains(&n) {
++            continue;
++        }
++        let mut scores = vec![];
++        let mut maps = estimator.cold_study();
++        maps.push((MapBelief::new(truth.clone(), None), None, 0.));
++        for (b, e, t) in maps {
++            let mut a = eval::score_map(&world, &b.map.planets, &obs[..n]);
++            a["e"] = json!(e);
++            a["s"] = json!(t);
++            a["future"] = json!(
++                obs[n..n + 8]
++                    .iter()
++                    .map(
++                        |x| shot_position_rmse(&b.map, x, WorldParameters::default())
++                            .ok()
++                            .flatten()
++                    )
++                    .collect::<Vec<_>>()
++            );
++            let mut hits = vec![];
++            for d in &world.decisions {
++                let Some(clock) = d.data["bot_state"]["clock_ms"].as_i64() else {
++                    continue;
++                };
++                if clock < world.events[index].ts || clock >= world.events[paths[n + 7].0].ts {
++                    continue;
++                }
++                let data = read_target_decision(&reader, 2, d.seq).unwrap();
++                let mut state = BotState::from_diagnostic_snapshot(&data["bot_state"]).unwrap();
++                state.set_map_belief(Some(b.clone()));
++                let outcome = targeting::fly_choice(
++                    &truth,
++                    &state,
++                    policy.choose(&state, data["energy"].as_f64().unwrap()),
++                );
++                hits.push(outcome.hit);
++            }
++            a["hits"] = json!(hits);
++            scores.push(a);
++        }
++        println!("{}", json!({"n":n,"scores":scores}));
++    }
++    Ok(())
++}
+--- a/src/estimator/mod.rs
++++ b/src/estimator/mod.rs
+@@ -1396,3 +1396,32 @@
+
+ #[cfg(test)]
+ mod diagnose;
++impl Estimator {
++    pub fn cold_study(&mut self) -> Vec<(MapBelief, Option<f64>, f64)> {
++        let never = AtomicBool::new(false);
++        let mut results = vec![];
++        let frozen = self.noise();
++        let base = self.belief().unwrap().clone();
++        for scale in [0., 1., 0.25, 0.0625] {
++            let time = std::time::Instant::now();
++            let theta: Vec<_> = if scale == 0. {
++                base.map.planets.iter().map(fit::theta_of).collect()
++            } else {
++                let mut tuned = self.noise();
++                tuned.model.scale *= scale;
++                rebuild::from_scratch(&self.shots, &tuned, self.settings.cap(), 1, &never).unwrap()
++            };
++            let rows = noise::with_noise(&self.shots, &frozen);
++            let f = fit::Fit::new(&rows, WorldParameters::default(), &never, true, vec![]);
++            let evidence = search::mode_at(&f, &theta).map(|m| m.log_evidence);
++            let b = if scale == 0. {
++                base.clone()
++            } else {
++                self.publish(&theta, None, false)
++            };
++            results.push((b, evidence, time.elapsed().as_secs_f64()));
++        }
++        self.belief = Some(base);
++        results
++    }
++}

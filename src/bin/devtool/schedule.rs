@@ -109,7 +109,7 @@ fn opening_quality(
 /// Without pre-finish player positions the estimator cannot distinguish
 /// possible surface contacts from player hits. Ignore duplicate paths and
 /// earlier maps while retaining roster updates, as in deterministic eval.
-fn observe_path<'a>(
+pub(super) fn observe_path<'a>(
     estimator: &mut Estimator,
     preceding: impl Iterator<Item = &'a ServerEvent>,
     path: &ServerEvent,
@@ -266,6 +266,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         (String::new(), None, "einsteinbot.sqlite3".to_owned());
     let (mut paths, mut period_ms, mut threads) = (60usize, 1000u64, 0usize);
     let mut score_opening = false;
+    let mut evidence = false;
     let mut drain = false;
     let mut checkpoints = Vec::new();
     let mut recorded = false;
@@ -292,11 +293,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     target_lags.push(n.parse::<usize>().map_err(|e| e.to_string())?);
                 }
             }
+            "--evidence" => evidence = true,
             "--drain" => drain = true,
             "--opening-quality" => score_opening = true,
             _ => {
                 println!(
-                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000) | --recorded] [--target-lags 0,1,2,4,8,16 [--target-oracle]] [--threads N (all cores)] [--db PATH] [--opening-quality] [--drain] [--checkpoints 8,12,64,112,160]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Drain separately times remaining ordinary work after arrivals stop."
+                    "Usage: devtool schedule --world SPEC [--config cfg.json] [--paths N] [--period-ms MS (1000) | --recorded] [--target-lags 0,1,2,4,8,16 [--target-oracle]] [--threads N (all cores)] [--db PATH] [--opening-quality] [--evidence] [--drain] [--checkpoints 8,12,64,112,160]\nJSON lines: one per path (publish lag, planets, recall within 2 units) and a summary (worst/p90/median lag, why slices stopped). Opening quality scores the publication timeline against a fixed first-12-path coverage region after timing. Evidence compares timed and settled prefixes with explicit oracle targeting. Drain separately times remaining ordinary work after arrivals stop."
                 );
                 return Ok(());
             }
@@ -313,6 +315,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let mut estimator = Estimator::new(settings);
     let never = AtomicBool::new(false);
+    if evidence
+        && (world.truth.is_empty() || checkpoints.is_empty() || (world.is_capture() && !recorded))
+    {
+        return Err("--evidence needs truth, --checkpoints and --recorded for captures".into());
+    }
     let shots = world.paths();
     let total = shots.len().min(paths);
     if total == 0 || (recorded && !world.is_capture()) {
@@ -372,7 +379,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut record = |belief: Option<MapBelief>| {
         let Some(belief) = belief else { return };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
-        if !target_lags.is_empty() {
+        if evidence || !target_lags.is_empty() {
             timed_beliefs.push((ms, belief.clone()));
         }
         if score_opening || !checkpoints.is_empty() {
@@ -458,6 +465,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             &db,
             total,
             target_oracle,
+        )?;
+    }
+    if evidence {
+        summary["evidence"] = crate::evidence::report(
+            &world,
+            &db,
+            &config.estimator,
+            &offsets,
+            &timed_beliefs,
+            &checkpoints,
         )?;
     }
     if drain {

@@ -1,0 +1,116 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -524,6 +524,37 @@
+     let mut binary_started = false;
+     let mut bot_state = BotState::default();
+     let mut oracle_belief = None;
++    let active = std::env::var("SPARSE").unwrap() == "1";
++    let (to_worker, requests) = std::sync::mpsc::channel::<(usize, Vec<Vec<[f32; 2]>>)>();
++    let (send, answers) = std::sync::mpsc::channel();
++    if active {
++        std::thread::spawn(move || {
++            use std::{
++                io::{BufRead, BufReader, Write},
++                process::{Command, Stdio},
++            };
++            let mut child = Command::new(std::env::var("STUDY_PYTHON").unwrap())
++                .arg(std::env::var("STUDY_SOLVER").unwrap())
++                .env("OPENBLAS_NUM_THREADS", "1")
++                .stdin(Stdio::piped())
++                .stdout(Stdio::piped())
++                .spawn()
++                .unwrap();
++            let mut out = child.stdin.take().unwrap();
++            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
++            while let Ok((epoch, paths)) = requests.recv() {
++                writeln!(out, "{}", serde_json::to_string(&paths).unwrap()).unwrap();
++                let planets: Vec<crate::protocol::Planet> =
++                    serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
++                if !planets.is_empty() && send.send((epoch, paths.len(), planets)).is_err() {
++                    break;
++                }
++            }
++        });
++    }
++    let mut epoch = 0usize;
++    let mut seen: Vec<crate::simulation::ShotObservation> = vec![];
++    let mut fresh = None;
+     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
+     let mut target_wake = None;
+     let mut aim = if aiming {
+@@ -795,6 +826,9 @@
+                         }
+                         tally.lock().unwrap().new_map();
+                         oracle_belief = None;
++                        epoch += 1;
++                        seen.clear();
++                        fresh = None;
+                         if let Some(change) = board.new_map() {
+                             report_board_change(&event_log, name, now_ms, change, "new_map")?;
+                         }
+@@ -871,6 +905,27 @@
+                                 | ServerEvent::PlayerLeave { .. }
+                         )
+                     {
++                        if active
++                            && seen.len() < 60
++                            && let ServerEvent::ShotFin { .. } = &event
++                            && let Ok(obs) = crate::simulation::ShotObservation::try_from(&event)
++                            && !seen.contains(&obs)
++                        {
++                            seen.push(obs);
++                            if [5, 8, 12, 16, 24, 32, 44].contains(&seen.len()) {
++                                let paths = seen
++                                    .iter()
++                                    .map(|p| p.points.iter().map(|q| [q.x, q.y]).collect())
++                                    .collect();
++                                to_worker.send((epoch, paths)).unwrap();
++                            }
++                            if seen.len() == 60 {
++                                fresh = None;
++                                if let Some(r) = &mut routes {
++                                    r.reset();
++                                }
++                            }
++                        }
+                         map_feed.observe(&event)?;
+                     }
+                     let own_energy = match &event {
+@@ -1157,6 +1212,16 @@
+             // D11: no map wait. The search uses the latest published belief; the fire-time check
+             // stays exact on roster and own state (D5). After a boundary the live map must belong
+             // to the new round (never the previous epoch's belief) and the roster must be usable.
++            while let Ok((key, n, planets)) = answers.try_recv() {
++                if key == epoch && seen.len() < 60 {
++                    let mut b = MapBelief::new(PlanetMap { planets }, None);
++                    b.paths_fitted = Some(n);
++                    fresh = Some(b);
++                    if let Some(r) = &mut routes {
++                        r.reset();
++                    }
++                }
++            }
+             let roster_usable = bot_state
+                 .own_id()
+                 .is_some_and(|own| bot_state.player_positions().contains_key(&own))
+@@ -1182,7 +1247,10 @@
+                     map_feed.snapshot_with_progress()
+                 };
+                 let full_search_only = std::mem::take(&mut full_search_next);
+-                let map_source = if oracle_map_for_policy {
++                let belief = fresh.clone().or(belief);
++                let map_source = if fresh.is_some() {
++                    "sparse"
++                } else if oracle_map_for_policy {
+                     "oracle"
+                 } else {
+                     "online"
+@@ -1272,7 +1340,7 @@
+                     .then_some(())
+                 })?;
+                 let mut state = bot_state.snapshot_for_aim();
+-                state.set_map_belief(belief);
++                state.set_map_belief(fresh.clone().or(belief));
+                 state.set_clock_ms(now_ms);
+                 Some((progress.epoch, progress.belief_version, state))
+             };
