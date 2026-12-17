@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 242" role="img" aria-labelledby="title description">
+  <title id="title">A path can rule out a planet</title>
+  <desc id="description">A dashed guess blocks the observed path. Two smaller planets leave a gap. This illustrates clearance alone.</desc>
+  <rect width="640" height="242" rx="14" fill="#101e30"/>
+  <path d="M320 18V224" stroke="#43536c"/>
+  <g font-family="system-ui,sans-serif" font-weight="bold" font-size="22" text-anchor="middle" fill="#f3f7ff">
+    <text x="160" y="36">Blocked</text><text x="480" y="36">Room to pass</text>
+  </g>
+  <g fill="#433834" stroke="#ffb357" stroke-width="2.5" stroke-dasharray="7 5">
+    <circle cx="160" cy="139" r="79"/>
+    <circle cx="480" cy="92" r="35"/><circle cx="480" cy="186" r="35"/>
+  </g>
+  <path d="M26 139H290M346 139H610" stroke="#69e1de" stroke-width="4"/>
+  <path d="M277 130L296 139L277 148ZM597 130L616 139L597 148Z" fill="#69e1de"/>
+  <path d="M148 127L172 151M148 151L172 127" stroke="#101e30" stroke-width="10"/>
+  <path d="M148 127L172 151M148 151L172 127" stroke="#ffb357" stroke-width="5"/>
+</svg>

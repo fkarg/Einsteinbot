@@ -6,16 +6,16 @@
   </defs>
   <rect width="840" height="276" rx="14" fill="#101e30"/>
   <path d="M410 24V252" stroke="#43536c"/>
-  <g font-family="system-ui,sans-serif" fill="#f3f7ff" font-size="18">
-    <g font-weight="bold" font-size="21"><text x="24" y="39">1. Measure the bend</text><text x="435" y="39">2. Follow the pull</text></g>
+  <g font-family="system-ui,sans-serif" fill="#f3f7ff" font-size="25">
+    <g font-weight="bold" font-size="28"><text x="24" y="39">1. Measure the bend</text><text x="435" y="39">2. Follow the pull</text></g>
     <path d="M48 116H186Q255 116 324 180M456 144Q632 -14 796 144" fill="none" stroke="#69e1de" stroke-width="4"/>
     <path d="M186 116H324M544 85L628 218L712 85" fill="none" stroke="#b6c6d9" stroke-dasharray="6 6" stroke-width="2"/>
     <g stroke="#ffb357" stroke-width="4" marker-end="url(#tip)"><path d="M324 119V170"/><path d="M544 85L583 147"/><path d="M712 85L673 147"/></g>
     <g fill="#69e1de"><circle cx="48" cy="116" r="7"/><circle cx="186" cy="116" r="7"/><circle cx="324" cy="180" r="7"/><circle cx="544" cy="85" r="7"/><circle cx="712" cy="85" r="7"/></g>
     <circle cx="324" cy="116" r="7" fill="#101e30" stroke="#b6c6d9" stroke-width="2"/>
     <circle cx="628" cy="218" r="34" fill="#433834" stroke="#ffb357" stroke-width="2" stroke-dasharray="5 4"/>
-    <text x="38" y="91">First</text><text x="150" y="91">Second</text><text x="252" y="91">No gravity</text>
-    <text x="148" y="165" fill="#ffb357">Extra motion</text><text x="230" y="215">Actual third</text>
-    <text x="628" y="226" font-size="25" text-anchor="middle">?</text><text x="436" y="230">Possible planet</text>
+    <text x="26" y="91">First</text><text x="120" y="91">Second</text><text x="242" y="91">No gravity</text>
+    <text x="96" y="173" fill="#ffb357">Extra motion</text><text x="199" y="225">Actual third</text>
+    <text x="446" y="229">Planet?</text>
   </g>
 </svg>

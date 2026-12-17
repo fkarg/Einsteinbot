@@ -2,10 +2,10 @@
   <title id="title">The faster projectile arrives later</title>
   <desc id="description">Fire immediately and fly two seconds, or recharge for one and a half seconds and fly for one second.</desc>
   <rect width="840" height="208" rx="14" fill="#101e30"/>
-  <g font-family="system-ui,sans-serif" font-size="19" fill="#f3f7ff">
+  <g font-family="system-ui,sans-serif" font-size="26" fill="#f3f7ff">
     <g text-anchor="middle" fill="#cad7ea"><text x="192" y="36">Now</text><text x="432" y="36">1 s</text><text x="552" y="36">1.5 s</text><text x="672" y="36">2 s</text><text x="792" y="36">2.5 s</text></g>
     <path d="M192 46V183M432 46V183M552 46V183M672 46V183M792 46V183" stroke="#516887" stroke-dasharray="4 4"/>
-    <text x="24" y="90">Slower shot</text><text x="24" y="160">Faster shot</text>
+    <text x="16" y="90">Slower shot</text><text x="16" y="160">Faster shot</text>
     <path d="M192 58H661L672 83L661 108H192ZM552 128H781L792 153L781 178H552Z" fill="#69e1de"/>
     <rect x="192" y="128" width="360" height="50" fill="#ffb357"/>
     <g text-anchor="middle" fill="#101e30" font-weight="bold"><text x="432" y="90">In flight</text><text x="372" y="160">Recharge</text><text x="672" y="160">In flight</text></g>

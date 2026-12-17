@@ -1,19 +1,57 @@
 # Experiments and lessons
 
-[Follow a shot](how-it-works.md) for the intuition. Here we compare the
-simpler methods with what replaced them. Follow a result to the original
-experiment, including the cases where it failed.
+[How the bot plays](how-it-works.md) · [Learning the map](#learning-the-map) · [Aiming and firing](#aiming-and-firing)
 
 ## Learning the map
 
+Here's the [opening picture](../README.md) with one change. Bright areas
+now show where Einsteinbot got gravity **wrong**. Look at the bottom left.
+
+[![Gravity error in game 57. Three bright spots cluster in the bottom left where the bot missed planets.](images/game-57-error.jpg)](images/viewer-57-error.jpg)
+
+Even after 363 paths the bot had found only 19 of 24 planets. Many shots
+repeated the same routes. A planet away from the action could stay hidden
+for most of the game.
+
+<details>
+<summary>How can I see this in my own games?</summary>
+
+Start the [local server](usage.md#local-newtonwars-server) with
+`sendplanets 1`. The server shares the real planets for comparison.
+By default the bot still has to work them out from the shots.
+
+Open the [inspector](map-inspector.md#layers) and switch from **Gravity
+belief** to **Belief error**. Try the same spot near the start and end
+of the round. The **Unseen planets** layer, when available, shows where
+the bot suspects a planet might be hiding based on the paths so far.
+
+</details>
+
 ### Two ways to find planets
 
-**The original idea was to fly a shot on a guessed map and move the planets
-until the flight matched.** This can work on short, clean paths. On a long
+The simplest approach is to simulate a shot on a guessed map and move the
+planets until the flight matches. This can work on short, clean paths. On a long
 shot a tiny error near launch can spoil every later comparison. Fitting
 the pull along the observed path lets the bot reuse every bend without
 repeating the flight. [Original comparison](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/likelihood-value-probe.md#recommendation)
 · [Derivation](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
+
+A single bot with default settings tries two approaches. The ordinary
+estimator keeps adjusting the same map. The sparse solver starts over
+every few shots in the opening. The challenge is deciding which map to
+trust in time for the next shot.
+
+```mermaid
+flowchart TD
+    P[Finished shots] --> A[Adjust the working map]
+    P --> B[Start a fresh sketch]
+    A --> C[Choose one map for this aim]
+    B --> C
+    C --> D[Try possible shots]
+```
+
+<details>
+<summary>How well did the two approaches work?</summary>
 
 **Keep a map and improve it.** The ordinary estimator can spend each new
 burst of compute refining the last result. It used to treat a string of
@@ -36,6 +74,11 @@ Ordinary had lower explored error on seven of those eight. Fresh sparse
 won on 21 of all 36. Getting the right collection of planets and precisely
 refining their positions are different skills.
 
+</details>
+
+<details>
+<summary>Why choose one map instead of combining them?</summary>
+
 - [Averaging the forces](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/field-blend.md) made future flight predictions worse
   on nine of 12 layouts versus choosing one map. Two plausible curves can
   pass on opposite sides of a planet. Their average can run straight into it.
@@ -47,15 +90,24 @@ refining their positions are different skills.
   Start sparse alongside ordinary. Keep refining it throughout the round
   only when ordinary has one worker.
 
+</details>
+
 ### Discovery under continuous arrivals
 
 Trying three promising new planets sounds safer than trying one. Each
 joint fit takes time, and another path can arrive before the comparison
-finishes. Trying just the leader let discovery advance further. On 24
+finishes. Trying just the leader let discovery advance further.
+
+<details>
+<summary>How much accuracy did that buy?</summary>
+
+On 24
 recorded layouts at 45 ms per path, mean explored error relative to flat
 at path 160 fell from .491 to .194. Mean p90 publication lag rose from
 47 to 101 ms. An [18-layout live check](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/experiment-guide.md#one-candidate-in-live-play-and-recorded-timing)
 left room for either a loss or a gain. This preceded the overlap fix.
+
+</details>
 
 ### Stalls and the overlap barrier
 
@@ -84,6 +136,10 @@ a local uncertainty estimate. It doesn't locate a new planet.
 
 ## Aiming and firing
 
+The bot can improve its aim even when the map stays incomplete.
+It can use unexplained bends to correct a flight, or spend the time
+between launches looking for another route.
+
 ### Correct the flight before discovering every planet
 
 The ordinary fit used to simulate only known planets. Now it also estimates
@@ -111,6 +167,8 @@ agreed on the victim for 113 hits in 119 attempts. With disagreement only
 26 of 75 hit. Vetoing all disagreement also threw away timely hits.
 
 ### When speed costs time
+
+![A slower shot can arrive first because the faster one has to wait for energy.](images/recharge.svg)
 
 [Gravitoast](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/ceiling-gravitoast.md) took shorter successful flights on all
 26 layouts of an earlier multiplayer study. But in [duels](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md),

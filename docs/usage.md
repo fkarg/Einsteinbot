@@ -1,11 +1,10 @@
 # Using Einsteinbot
 
-Run the bot, read its reports, and work with captures. For the ideas behind the bot, start with [How Einsteinbot learns and aims](how-it-works.md). The [map inspector](map-inspector.md) has its own guide.
+[Set up a server](#local-newtonwars-server) · [Join a game](#running-the-client) · [Inspect a recording](map-inspector.md)
 
-## Contents
+<details>
+<summary>All client settings and development tools</summary>
 
-- [Local NewtonWars server](#local-newtonwars-server)
-- [Running the client](#running-the-client)
 - [Options and configuration](#options-and-configuration)
 - [Planet count](#planet-count)
 - [Live view](#live-view)
@@ -16,51 +15,65 @@ Run the bot, read its reports, and work with captures. For the ideas behind the 
 - [Paired games on jolly](#paired-games-on-jolly)
 - [Development builds](#development-builds)
 
+</details>
+
 ## Local NewtonWars server
 
-If a server is already listening on port 3490, [join it](#running-the-client).
-Otherwise start the original [NewtonWars](https://github.com/Draradech/NewtonWars)
-in a separate terminal with a graphical desktop. If you do not already have the game,
-clone it from the Einsteinbot folder.
+Already have a game on port 3490? [Join it](#running-the-client).
+
+**1. Get the game.** Start in the Einsteinbot folder on a machine with
+a graphical desktop. If you already have [NewtonWars](https://github.com/Draradech/NewtonWars)
+next to Einsteinbot, skip the clone.
 
 ```sh
 git clone https://github.com/Draradech/NewtonWars.git ../NewtonWars
 ```
 
-Enter the game folder with `cd ../NewtonWars`. Build once with the script for your system. The [macOS script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-mac.sh)
+**2. Build once.** Run the script for your system from the game folder.
+
+```sh
+cd ../NewtonWars
+./build-mac.sh    # On Linux use ./build-linux.sh instead
+```
+
+<details>
+<summary>What does the build need?</summary>
+
+The [macOS script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-mac.sh)
 uses the OpenGL and GLUT frameworks. The [Linux script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-linux.sh)
 needs GCC and the development files for OpenGL, GLU and GLUT.
 
-```sh
-./build-mac.sh    # macOS
-# ./build-linux.sh  # use this instead on Linux
-```
+</details>
 
-Launch from the NewtonWars directory so the game can find its assets.
+**3. Start the server.** Stay in the game folder so it can find its assets.
 
 ```sh
 ./nw fullscreen 0 sendplanets 1 throttle 16
 ```
 
-Leave the game window open. In a second terminal in Einsteinbot, run
-`cargo run -- --clients 3` for a local match or `cargo run` to join another
-player. The bot waits until an opponent appears.
-
-These [server settings](https://github.com/Draradech/NewtonWars/blob/HEAD/config.c)
-request a window, disclose planets for comparison in the inspector and
-pace the game. Einsteinbot still learns from shots. Use `sendplanets 0`
-to hide the true map entirely.
+Leave the game window open. The [server settings](https://github.com/Draradech/NewtonWars/blob/HEAD/config.c)
+let you compare the bot's guesses with the real planets in the inspector.
+The bot still learns from shots. Use `sendplanets 0` to hide the real map.
 
 ## Running the client
 
-Each bot session opens one TCP connection. It reads the server's text welcome prompt, enters bot protocol 8, prints parsed game events, and asks for its energy when the firing controller needs it (see [firing control](runtime-contracts.md#firing-control-p6) for the poll schedule).
+In a second terminal in **Einsteinbot**, choose one command.
 
 ```sh
-cargo run                        # aims with the targeting policy (default, same as --target)
-cargo run -- --no-target         # passive: watches and records
-cargo run -- --dummy             # small random shots
-cargo run -- --clients 3
+cargo run                 # Join another player
+cargo run -- --clients 3  # Start three bots on an empty local server
 ```
+
+Watch the number of paths grow in the [live view](#live-view).
+A lone bot waits for an opponent. When you're done,
+[replay a shot](../README.md#replay-a-shot).
+
+<details>
+<summary>Other modes, defaults and connection details</summary>
+
+Each bot session opens one TCP connection using bot protocol 8.
+The [firing controller](runtime-contracts.md#firing-control-p6) decides
+when to ask the server for energy.
 
 | Mode | Flag | Behaviour |
 |---|---|---|
@@ -85,6 +98,8 @@ defer the shot if credit is low. Look for `BudgetAngle` in the output or
 `byte_budget_deferred` in the capture. See the [transport contract](runtime-contracts.md#transport-recording-and-round-boundaries)
 for the budget rules and [server byte-budget measurements](benchmarks.md#server-byte-budget)
 for the enforced-limit runs.
+
+</details>
 
 ## Options and configuration
 
