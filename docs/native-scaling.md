@@ -1,5 +1,11 @@
 # Does the live opening improvement depend on compute?
 
+**The sparse opening helped at both ends of the compute range.** The
+median full-game gain was positive at all four budgets, but eight
+layouts leave considerable uncertainty. At ten CPUs the median gain
+was six kills/min. The [handoff replay](native-readiness.md) shows
+why extending the sparse window on every machine looks risky.
+
 ## Test and decision rule
 
 We repeated [the 96 trial](native-opening.md) on the first eight
@@ -64,6 +70,35 @@ gain came with one extra launch across eight games. At one CPU the
 bot gained kills on fewer launches. More decisions do not reliably
 turn into more shots. The data are compatible with better shot quality.
 
+## How much can two identical players differ?
+
+**Observed in [eight two-CPU pairs](aapairs.csv)** with the ordinary
+binary in both slots on the same layouts. We designated the second
+label as the candidate before comparing. The first 15 seconds gave
+median zero kills, mean +.25, SD .89 and range −1 to +2. The full-game
+median was −3.75 kills/min, mean zero, SD 10.85 and range −7.5 to
++25.5. There were no losses of 15 kills/min or more but there was one
+difference of that size in the other direction. The labels are
+arbitrary. Eight pairs cannot bound the risk of large losses.
+
+**Sensitivity check.** Compare each two-CPU candidate with the median
+of its three controls, including these two repeats. The first 15 seconds
+gave median +3.5 kills and the full game +5.25 kills/min [−3, 15].
+The losses on 521304 and 521308 shrank from −19.5 and −15 to −6 and
+−3 kills/min. The repeat games have different CPU placement. This check
+does not replace the simultaneous comparison or prove the losses were
+random.
+
+## Does the lead grow in a longer game?
+
+**Observed in [four fresh 90-second pairs](long90.csv)** on two CPUs,
+seeds 521401–04. The first 15 seconds gained 4, 1, 5 and 2 kills.
+The remaining 75 seconds changed by −16, +39, +3 and −3 kills,
+a median of zero. Full-game differences were −8, +26.67, +5.33
+and −.67 kills/min. The median was +2.33, mean +5.83 and sample
+SD 14.92. A single game drove most of the mean. This gives another
+opening replication and little evidence about sustained play.
+
 ## What the budgets mean
 
 Each number is the CPU affinity limit for the entire Einstein client.
@@ -109,4 +144,14 @@ study separately.
 ```sh
 python3 scripts/ceilings/native_pairs.py docs/cores10.csv sparse control
 python3 scripts/ceilings/native_scaling.py
+```
+
+For the identical controls use two copies of the ordinary build with
+labels control and repeat on CPUs 0-7,16-23. Run the longer games
+at the same time on 8-15,24-31 with labels control and sparse using
+cutoff 96. Use one concurrent pair per study and two CPUs per player.
+
+```sh
+python3 scripts/ceilings/native_pairs.py docs/aapairs.csv repeat control
+python3 scripts/ceilings/native_pairs.py --seconds 90 docs/long90.csv sparse control
 ```
