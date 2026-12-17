@@ -4,6 +4,44 @@ Selected measurements behind the current design. Each result describes the
 builds and workload in its linked report. The live measures come from paired
 games; replay measures hold the input paths or decision snapshots fixed.
 
+## Live policy comparisons
+
+Each row compares two release policies on matched initial layouts on Jolly.
+Subtract control from variant **within each layout**, then take the median.
+Brackets show 95% bootstrap intervals for that median. SD is the sample
+standard deviation of the differences. The counts show better / tied / worse.
+All rounds here lasted 40 seconds.
+
+| Change and unit | Logical CPUs | Layouts | Median [interval] | Mean ± SD | Counts | Range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse until 96 vs ordinary, kills in first 15 s | 2 | 12 | +4.5 [+0.5, +5] | +3.67 ± 3.37 | 9 / 2 / 1 | −1 to +10 |
+| Same games, kills/min over full round | 2 | 12 | +10.5 [−7.5, +17.25] | +5.12 ± 15.29 | 8 / 1 / 3 | −19.5 to +21 |
+| Continuing refinement vs switch at 96, kills/min | 2 | 8 | +2.25 [−3, +16.5] | +5.81 ± 10.86 | 5 / 0 / 3 | −6 to +24 |
+| Same refinement comparison, kills/min | 10 | 16 | −6.75 [−9.75, 0] | −4.22 ± 7.98 | 4 / 1 / 11 | −13.5 to +12 |
+| First blind duel shot capped at 10 vs uncapped, kills/min | 2 and 4 | 12 | 0 [−1.13, +1.88] | +1.00 ± 4.00 | 5 / 3 / 4 | See separate budgets in report |
+
+- [Opening](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/native-opening.md) used the `16418fd` policy at energy rate 4 against
+  Gravitoast `7aecdfe` and Einsteinbot `9cb828c` and `e3379be`. The gain
+  in early kills is clearer than the full-round effect.
+- [Refinement](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/whole.md) used `1e9e768` plus the refinement changes in the
+  same four-player format. The ten-CPU panel repeats all eight two-CPU
+  layouts and adds eight new ones. The comparison changes both fitting
+  and selection. The live default since `b318a53` continues refinement
+  with one ordinary worker. Two through six ordinary workers remain untested
+  in this comparison.
+- [Duel comparison](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md) used Einsteinbot `1e9e768` against
+  Gravitoast `7aecdfe` at rate 2. Across 12 other layouts, default Einsteinbot
+  led by a median 1.5 kills/min at both two and four CPUs.
+- [Duel opener](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md#slower-blind-openers) compared the cap in `54004c2`
+  with `b318a53` against Gravitoast at energy rate 2. We averaged both
+  budgets per layout. The time between launches fell in 21/24 pairs,
+  by a median 1.97 s at two CPUs and 1.84 s at four. Neither of the
+  first two commands hit on frozen geometry in either arm. The cap saves
+  time to the next launch. Its effect on kills remains uncertain.
+
+The following component studies used earlier builds. Each isolates a
+different change. Their improvements cannot be added to predict today's score.
+
 ## Estimator: planets found
 
 The correlated-noise model reduced spurious planets from **7 to 2** at 60 paths

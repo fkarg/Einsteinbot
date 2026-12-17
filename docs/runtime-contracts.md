@@ -18,16 +18,23 @@ defines the capture fields and compatibility rules. The sibling checkout at
 | Recording and inspection | [`client/recording.rs`](../src/client/recording.rs), [`event_store.rs`](../src/event_store.rs), [`map_viewer.rs`](../src/bin/map_viewer.rs) | A writer thread saves events and decision snapshots. The local inspector reads those snapshots and uses the library to reconstruct predictions. |
 | Offline evaluation | [`devtool`](../src/bin/devtool/), [`learning_scenarios.rs`](../src/bin/learning_scenarios.rs) | Timed and settled replays, targeting comparisons, and deterministic synthetic scenarios use the same Rust implementations as the live bot. |
 
-The default single client uses an asynchronous [opening fit](../src/client/opening.rs)
-and the shared online estimator. A separate worker takes the newest waiting
-prefix at 5, 8, 12, 16, 24, 32, 44 and 60 distinct completed paths. A
-nonempty result from the current map replaces the aiming map. Empty
-results preserve the last fit. Before the first result, on disconnection
-and from path 96 onward, new searches use the ordinary estimator. Map
-boundaries discard the fit and reject old replies. Sparse decisions have
-no ordinary publication version, residual correction or fog. Known and
-learned planet counts and multiple clients use ordinary estimation throughout.
-Oracle, passive and dummy sessions do not start an opening worker.
+The default single targeting client with the default count prior also
+runs an asynchronous [sparse fit](../src/client/opening.rs). It takes the
+newest waiting prefix at 5, 8, 12, 16, 24, 32, 44 and 60 distinct completed
+paths. Coalescing skips fits without dropping paths. The first nonempty
+result replaces ordinary for aiming. Empty results preserve the last fit.
+A map boundary clears the fit and invalidates outstanding results.
+
+| Ordinary estimator workers at startup | Sparse work | Selection from path 96 |
+| --- | --- | --- |
+| One | Refine each fit. Continue at 96, 128 and every 64 thereafter. | Prefer ordinary when its residual gate reports `ScaleBelowThreshold`. Reconsider at each aim. |
+| More than one | Discovery only, last checkpoint at 60 | Switch permanently to ordinary for this map. |
+
+Ordinary continues independently and supplies the fallback. Sparse decisions
+have no ordinary publication version, residual correction, learned reranking
+or fog. Recorded queue progress still describes ordinary work. Known and
+learned counts and multiple clients use ordinary estimation throughout.
+Oracle, passive and dummy sessions do not start a sparse worker.
 
 The client uses routes from the progressive
 wave, the frozen shortlist ranker, and the local firing controller. Passive,
@@ -48,6 +55,8 @@ Tests of other wave backends or search and estimation variants run through
 - NewtonWars only sends planet positions when launched with `sendplanets 1`.
 
 ## Estimator and residual field
+
+These rules describe the ordinary estimator. See [sparse discovery](estimator-and-targeting.md#sparse-discovery) for the other fit.
 
 The estimator can finish new work while targeting is still using an older
 snapshot. This example starts with a batch that contains one or more paths.
@@ -89,6 +98,7 @@ sequenceDiagram
 - Count-limit warning (P23): a polished map at the cap whose residual correction's `max_magnitude` exceeds `COUNT_LIMIT_ACCELERATION` (0.03) on 3 of the last 5 polished maps at the cap sets `CountLimit::detected_at_path` on the belief and the summary, latched for the epoch, shown in the stop report, the live view and the inspector; a warning only, the cap is never raised automatically. A blocked-birth search at the cap and the prequential mismatch were measured and rejected (both fire on real captures with the right count).
 - Dynamic count (P25, `--learn-planets`, `learn_planets`, `EINSTEINBOT_LEARN_PLANETS`; `estimator/count.rs`): off by default (the prior stays the default); `--planets N` alone is never adjusted, `--planets N --learn-planets` starts learning from `N` (P26); the estimator fixes `N` (start 24) and, on polished maps, raises it by one when the count-limit warning holds (the warning then starts over in the same map) and lowers it by one on the too-high signal: `K < N`, correction below `TOO_HIGH_ACCELERATION` (0.01) on the last 8 polished maps (a gated one counts as below), `K` unchanged for 8, and `N f / (N - K) < 1` with `f` the fraction of candidate centres farther than 200 from every observed tick and off the found planets (`Coverage`; the likelihood ratio of `N - 1` over `N` for uniformly placed hidden planets); never below the highest count a raise reached (no oscillation); the learned count carries across the session's maps (`Estimator::carry_count`, `reset`) and is shown in `EstimatorSummary::learned`, the stop report and the live view.
 - Count prior and posterior (P26, `count.rs`): the dynamic count carries `LearnedCount::prior` (24 ± 4 or `N` ± 4 at the start; after each map re-centred on the count in use and one sd narrower when the map had `CARRY_MIN_PATHS` (32) paths, never below `MIN_SD` 0.5; `--no-carry-planets` / `carry_planets` / `EINSTEINBOT_CARRY_PLANETS` start every map afresh); `CountPosterior` = prior x `C(N, K) f_eff^(N - K)` within `lower..=upper` (the highest raise; this map's too-high lowering), `f_eff = f^MISS_EXPONENT` (1.5, calibrated) with `f` the mean detectability-weighted miss probability over possible centres. The posterior does not set the count the estimator fits with (the ±1 signals keep that role: the posterior cannot tell unreached planets from planets the search has not found yet, and its mode would cap births at `K`); it drives the fog.
+- Observed spawns restrict possible unseen centres and radii in fog without changing the count estimate.
 - Fog of war (P26, `estimator/fog.rs`): unseen planets = the posterior's `N - K`, located by `P_miss(d - 30)` (logistic centre 38, scale 8, fitted on recorded maps; `d` the distance to the nearest observed tick, none within 20 or overlapping a found planet); `MapBelief::unseen_risk_at` (P(an unseen centre within 100)) and `unseen_pull_at` (Campbell RMS pull, centres within 400); the belief records `fog_model`, `paths_fitted` and a `fog` summary, and `estimator::unseen_fog` rebuilds it; per-path information is the drop of `E[N - K] H(pi)` bits (`fog_timeline`), split into planet found and space ruled out. A heuristic with measured calibration (`fog_calibration`, P26 results), diagnostics only: targeting does not use it yet; known-planet covariance stays a separate layer.
 
 ## Shutdown and live publication
@@ -97,6 +107,11 @@ sequenceDiagram
 - The live publication path does no per-path re-simulation: `model_position_rmse` is not computed live (always `None`; offline tools use `estimator::position_rmse`). The observed ticks are stamped incrementally (`noise::TickMask`), the model-error estimate memoizes each series' likelihood per model, and the residual correction smooths paths in parallel; all exact.
 
 ## Target selection and shot verification
+
+Standard play caps speed at 10 when exactly two players are visible,
+there is no belief or trajectory coverage, no known shot from our placement
+and no own projectile in flight. This also applies to prepared verification.
+Flex modes keep their own rules.
 
 For exact shots through `simulate_shot_with_players`, each worker starts with
 the original gravity loop. Below 12 planets it always uses that loop.

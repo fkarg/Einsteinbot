@@ -13,8 +13,7 @@ cargo run --release --bin devtool -- eval --world capture:186 --paths 60 --mode 
 
 Use [`devtool schedule`](usage.md#devtool) to measure publication under timed
 arrivals. Use a recorded decision's belief when the question is what was
-actually available to the player. The dated results at the end used historical
-builds and commands.
+actually available to the player. The [research archive](research-archive.md) records the historical builds and commands.
 
 ## Objective and scope
 

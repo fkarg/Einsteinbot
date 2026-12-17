@@ -2,17 +2,23 @@
 
 Optional mathematical detail for [How Einsteinbot learns and aims](how-it-works.md). This page derives the gravity measurements, likelihood, and model selection. See the [runtime contracts](runtime-contracts.md) for operational invariants and [benchmarks](benchmarks.md) for measurements.
 
+Both solvers measure bends (§§1–2). [Sparse discovery](#sparse-discovery)
+asks which new planet would explain a pattern across many paths. The
+ordinary estimator (§§3–5) asks whether a change to the current map is
+worth its complexity given the noise. [Selection rules](runtime-contracts.md#where-the-state-lives)
+determine which map reaches targeting.
+
 ## Terms
 
 These terms are also used in the benchmark report.
 
 - **Path**: the positions of one shot, one per game tick, from launch to termination. The server broadcasts the path when it finishes.
-- **Map**: one set of planets. The server switches to a new map from time to time, usually without saying so. A **map boundary** is the moment the bot detects a switch; it then forgets everything about the old map.
+- **Map**: one set of planets. The server switches to a new map from time to time, usually without saying so. A **map boundary** is the moment the bot detects a switch; it resets the active fit, though a learned count prior can carry over.
 - **End card**: the scoreboard shown when a round ends. The server stops moving shots then, so the bot stops firing.
 - **Belief**: the bot's current estimate of the map, a list of planets with centre, radius, and mass. The estimator **publishes** as it fits new paths. Targeting aims with a published snapshot.
-- **Row, residual**: each tick of a path gives one equation, a *row*, that compares the observed bend of the path with the bend the belief predicts there. The *residual* is observed minus predicted.
+- **Row, residual**: each usable interior tick of a path gives one equation, a *row*, that compares the observed bend of the path with the bend the belief predicts there. The *residual* is observed minus predicted.
 - **Unseen planets**: true planets the belief does not contain yet.
-- **Fog of war**: where unseen planets could still be: per place, the chance that an unseen planet's centre lies within 100 units ([fog of war](benchmarks.md#estimator-fog-of-war)).
+- **Fog of war**: where unseen planets could still be: per place, the estimated chance that an unseen planet's centre lies within 100 units ([fog of war](benchmarks.md#estimator-fog-of-war)).
 - **Birth, death**: the search adding a planet to the belief or removing one.
 - **Evidence**: the score that decides how many planets the belief has: how well the map explains the rows, minus a penalty per planet ([section 4](#4-model-selection-how-many-planets)).
 - **Cap**: the most planets the belief may hold. See [planet-count settings](usage.md#planet-count).
@@ -39,7 +45,7 @@ The engine integrates with velocity Verlet at $n = 25$ substeps of length $h$ pe
 
 ### 2. Rows: compare fields, not simulated paths
 
-Velocity Verlet has the exact identity $x_{m+1} - 2x_m + x_{m-1} = h^2 a(x_m)$, where $x_m$ is the position after substep $m$. Tick $s$ ends at substep $ns$, so the reported tick position is $X_s = x_{ns}$. Summing the identity over one tick gives
+Velocity Verlet has the exact identity $x_{m+1} - 2x_m + x_{m-1} = h^2 a(x_m)$, where $x_m$ is the position after substep $m$. Tick $s$ ends at substep $ns$, so the reported tick position is $X_s = x_{ns}$. Combining the differences over two adjacent ticks gives
 
 ```math
 X_{s+1} - 2X_s + X_{s-1} = h^2 \sum_{\lvert i\rvert < n} \bigl(n - \lvert i\rvert\bigr)\, a\bigl(x_{ns+i}\bigr).
@@ -61,7 +67,53 @@ Each such equation is one row. The server does not report the substep positions,
 
 - A row depends only on the field within one tick of the path, so an error early in a path does not spread to later rows.
 - The residual (left side minus right side) is a smooth function of $\theta$, and its derivatives (the Jacobian $J$) have closed forms.
-- Every observed tick is data.
+- Regular interior ticks contribute measurements even on paths that never hit anything. The ordinary fit drops duplicate launch and terminal samples and needs five regular points. It can approximate the sum with three nodes for distant planets.
+
+### Sparse discovery
+
+Think of a candidate planet as a pattern of arrows, one pull at every
+sample. A candidate earns credit when its arrows point along many of
+the remaining errors. It gets less credit for a pattern we could already
+produce by moving the planets on the map.
+
+[`sparse.rs`](../src/estimator/sparse.rs) takes up to 300 evenly spaced
+windows. For a bend $B=X_{s+1}-2X_s+X_{s-1}$, approximate the triangular
+average above by sampling a parabola at the middle tick (weight .584)
+and two points on either side (weight .208 each). Multiply each vector
+error by $1/(1+\lVert B\rVert^2)$ before squaring to limit the influence
+of sharp bends where that approximation is weakest.
+
+**Which planet to try next?** On up to 160 windows, stack the weighted
+errors into $e$. Let $J$ describe how the predicted pulls change when
+we adjust existing planets. For a trial centre on a 30-unit grid, $a$
+is the weighted pull of a unit mass at the window middles. With mass $m$
+and small changes $u$ to existing planets, minimize
+
+```math
+\lVert e-Ju-ma\rVert^2+u^\top D u.
+```
+
+The positive diagonal $D$ discourages large changes. Solving for $u$
+leaves a quadratic in $m$. Define
+
+```math
+P=I-J(J^\top J+D)^{-1}J^\top,\quad b=a^\top P e,\quad q=a^\top P a.
+```
+
+The predicted drop in loss is $2mb-m^2q$. For $b>0$, try $m=b/q$
+clipped to 800–6400 (radii 20–40), with a numerical floor on $q$.
+With no planets yet, $P=I$ and this is just fitting one arrow pattern.
+The implementation uses a Cholesky solve and never builds the full $P$.
+
+**What keeps the planet?** The grid only supplies starting points.
+Try up to three candidate regions. Adjust all centres and radii continuously
+and accept a drop greater than 2.5% in weighted squared error if centres
+remain at least 36 units apart and sampled middles stay farther than
+$r-5$ from each centre. These are loose checks. Two disks can still overlap.
+Discovery stops at 32 planets or earlier when the error is small or no
+trial qualifies. Refined mode spends up to 24 extra attempts on up to
+1,200 windows with the same geometry checks, keeping the original fit
+if those checks fail. [Measured tradeoffs](benchmarks.md#live-policy-comparisons)
 
 ### 3. Likelihood: what the residuals really are
 
@@ -135,7 +187,7 @@ A planet is born only from path data ([`src/estimator/search.rs`](../src/estimat
 
 1. **Seed.** Place a candidate where the unexplained mean acceleration of the rows is most significant. The residual points at the missing mass, and $|a| = m/d^2$ gives its distance for a few trial radii.
 2. **Fit alone.** Fit the candidate against what the current planets leave unexplained.
-3. **Refit jointly.** Refit the best seeds together with all planets.
+3. **Refit jointly.** Refit the leading candidate together with all planets.
 4. **Adopt on evidence.** Keep the best one if the evidence rises.
 5. **Death trial.** Drop a weak planet, refit, and compare.
 
@@ -148,11 +200,11 @@ full-row refit, also called the *polish*, refines the published parameters and
 estimates their local covariance. The [runtime contract](runtime-contracts.md#estimator-and-residual-field)
 describes the work budgets and publication order.
 
-**Solver.** Every fit is Levenberg-Marquardt, the standard method for nonlinear least squares, in logistic coordinates that keep each centre and radius in its allowed range. It is a port of Moré's MINPACK trust region ([`src/estimator/lm.rs`](../src/estimator/lm.rs)) whose QR factorization of the whitened Jacobian $J$ is computed in parallel, one block of paths at a time. That gives the same pivoted QR as the dense method, without forming $J$ in one piece or the normal equations $J^\top J$ ([P12b results](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md)).
+**Solver.** The ordinary planet fit is Levenberg-Marquardt, the standard method for nonlinear least squares, in logistic coordinates that keep each centre and radius in its allowed range. It is a port of Moré's MINPACK trust region ([`src/estimator/lm.rs`](../src/estimator/lm.rs)) whose QR factorization of the whitened Jacobian $J$ is computed in parallel, one block of paths at a time. That gives the same pivoted QR as the dense method, without forming $J$ in one piece or the normal equations $J^\top J$ ([P12b results](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md)).
 
 ### 6. Aiming on an imperfect map
 
-**Residual correction.** While the map is incomplete, the model-error process of section 3 is not just noise. Given a path's residuals, a Kalman filter (forward) plus a Rauch-Tung-Striebel smoother (backward) gives the exact posterior mean of the unexplained field along that path ([`src/estimator/residual.rs`](../src/estimator/residual.rs)). Targeting adds that correction to the planet field near observed paths. Spreading it off the paths (Matérn-3/2 decay at the correlation length $\ell$ on a 15-unit grid, zero near planets) is a heuristic, not a 2-D posterior. When the largest process sd, $100s/\max(\rho_0, 20)$, is below $2\times10^{-4}$ (about one unit of drift over 100 ticks), as on a complete map, the correction is neither built nor applied.
+**Residual correction on ordinary maps.** While the map is incomplete, the model-error process of section 3 is not just noise. Given a path's residuals, a Kalman filter (forward) plus a Rauch-Tung-Striebel smoother (backward) gives the exact posterior mean of the unexplained field along that path ([`src/estimator/residual.rs`](../src/estimator/residual.rs)). Targeting adds that correction to the planet field near observed paths. Spreading it off the paths (Matérn-3/2 decay at the correlation length $\ell$ on a 15-unit grid, zero near planets) is a heuristic, not a 2-D posterior. When the largest process sd, $100s/\max(\rho_0, 20)$, is below $2\times10^{-4}$ (about one unit of drift over 100 ticks), as on a complete map, the correction is neither built nor applied.
 
 Shot selection uses this field to generate and verify candidates. For current
 ranking, opponent forecasts, and fallback rules, see the

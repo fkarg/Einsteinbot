@@ -1,151 +1,113 @@
 # How Einsteinbot learns and aims
 
-In NewtonWars, planets bend shots and stop them on contact. A competitive server
-usually keeps those planets hidden, but broadcasts the paths of finished shots.
-Einsteinbot learns from everyone's shots. As more of the battlefield gets sampled,
-the bot can aim through parts of the map where an earlier shot would have been a guess.
-
-```mermaid
-flowchart LR
-    A[Completed shot paths] --> B[Estimate local pull from each bend]
-    B --> C[Fit planets and publish a map snapshot]
-    C --> D[Propose and verify shots]
-    D --> E[Send when the shot can fire]
-    E --> A
-```
+You can see your opponent, but the planets between you are hidden. The first shot curves away. Even if
+it misses, everyone now knows something about the gravity along its path.
+NewtonWars sends the positions of each finished shot to all the bots.
 
 ## Read gravity from the path
 
-Compare three consecutive samples from a shot. The first two tell us where the
-shot would go if it kept the same velocity. The difference at the third sample
-shows how it bent.
+![Three positions along a shot. The gap between where it would coast and where it goes points toward the hidden planet. A second bend narrows the possible location.](images/bends.svg)
 
-```text
-first sample     second sample    third if velocity stayed constant
-     o----------------o----------------+
-                                       |
-                                       v  measured bend
-                                       o  observed third sample
-```
+A tick is one step of game time. Take two dots one tick apart.
+Repeat the same step to predict the third dot. The gap between your prediction and the real dot tells you how
+gravity changed the shot. Do this all along the path and you get a
+trail of little arrows. In the right panel we moved each arrow back
+to the middle dot of its three samples to show the direction of pull there.
 
-The bend suggests a direction to look for missing mass. Another shot passing
-from a different direction can help locate the source.
+One arrow could come from a small nearby planet or a larger one farther
+away. An arrow from another part of the curve helps narrow the search. In a real round
+several planets pull at once, so each arrow shows their combined effect.
+The bot looks for a collection of planets that explains many arrows together.
 
-The important shortcut is to **evaluate gravity along the path the server already
-measured**. If the bot started at the launch point and simulated every proposed
-map, an early error would move the simulated shot off course and change the
-gravity it samples later. Using the measured path keeps each comparison local
-and makes it cheap enough to try many maps. The server reports positions once
-per tick, so the bot estimates the positions between reports and compares the
-bend against a weighted average of the pull there. [Physics and derivation](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
+Why measure bends instead of replaying the whole flight on every possible
+map? A small mistake near launch can send a simulated shot past the wrong
+side of a planet. Everything after that looks wrong too. Measuring each
+bend **where the shot actually went** keeps the next observation useful.
+
+[Derive the bend from the server's physics](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
 
 ## Explain the bends with a few planets
 
-The estimator starts with an empty map. It refits nearby planets when a new path
-arrives, then uses spare time to try adding or removing planets. To propose a
-new planet, it looks for places where its current map leaves a strong bend
-unexplained. It tries a few sizes and distances in the direction of the missing
-pull, fits promising candidates alongside the planets it already knows, and
-keeps changes that earn their complexity. A shot ending at a suspected surface
-can help place that surface once the path supports a planet there.
+Think of sketching a map in pencil. With every new path, the **ordinary
+estimator** nudges nearby planets to line up with the observations.
+If it consistently underestimates the pull in one direction, it tries
+adding a planet there. A path ending at a suspected surface helps pin
+down the radius. A path that went straight through the supposed planet
+is a reason to reconsider it.
 
-A long, smooth bend can leave a series of similar errors. Treating every sample
-in that series as a separate vote makes it too easy to add a planet that merely
-patches up a stretch of one path. The noise model accounts for shared position
-samples and for the smooth pull of distant missing planets. A sharp nearby bend
-still gives the search a reason to look for a new planet. [Noise model and map scoring](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are)
+There's a trap here. One long, gentle curve might give a hundred arrows
+pointing the same way. Treat them as a hundred independent clues and
+almost any little planet that improves the fit looks convincing.
+The ordinary estimator gives less weight to repeated evidence like this.
+[How the noise model works](estimator-and-targeting.md#3-likelihood-what-the-residuals-really-are)
 
 ## Use the map while it is still incomplete
 
-A single bot with the default planet prior runs two estimators in the
-opening. If ordinary estimation has multiple workers, sparse discovery
-ends at 96 completed paths and ordinary takes over. With a single
-estimator worker, sparse discovery and refinement continue throughout
-the map.
+Suppose the first shots suggested one big planet. A later shot curves
+between two smaller ones. Moving the big planet a little at a time may
+never fix that mistake.
 
-The **sparse solver** repeatedly starts from an empty map. It looks for a
-small set of masses that explain the observed pull, discounting the part
-that moving existing planets could already explain. This can give an
-accurate field along observed shots even with a few misplaced disks.
-It uses up to 300 acceleration samples to discover planets. With a
-single estimator worker it then adjusts their centers and radii together
-on up to 1,200 samples. It keeps the
-original fit if this last step puts centers too close together or a
-sampled path too far inside a disk.
+That's why a single bot with default settings also makes fresh sketches.
+The **sparse solver** starts with a blank map and asks which few planets
+would explain the most bends. It first estimates how much of the bend it could explain by moving
+existing planets. Then it looks for a new planet to explain the rest.
+A coarse grid helps find starting points. The fitted centres can move
+anywhere between grid points.
 
-The continuing sparse worker fits after 5, 8, 12, 16, 24, 32, 44, 60, 96 and 128
-distinct completed paths, then every 64. If it falls behind, it skips
-intermediate fits but keeps the observations. The ordinary estimator
-continues learning from trajectories, spawns and contacts. It provides
-the fallback until the first sparse result arrives.
+A client is one player. A worker is a thread helping that player fit the
+map. The bot picks the worker count automatically at startup. With one
+to three visible logical CPUs the ordinary estimator gets one worker.
 
-With one estimator worker, from 96 paths onward the bot prefers the
-ordinary map when the estimated
-strength of the remaining gravity is below the existing threshold for
-residual correction. Otherwise it keeps using sparse. It checks each new
-decision because later observations can reveal missing planets.
-[Why the two fits differ](late-mechanism.md) · [Full-game tests](whole.md)
+| When | Which sketch guides the shot? |
+| --- | --- |
+| First few shots | Ordinary. The first fresh fit starts after five distinct finished paths. |
+| Once a fresh map is ready | Sparse. Ordinary keeps learning in the background. |
+| From 96 paths with several ordinary workers | Ordinary takes over for the rest of the map. |
+| From 96 paths with one ordinary worker | The bot keeps refining sparse. It chooses ordinary for any aim where ordinary reports very little unexplained gravity. |
 
-Targeting uses one complete map per decision. On the ordinary map it
-can also account for gravity the planets leave unexplained.
-Near observed paths, it can add a **residual correction**: a small extra pull
-inferred from bends the fitted planets still leave unexplained. This changes
-the simulated flight, while the planet disks still determine where that flight
-can collide with a surface.
+With more workers the ordinary fit can often catch up. The cutoff is a
+choice tested in games, and a low estimate of missing gravity can be wrong.
+[Compare the results](benchmarks.md#live-policy-comparisons) ·
+[See the sparse maths](estimator-and-targeting.md#sparse-discovery)
 
-There are several ways a map can be uncertain. A known planet may be weakly
-pinned down. A remote area may have seen too few shots to rule out a missing
-planet. A route may be sensitive enough that a small change in pull turns a hit
-into a miss. The inspector shows fit uncertainty and unseen-planet risk
-separately. The live estimator publishes one best map, and its fog and local
-fit uncertainty leave some alternative maps unexplored. [Inspect a recorded decision](map-inspector.md#inspection) · [Residual correction](estimator-and-targeting.md#6-aiming-on-an-imperfect-map)
-
-A player spawn also tells us where a planet cannot fit. When a distinct path
-finishes, the estimator remembers the current player positions for this map.
-The fog layer excludes centres too close to a spawn and allows only smaller
-planets nearby. That changes the estimated pull of unseen planets while
-leaving the fitted field and the estimated planet count alone.
-[Spawn evidence and replay results](experiment-guide.md#spawn-positions-as-map-evidence)
-
-## Search ahead and check before firing
-
-When the bot sees just one opponent and has no map or trajectory
-coverage yet, it caps its first shot at speed 10. This leaves energy
-for a second attempt. The usual speed range returns as soon as our
-shot is in flight. A new map can trigger a new probe. The cap applies
-to standard play, including prepared shots. Flex modes keep their own
-rules. [Duel opening experiments](duel-speed.md#slower-blind-openers)
-
-The bot proposes angles and integer launch speeds. Faster shots cost more
-energy, so it considers both flight time and how long it would take to afford
-the shot. Short flights give errors less time to accumulate and opponents less
-time to move or die. A shortlist of predicted hits can be reordered by a small
-learned model that looks at the route's clearance, coverage, and sensitivity to
-the residual correction. Ordinary search also forecasts whether another
-projectile will reach the target first.
-
-The default background worker starts sweeping possible routes at placement and
-hands useful candidates to ordinary search. On mature maps a faster integrator
-also helps put promising controls first. The bot checks proposed hits with the
-server's smaller physics steps and the known player positions. An aim can become
-stale while it runs, so the client checks the live state before sending. It also
-tracks energy between replies and can schedule a shot just before the server will
-have enough energy to fire it. [Shot selection and firing rules](runtime-contracts.md#target-selection-and-shot-verification)
+## What can still go wrong?
 
 ![Shot review showing the dashed predicted path and the white observed path diverging near a planet](images/viewer-57-d937.jpg)
 
-*On capture 57, decision 937, the bot predicted a player hit. The actual shot
-hit a planet. The prediction uses the belief available at aim time.*
+*Capture 57, decision 937. Follow the dashed prediction and the white
+flight. The bot expected to hit a player. It hit a planet.*
 
-## See where these ideas hold up
+Predicting a curve and knowing where a solid surface begins are different
+problems. The ordinary map can add a little extra pull near observed paths
+where its planets alone can't explain a bend. This **residual correction**
+can steer a shot better, but it can't tell the bot what the shot will crash into.
 
-A map can predict gravity well along observed corridors and still miss planets
-elsewhere. A hit on a disclosed map held still in replay can disappear in a live
-round when a player moves or another shot arrives first. The project measures
-field accuracy, trajectory error, shot outcomes, and live game strength
-separately. Disclosed planets are used to grade these experiments, with an
-explicit oracle mode available for local targeting diagnosis.
+The [inspector](map-inspector.md#layers) separates two kinds of doubt on
+ordinary maps. **Fit uncertainty** asks how much a planet we found could
+move while still explaining the shots. **Fog** asks where a planet could
+still be hiding. Even a player appearing on the map helps clear fog.
+A planet big enough to cover the spot where the player appeared would have prevented it.
+Low fog alone cannot guarantee a safe route.
 
-- Read the [benchmarks](benchmarks.md) for what improved and under which conditions.
-- Browse [experiments and lessons](experiment-guide.md) for ideas that failed, helped in replay only, or earned a place in the default.
-- Use the [estimator scorecard](estimator-evaluation.md) or [tournament protocol](tournament.md#9-history-and-strength-tournament-protocol) to understand how comparisons are made.
+## Search ahead and check before firing
+
+**A faster shot can arrive later.** Suppose we can fire now and hit in two seconds. A faster shot flies for
+one second but needs a second and a half of recharge. It arrives half a
+second later and leaves less energy for the next shot. If a rival will hit in 1.8 seconds, the bot should look for another target.
+
+![A timeline compares an immediate two-second flight with a one-second flight after 1.5 seconds of recharge.](images/recharge.svg)
+
+The bot starts exploring routes while it waits for energy. It checks
+promising angles and speeds using the server's small physics steps on
+the chosen map. It considers flight time, energy cost and projectiles
+already in the air. Sometimes its own shot is already on course and
+the best move is to wait. Before sending, the client checks whether
+the players are still where it expected them to be.
+
+In a one-on-one game with no map or paths yet, the bot deliberately
+limits the first shot's speed to save energy. In [paired games](experiment-guide.md#when-speed-costs-time)
+it could launch again about two seconds sooner.
+
+[Why these ideas survived testing](experiment-guide.md) ·
+[What more compute could buy](performance-ceilings.md) ·
+[Exact decision rules](runtime-contracts.md#target-selection-and-shot-verification)

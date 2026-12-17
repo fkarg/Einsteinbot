@@ -18,17 +18,38 @@ Run the bot, read its reports, and work with captures. For the ideas behind the 
 
 ## Local NewtonWars server
 
-The client does not start a server. From the NewtonWars checkout, the macOS source build is:
+If a server is already listening on port 3490, [join it](#running-the-client).
+Otherwise start the original [NewtonWars](https://github.com/Draradech/NewtonWars)
+in a separate terminal with a graphical desktop. If you do not already have the game,
+clone it from the Einsteinbot folder.
 
 ```sh
-cd ../NewtonWars
-./build-mac.sh
+git clone https://github.com/Draradech/NewtonWars.git ../NewtonWars
+```
+
+Enter the game folder with `cd ../NewtonWars`. Build once with the script for your system. The [macOS script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-mac.sh)
+uses the OpenGL and GLUT frameworks. The [Linux script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-linux.sh)
+needs GCC and the development files for OpenGL, GLU and GLUT.
+
+```sh
+./build-mac.sh    # macOS
+# ./build-linux.sh  # use this instead on Linux
+```
+
+Launch from the NewtonWars directory so the game can find its assets.
+
+```sh
 ./nw fullscreen 0 sendplanets 1 throttle 16
 ```
 
-- `sendplanets 1` is required if the server should disclose planet positions.
-- If a local server is already running, connect to it; do not start another copy.
-- Local NewtonWars connections may run side by side. `cargo run -- --clients 3` launches three parameter variants under one manager.
+Leave the game window open. In a second terminal in Einsteinbot, run
+`cargo run -- --clients 3` for a local match or `cargo run` to join another
+player. The bot waits until an opponent appears.
+
+These [server settings](https://github.com/Draradech/NewtonWars/blob/HEAD/config.c)
+request a window, disclose planets for comparison in the inspector and
+pace the game. Einsteinbot still learns from shots. Use `sendplanets 0`
+to hide the true map entirely.
 
 ## Running the client
 
@@ -419,7 +440,7 @@ predicted hits, including successful ones. All use the recorded roster.
   scores, not calibrated miss probabilities. Missing fog gives null.
 
 For one targeting client with the default planet prior, the regular
-binary keeps [refining sparse fits](whole.md) throughout the map when
+binary keeps [refining sparse fits](benchmarks.md#live-policy-comparisons) throughout the map when
 ordinary estimation has one worker. Otherwise it hands off at 96 paths.
 To compare policies run `devtool play-sparse MODE [client options]`. Mode
 `refined` forces the single-worker policy with timing logs. Mode `always` keeps
@@ -514,10 +535,3 @@ of its duration.
 | `--release` | comparing optimized runtime or measuring performance only |
 
 The Cargo `dev` profile uses `opt-level = 1` for Einsteinbot and `opt-level = 2` for dependencies. This modest optimization makes local CPU-heavy fitting less sluggish without applying maximum optimization across the dependency graph; it has not been benchmarked against the previous profile yet. Debug information and incremental compilation keep Cargo's defaults. Cargo notes that higher optimization can improve runtime at the cost of compile time, and recommends measuring levels for the project rather than assuming level 3 wins ([profile reference](https://doc.rust-lang.org/cargo/reference/profiles.html)).
-
-There is no faster linker and no reduced debug information. This checkout runs on macOS, and neither build timing nor debugger needs have been measured well enough to justify those tradeoffs. If build latency becomes a problem:
-
-- First separate clean-build, incremental-build and link time.
-- Reduced debug info (for example `debug = "line-tables-only"`) is a candidate if debug-info generation dominates, but it removes variable-level debugger detail.
-- A platform-specific linker is worth trying only if linking is a measured bottleneck. Do not add Linux-only `mold` settings to this macOS project.
-- Keep `opt-level = 3` for a benchmarked case, not as a blanket dev default.

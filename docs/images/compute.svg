@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 298" role="img" aria-labelledby="title description">
+  <title id="title">Geometric hits in historical replay</title>
+  <desc id="description">Compare within each column. Early on, changing the solver helps more than removing deadlines. Later both help about equally. Giving the true map still beats both.</desc>
+  <rect width="880" height="298" rx="14" fill="#101e30"/>
+  <g font-family="system-ui,sans-serif" font-size="18" fill="#f3f7ff">
+    <g font-weight="bold"><text x="20" y="35">Hits in replay</text><text x="232" y="35">8–29 paths</text><text x="560" y="35">30–59 paths</text></g>
+    <g fill="#cad7ea"><text x="232" y="61">203 decisions</text><text x="560" y="61">185 decisions</text></g>
+    <text x="20" y="104">Ordinary, timed</text>
+    <rect x="232" y="84" width="56" height="27" rx="3" fill="#91a7c7"/><text x="297" y="104">24</text>
+    <rect x="560" y="84" width="75" height="27" rx="3" fill="#91a7c7"/><text x="644" y="104">32</text>
+    <text x="20" y="154">Ordinary, finished</text>
+    <rect x="232" y="134" width="73" height="27" rx="3" fill="#b3c9e8"/><text x="314" y="154">31</text>
+    <rect x="560" y="134" width="160" height="27" rx="3" fill="#b3c9e8"/><text x="729" y="154">68</text>
+    <text x="20" y="204">Fresh sparse fit</text>
+    <rect x="232" y="184" width="164" height="27" rx="3" fill="#69e1de"/><text x="405" y="204">70</text>
+    <rect x="560" y="184" width="162" height="27" rx="3" fill="#69e1de"/><text x="731" y="204">69</text>
+    <text x="20" y="254">True map</text>
+    <rect x="232" y="234" width="251" height="27" rx="3" fill="#ffb357"/><text x="492" y="254">107</text>
+    <rect x="560" y="234" width="223" height="27" rx="3" fill="#ffb357"/><text x="792" y="254">95</text>
+  </g>
+</svg>
