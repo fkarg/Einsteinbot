@@ -17,6 +17,7 @@ mod hit_probability;
 mod prepared;
 mod report;
 mod schedule;
+mod sparse;
 mod targeting;
 mod wave;
 mod world;
@@ -29,6 +30,7 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   aim-pool-data   re-run the search on recorded decisions and export every ranked hit (JSON)
   play-short-angles  run the live client with verified shorter hit angles for a paired game
   play-full-angles  run the live client with the byte-budget angle fallback disabled
+  play-sparse 60|96|96-screen  run a single live client with asynchronous opening fits
   play-best        forecast BEST at impact on learned 60 Hz harness rounds
   play-wide        retry long predicted hits with a finer angular search
   play-fog-wait    wait on predicted hits with high cumulative fog exposure
@@ -43,11 +45,13 @@ const USAGE: &str = "Usage: devtool <subcommand> [options] (--help after a subco
   firing-replay   replay the firing step clock and energy ledger on recorded captures (JSON lines)
   games           independent games of a capture database (duplicate maps across captures merged)
   capture-report  recorded paths of a capture: repeats, coverage overlap, oracle path RMSE
+  sparse DB       score native opening fits on capture 2 with explicit referee evaluation
   schedule        the estimator under live timing: one path every MS of wall clock, publish lag";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
+        Some("sparse") => sparse::run(args),
         Some("aim-data") => aim_data::run(args),
         Some("aim-fractional-data") => aim_fractional::run(args),
         Some("aim-pilot") => aim_pilot::run(args),
@@ -56,6 +60,7 @@ fn main() {
         Some("play-short-angles") => play_angle_experiment(args, true),
         Some("play-full-angles") => play_angle_experiment(args, false),
         Some("play-reaim") => play_reaim(args),
+        Some("play-sparse") => play_sparse(args),
         Some("play-best") => play_targeting(args, |settings| settings.experiment_best = true),
         Some("play-wide") => play_targeting(args, |settings| settings.experiment_widen = true),
         Some("play-fog-wait") => {
@@ -128,4 +133,22 @@ fn play_angle_experiment(
     config.targeting_settings.disable_budget_angles = true;
     einsteinbot::client::run_with_route_preparation(&config, None)
         .map_err(|error| error.to_string())
+}
+
+fn play_sparse(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let (end, screen) = match args.next().as_deref() {
+        Some("60") => (60, false),
+        Some("96") => (96, false),
+        Some("96-screen") => (96, true),
+        _ => return Err("Usage: devtool play-sparse 60|96|96-screen [client options]".into()),
+    };
+    let Some(mut config) = einsteinbot::config::load_args(args)? else {
+        return Ok(());
+    };
+    if config.clients != 1 || !config.targeting || config.dummy || config.oracle_map_for_policy {
+        return Err("sparse trial requires one ordinary targeting client".into());
+    }
+    config.targeting_settings.sparse_until = Some(end);
+    config.targeting_settings.sparse_screen = screen;
+    einsteinbot::client::run(&config).map_err(|error| error.to_string())
 }

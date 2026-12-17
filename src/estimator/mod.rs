@@ -33,6 +33,7 @@ mod rebuild;
 mod residual;
 mod rows;
 mod search;
+pub mod sparse;
 mod tuning;
 mod window;
 mod work;

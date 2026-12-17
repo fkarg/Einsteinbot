@@ -1,4 +1,5 @@
 mod connect;
+mod opening;
 mod recording;
 mod routes;
 mod startup;
@@ -524,6 +525,7 @@ fn run_session(
     let mut binary_started = false;
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
+    let mut opening = targeting_settings.sparse_until.map(opening::Opening::start);
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let mut target_wake = None;
     let mut aim = if aiming {
@@ -795,6 +797,9 @@ fn run_session(
                         }
                         tally.lock().unwrap().new_map();
                         oracle_belief = None;
+                        if let Some(o) = &mut opening {
+                            o.reset();
+                        }
                         if let Some(change) = board.new_map() {
                             report_board_change(&event_log, name, now_ms, change, "new_map")?;
                         }
@@ -871,6 +876,9 @@ fn run_session(
                                 | ServerEvent::PlayerLeave { .. }
                         )
                     {
+                        if let Some(o) = &mut opening {
+                            o.observe(&event, received_at);
+                        }
                         map_feed.observe(&event)?;
                     }
                     let own_energy = match &event {
@@ -1154,6 +1162,11 @@ fn run_session(
                 }
             }
 
+            if opening.as_mut().is_some_and(opening::Opening::poll)
+                && let Some(r) = &mut routes
+            {
+                r.reset();
+            }
             // D11: no map wait. The search uses the latest published belief; the fire-time check
             // stays exact on roster and own state (D5). After a boundary the live map must belong
             // to the new round (never the previous epoch's belief) and the roster must be usable.
@@ -1176,17 +1189,24 @@ fn run_session(
                     || !firing.armed())
                 && let Some(request) = firing.search_request(now)
             {
-                let (progress, belief, report) = if oracle_map_for_policy {
+                let (mut progress, mut belief, mut report) = if oracle_map_for_policy {
                     (map_feed.progress(), oracle_belief.clone(), None)
                 } else {
                     map_feed.snapshot_with_progress()
                 };
                 let full_search_only = std::mem::take(&mut full_search_next);
-                let map_source = if oracle_map_for_policy {
-                    "oracle"
-                } else {
-                    "online"
-                };
+                let map_source =
+                    if let Some(b) = opening.as_ref().and_then(opening::Opening::belief) {
+                        belief = Some(b.clone());
+                        // The ordinary publication and its cached flights refer to a different map.
+                        progress.belief_version = None;
+                        report = None;
+                        "sparse"
+                    } else if oracle_map_for_policy {
+                        "oracle"
+                    } else {
+                        "online"
+                    };
                 let mut state = bot_state.snapshot_for_aim();
                 state.set_map_belief(belief.clone());
                 state.set_clock_ms(now_ms);
@@ -1272,9 +1292,18 @@ fn run_session(
                     .then_some(())
                 })?;
                 let mut state = bot_state.snapshot_for_aim();
-                state.set_map_belief(belief);
+                let sparse = opening.as_ref().and_then(opening::Opening::belief);
+                state.set_map_belief(sparse.cloned().or(belief));
                 state.set_clock_ms(now_ms);
-                Some((progress.epoch, progress.belief_version, state))
+                Some((
+                    progress.epoch,
+                    if sparse.is_some() {
+                        None
+                    } else {
+                        progress.belief_version
+                    },
+                    state,
+                ))
             };
             let early = route_pool.is_some_and(|pool| pool.wave);
             routes.start(targeting_settings, || snapshot(early));
@@ -1528,6 +1557,7 @@ impl TargetWorker {
                             &mut policy
                         };
                         policy.aim_pressure = job.progress.aim_pressure;
+                        policy.sparse_screen = settings.sparse_screen && job.map_source == "sparse";
                         policy.reaim_search = match job.trigger {
                             Trigger::Roster | Trigger::Reaim => settings.reaim_search,
                             _ => Default::default(),
@@ -2279,7 +2309,10 @@ mod tests {
 
     #[test]
     fn worker_uses_the_current_jobs_pressure_for_early_screening() {
-        let settings = TargetingSettings::default();
+        let settings = TargetingSettings {
+            sparse_screen: true,
+            ..Default::default()
+        };
         let (_wake, notify) = TargetWake::pair().unwrap();
         let mut worker =
             TargetWorker::spawn(TargetingPolicy::new(settings), settings, None, notify).unwrap();
@@ -2298,11 +2331,12 @@ mod tests {
             },
             None,
         );
-        for (paths, aim_pressure, screened) in [
-            (15, true, false),
-            (16, false, false),
-            (16, true, true),
-            (16, false, false),
+        for (paths, aim_pressure, map_source, screened) in [
+            (8, false, "sparse", true),
+            (15, true, "online", false),
+            (16, false, "online", false),
+            (16, true, "online", true),
+            (16, false, "online", false),
         ] {
             belief.paths_fitted = Some(paths);
             state.set_map_belief(Some(belief.clone()));
@@ -2325,12 +2359,15 @@ mod tests {
                     energy: 25.0,
                     outlook: None,
                     trigger: Trigger::Start,
-                    map_source: "online",
+                    map_source,
                     capture_id: None,
                 })
                 .unwrap();
             let result = worker.results.recv_timeout(Duration::from_secs(2)).unwrap();
             worker.active.take();
+            let recorded = target_diagnostic(&result, 8, (0., 0.), None);
+            assert_eq!(recorded["map_source"], map_source);
+            assert_eq!(recorded["map_belief"]["paths_fitted"], paths);
             assert_eq!(result.outcome.choice.unwrap().predicted_victim, Some(2));
             assert_eq!(result.outcome.candidates <= 8, screened);
         }

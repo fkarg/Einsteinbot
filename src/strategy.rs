@@ -849,6 +849,11 @@ pub struct TargetingSettings {
     /// Devtool only. Wait on a predicted hit with a high summed fog risk.
     #[serde(skip)]
     pub experiment_fog_wait: bool,
+    /// Devtool only. Use sparse fits until this many distinct paths arrive.
+    #[serde(skip)]
+    pub sparse_until: Option<usize>,
+    #[serde(skip)]
+    pub sparse_screen: bool,
     #[serde(skip)]
     pub reaim_search: ReaimSearch,
     /// Disable the live budget fallback for devtool comparisons.
@@ -879,6 +884,8 @@ impl Default for TargetingSettings {
             experiment_best: false,
             experiment_widen: false,
             experiment_fog_wait: false,
+            sparse_until: None,
+            sparse_screen: false,
             reaim_search: ReaimSearch::Full,
             disable_budget_angles: false,
             flex: FlexRules::default(),
@@ -1163,6 +1170,7 @@ struct CandidateExperiment<'a> {
 
 pub struct TargetingPolicy {
     pub(crate) aim_pressure: bool,
+    pub(crate) sparse_screen: bool,
     pub(crate) reaim_search: ReaimSearch,
     settings: TargetingSettings,
     world: WorldParameters,
@@ -1186,6 +1194,7 @@ impl TargetingPolicy {
             world: WorldParameters::default(),
             pool: None,
             aim_pressure: false,
+            sparse_screen: false,
             reaim_search: settings.reaim_search,
             recorded_hits: RECORDED_HITS,
             ranker: Ranker::default(),
@@ -1990,7 +1999,7 @@ impl TargetingPolicy {
                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
             }
         };
-        let screen_after = if self.settings.experiment_widen {
+        let screen_after = if self.settings.experiment_widen || self.sparse_screen {
             0
         } else if self.aim_pressure {
             16
