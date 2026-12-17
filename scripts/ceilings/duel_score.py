@@ -124,8 +124,14 @@ def analyze(directory, arm, check):
         decisions = diagnostics("target_decision")
         fired = [a["record"] for a in diagnostics("shot_fired")]
         choices = [d["choice"] for d in decisions if d["choice"] and d["firing"]]
+        times = [
+            t
+            for (t,) in db.execute(
+                "SELECT timestamp_unix_ms FROM diagnostics WHERE kind='shot_fired' ORDER BY sequence"
+            )
+        ]
         menus = [h for d in decisions for h in d["decision"]["top_hits"]]
-        scale, v = (1.0, 0.0) if arm == "base" else (3.0, -1.0)
+        scale, v = (3.0, -1.0) if arm == "fast" else (1.0, 0.0)
         assert all(
             math.isclose(
                 h["score"],
@@ -153,6 +159,16 @@ def analyze(directory, arm, check):
                 and h["killer"] == "Einstein"
                 and h["victim"] == "Gravitoast"
                 for h in hits
+            ),
+            "first_speed": shots[e][0] if shots[e] else None,
+            "second_ms": times[1] - times[0] if len(times) >= 2 else None,
+            "first_kill_tick": min(
+                (
+                    h["step"]
+                    for h in hits
+                    if h["killer"] == "Einstein" and h["victim"] == "Gravitoast"
+                ),
+                default=None,
             ),
             "shots": len(shots[e]),
             "speed": mean(shots[e]),

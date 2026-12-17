@@ -430,10 +430,11 @@ impl TargetingPolicy {
         let origin = state.player_positions.get(&own)?;
         let now = state.clock_ms.unwrap_or_default();
         let players = roster(state);
+        let limit = self.velocity_limit(state, energy);
         let eligible = routes
             .iter()
             .filter(|route| {
-                energy >= f64::from(route.hit.velocity)
+                route.hit.velocity <= limit
                     && state.player_positions.get(&route.victim) == Some(&route.position)
                     && !state.is_known_shot(route.hit.velocity, route.hit.angle_degrees)
             })
@@ -1005,6 +1006,13 @@ mod tests {
         let (policy, players) = (TargetingPolicy::default(), roster(&state));
         let routes =
             [12, 7].map(|velocity| policy.trace(&state, &players, velocity, 0.0, 2).unwrap());
+        // The same routes are subject to the opening cap until we have a map.
+        let blind = policy
+            .verify_routes(&state, 12., &routes, true, None)
+            .0
+            .unwrap();
+        assert_eq!(blind.choose(&state, 12., 0).choice.unwrap().velocity, 7);
+        state.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
         for (settings, expected_velocity) in [
             ("{}", 12),
             (r#"{"velocity_cost_ticks":4.0}"#, 7),
@@ -1081,6 +1089,8 @@ mod tests {
         state.observe(&ServerEvent::OwnId { player_id: 1 });
         state.set_player_position(1, Point { x: 100.0, y: 100.0 });
         let policy = TargetingPolicy::default();
+        // These long routes require a known field, outside the blind opener.
+        state.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
         let angle = 0.5f64.to_radians();
         for (distance, fractional) in [(300.0, false), (650.0, true)] {
             state.set_player_position(

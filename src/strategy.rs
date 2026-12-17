@@ -1362,6 +1362,17 @@ impl TargetingPolicy {
         }
     }
 
+    fn velocity_limit(&self, state: &BotState, energy: f64) -> i32 {
+        // Reserve energy for the next shot while the first blind duel probe flies.
+        let blind_duel = self.settings.flex == FlexRules::default()
+            && state.player_positions.len() == 2
+            && state.map_belief.is_none()
+            && state.covered_cells.is_empty()
+            && state.known_shots.own_life.is_empty()
+            && !state.has_own_projectile();
+        (energy.floor() as i32).min(if blind_duel { 10 } else { 50 })
+    }
+
     fn choose_candidates(
         &self,
         state: &BotState,
@@ -1390,7 +1401,7 @@ impl TargetingPolicy {
         if state.flex_projectile_limit_reached(rules) {
             return decision.waiting(WaitReason::FlexRestriction);
         }
-        let max_velocity = energy.floor().min(50.0) as i32;
+        let max_velocity = self.velocity_limit(state, energy);
         let (min_velocity, max_velocity) = if rules.fixed_speed {
             (flex::FIXED_SPEED, max_velocity.min(flex::FIXED_SPEED))
         } else {
@@ -3551,6 +3562,66 @@ mod tests {
         let choice = TargetingPolicy::default().choose(&state, 2.0).unwrap();
         assert_eq!(choice.reason, ShotReason::Hit);
         assert!((2.0..=4.0).contains(&choice.angle_degrees));
+    }
+
+    #[test]
+    fn only_the_first_blind_duel_shot_saves_energy() {
+        let policy = TargetingPolicy::default();
+        let speed = |state: &BotState| policy.choose(state, 20.).unwrap().velocity;
+        let mut state = flat_field_state();
+        assert_eq!(speed(&state), 10);
+        begin(&mut state, 1, 90., 10., 1000);
+        assert!(speed(&state.snapshot_for_aim()) > 10);
+        state.observe(&ServerEvent::ShotFin {
+            player_id: 1,
+            angle: 90.,
+            velocity: 10.,
+            // Even a single recorded point counts as a launch without coverage.
+            points: vec![Point { x: 100., y: 100. }],
+        });
+        assert!(speed(&state.snapshot_for_aim()) > 10);
+        state.start_new_map();
+        assert_eq!(speed(&state), 10);
+        state.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
+        assert!(speed(&state) > 10);
+        let mut observed = flat_field_state();
+        observed.observe(&ServerEvent::ShotFin {
+            player_id: 2,
+            angle: 90.,
+            velocity: 10.,
+            points: vec![
+                Point { x: 500., y: 100. },
+                Point { x: 500., y: 90. },
+                Point { x: 500., y: 80. },
+            ],
+        });
+        assert!(speed(&observed.snapshot_for_aim()) > 10);
+    }
+
+    #[test]
+    fn blind_probe_can_fall_short_and_yields_to_a_larger_roster() {
+        let mut state = flat_field_state();
+        state.set_player_position(2, Point { x: 1960., y: 920. });
+        let policy = TargetingPolicy::default();
+        let probe = policy
+            .choose(&state, 20.)
+            .expect("probe beyond the search horizon");
+        assert!(!probe.predicted_hit);
+        assert!(probe.velocity <= 10);
+        state.set_player_position(3, Point { x: 300., y: 100. });
+        assert!(policy.choose(&state, 20.).unwrap().velocity > 10);
+    }
+
+    #[test]
+    fn flex_duel_uses_its_own_speed_rules() {
+        let policy = TargetingPolicy::new(TargetingSettings {
+            flex: FlexRules {
+                single_projectile: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(policy.choose(&flat_field_state(), 20.).unwrap().velocity > 10);
     }
 
     #[test]

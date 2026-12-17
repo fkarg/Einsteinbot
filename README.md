@@ -37,6 +37,12 @@ the same change lost a median 6.75 kills/min across 16 layouts, including
 the first eight. The bot retains the 96-path handoff with multiple
 estimator workers. Intermediate worker counts remain untested live.
 
+In [duels against Gravitoast](docs/duel-speed.md#slower-blind-openers),
+capping the first blind shot at speed 10 brought the second shot forward
+by a median 1.8–2.0 seconds. Across 12 fresh paired layouts at two and
+four CPUs, the median kill-rate difference was zero versus `b318a53`
+after averaging the two budgets per layout.
+
 In the earlier opening trial
 (`16418fd` policy versus ordinary estimation), the paired median gain
 was 4.5 kills in the first 15 seconds across 12 fresh layouts at rate 4

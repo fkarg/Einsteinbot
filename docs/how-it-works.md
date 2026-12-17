@@ -109,6 +109,13 @@ leaving the fitted field and the estimated planet count alone.
 
 ## Search ahead and check before firing
 
+When the bot sees just one opponent and has no map or trajectory
+coverage yet, it caps its first shot at speed 10. This leaves energy
+for a second attempt. The usual speed range returns as soon as our
+shot is in flight. A new map can trigger a new probe. The cap applies
+to standard play, including prepared shots. Flex modes keep their own
+rules. [Duel opening experiments](duel-speed.md#slower-blind-openers)
+
 The bot proposes angles and integer launch speeds. Faster shots cost more
 energy, so it considers both flight time and how long it would take to afford
 the shot. Short flights give errors less time to accumulate and opponents less

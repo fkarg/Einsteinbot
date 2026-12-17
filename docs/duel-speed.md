@@ -133,3 +133,58 @@ Build [duel_floor.rs](../scripts/ceilings/duel_floor.rs) as a temporary
 was unchanged between the study copy at `694b41b` and the live revision.
 Run [duel_summary.py](../scripts/ceilings/duel_summary.py) with
 `floor.jsonl` as its argument and `duel.csv` alongside the script.
+
+## Slower blind openers
+
+**Cap the first blind duel shot at speed 10.** This reserves energy
+for a second attempt without changing ordinary shot weights. The bot
+uses the visible roster at decision time. A third player who has yet
+to appear cannot influence the decision. The cap requires two visible
+players including ourselves, no belief, no trajectory coverage, no
+known shot from our current placement and no own shot in flight. A
+map change clears the evidence. Flex modes keep their existing rules.
+
+We ran 48 more blind 40-second games against the same Gravitoast
+release on 12 fresh layouts at two and four CPUs per bot. In the
+[paired records](../scripts/ceilings/duel-probe.csv) all 24 control
+openers used speed 18. The 24 capped openers used speeds 8–10. The
+time between the first two launches fell in 21 of 24 pairs. The
+median first flight length on frozen geometry rose from 32 to 70
+ticks. Neither the first nor the second command hit on that geometry
+in either arm. A shorter wait for the next shot can still leave the
+bot shooting before much new information has arrived.
+
+| CPUs | Median change in time to second launch | Kills in first 15 s, base → probe | Median Δ kills/min [95% bootstrap interval] | Mean ± SD | Better / tied / worse |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | −1.97 s | 7 → 9 | 0 [−1.5, 3.75] | +.75 ± 4.55 | 4 / 4 / 4 |
+| 4 | −1.84 s | 5 → 8 | +.75 [−3, 3.75] | +1.25 ± 5.34 | 6 / 2 / 4 |
+
+Average the two kill-rate differences per seed before resampling the
+12 layouts. The median was zero [−1.13, +1.88], mean +1.00, sample
+SD 4.00, five gains, three ties and four losses. The timing improvement
+is clearer than any effect on kills. We did not tune the cap.
+
+**Reproduction.** Use the same Jolly setup as above. Put the release
+build of `b318a53` at `./base` and the capped build at `./probe`.
+Both arms use default settings. The first eight layouts used the cap
+in ordinary candidate search, including wave proposals. The four fresh
+layouts also applied it during standalone prepared-route verification.
+Standard duels used the normal wave policy. The final implementation
+also handles nonfinite energy conservatively in the prepared check.
+
+```sh
+python3 duel.py small 735301 8 2 40 --probe
+python3 duel.py large 735301 8 4 40 --probe
+python3 duel.py repeat2 735401 4 2 40 --probe
+python3 duel.py repeat4 735401 4 4 40 --probe
+python3 duel_score.py small large repeat2 repeat4 > duel-probe.csv
+python3 duel_probe.py duel-probe.csv
+```
+
+The [summary](../scripts/ceilings/duel_probe.py) imports
+`duel_summary.py`. Use the same exporter and frozen flight check
+described above with the four new directories. Independent review
+(Claude Sonnet 5.5) added checks for distant targets, changing rosters,
+flex rules, invalid launcher arguments and time to the second shot.
+We retained separate executable paths for both arms so the baseline
+includes the latest estimator changes. OpenCode returned no result.
