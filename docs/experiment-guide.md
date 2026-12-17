@@ -5,6 +5,8 @@ prototype, or what a test could actually tell us. The linked reports carry the
 workloads, builds, and caveats. Some commands in the dated logs belong to the
 experiment's revision. For current tools, start with [Usage](usage.md#offline-tools).
 
+See the [performance ceiling review](performance-ceilings.md) for the live map experiment, historical shot and energy analysis, Gravitoast comparison and limits of paired games.
+
 ## Learning the map
 
 | Idea | What we learned |

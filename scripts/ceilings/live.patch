@@ -1,0 +1,73 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -524,6 +524,22 @@
+     let mut binary_started = false;
+     let mut bot_state = BotState::default();
+     let mut oracle_belief = None;
++    let threshold: usize = std::env::var("AT").unwrap().parse().unwrap();
++    let disclosed = MapBelief::new(
++        PlanetMap {
++            planets: serde_json::from_str(&std::env::var("GEOMETRY").unwrap()).unwrap(),
++        },
++        None,
++    );
++    let mut seen = Vec::new();
++    let intervene = |n: usize, b: Option<MapBelief>| {
++        if n < threshold {
++            return b;
++        }
++        let mut exact = disclosed.clone();
++        exact.paths_fitted = b.as_ref().and_then(|b| b.paths_fitted);
++        Some(exact)
++    };
+     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
+     let mut target_wake = None;
+     let mut aim = if aiming {
+@@ -795,6 +811,7 @@
+                         }
+                         tally.lock().unwrap().new_map();
+                         oracle_belief = None;
++                        seen.clear();
+                         if let Some(change) = board.new_map() {
+                             report_board_change(&event_log, name, now_ms, change, "new_map")?;
+                         }
+@@ -871,6 +888,18 @@
+                                 | ServerEvent::PlayerLeave { .. }
+                         )
+                     {
++                        if let ServerEvent::ShotFin { .. } = &event
++                            && let Ok(obs) = crate::simulation::ShotObservation::try_from(&event)
++                            && !seen.contains(&obs)
++                            && seen.len() < 60
++                        {
++                            seen.push(obs);
++                            if seen.len() == threshold
++                                && let Some(r) = &mut routes
++                            {
++                                r.reset();
++                            }
++                        }
+                         map_feed.observe(&event)?;
+                     }
+                     let own_energy = match &event {
+@@ -1182,7 +1211,10 @@
+                     map_feed.snapshot_with_progress()
+                 };
+                 let full_search_only = std::mem::take(&mut full_search_next);
+-                let map_source = if oracle_map_for_policy {
++                let belief = intervene(seen.len(), belief);
++                let map_source = if seen.len() >= threshold {
++                    "ceiling"
++                } else if oracle_map_for_policy {
+                     "oracle"
+                 } else {
+                     "online"
+@@ -1272,7 +1304,7 @@
+                     .then_some(())
+                 })?;
+                 let mut state = bot_state.snapshot_for_aim();
+-                state.set_map_belief(belief);
++                state.set_map_belief(intervene(seen.len(), belief));
+                 state.set_clock_ms(now_ms);
+                 Some((progress.epoch, progress.belief_version, state))
+             };

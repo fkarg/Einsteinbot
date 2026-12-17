@@ -1,0 +1,142 @@
+--- a/src/strategy.rs
++++ b/src/strategy.rs
+@@ -1990,7 +1990,7 @@
+                 decision.firing(verify_angles(&[whole, tenth]).unwrap_or(hit))
+             }
+         };
+-        let screen_after = if self.settings.experiment_widen {
++        let screen_after = if angle_step == 1 {
+             0
+         } else if self.aim_pressure {
+             16
+@@ -2135,7 +2135,7 @@
+                 .take(32)
+                 .collect::<Vec<_>>();
+             let mut checked = Vec::new();
+-            let first = if self.settings.experiment_widen && angle_step == 1 {
++            let first = if angle_step == 1 {
+                 ranked.len()
+             } else {
+                 ranked.len().min(8)
+--- a/src/bin/devtool/counterfactual.rs
++++ b/src/bin/devtool/counterfactual.rs
+@@ -165,77 +165,56 @@
+         planets: world.truth.clone(),
+     };
+     let exact = oracle.then(|| MapBelief::new(truth.clone(), None));
+-    let policy = TargetingPolicy::new(TargetingSettings::default());
+     let rows = targeting::par_map(cases.len(), threads, |i| {
+         let (seq, clock, state, energy, own) = &cases[i];
+         let mut current = state.clone();
+         let elapsed = (clock - start) as f64;
+-        let mut aim = |belief: Option<&MapBelief>, latest: bool| {
++
++        let fit = snapshot(publications, elapsed, 0).map(|p| &p.1);
++        let mut truth_b = exact.clone().unwrap();
++        truth_b.paths_fitted = fit.and_then(|b| b.paths_fitted);
++        let mut arms = json!({});
++        for (name, belief, step) in [
++            ("fit", fit, 8),
++            ("truth", Some(&truth_b), 8),
++            ("fit_dense", fit, 1),
++            ("truth_dense", Some(&truth_b), 1),
++        ] {
+             current.set_map_belief(belief.cloned());
+-            let Some(c) = policy.choose(&current, *energy) else {
+-                return Value::Null;
+-            };
+-            let Some((path, players)) = targeting::fly(
+-                &truth,
+-                &current,
+-                *own,
+-                c.velocity,
+-                c.angle_degrees,
+-                targeting::REPLAY_SAMPLES,
+-            ) else {
+-                return json!({"invalid":true});
+-            };
+-            let hit = matches!(path.termination, Termination::PlayerCollision(id) if id != *own);
+-            let miss =
+-                targeting::miss_distance(&path.points, &players, *own, c.predicted_victim, hit);
+-            let mut choice = json!({
+-                "velocity": c.velocity, "angle": c.angle_degrees,
+-                "hit": hit, "ticks": path.points.len().saturating_sub(1),
+-                "predicted": c.predicted_hit, "miss": miss,
+-                "termination": format!("{:?}", path.termination)
+-            });
+-            if oracle
+-                && c.predicted_hit
+-                && let Some(b) = belief
+-            {
+-                let shot = ShotObservation {
+-                    player_id: *own,
+-                    angle_degrees: c.angle_degrees,
+-                    velocity: c.velocity.into(),
+-                    points: vec![current.player_positions()[own].clone()],
++            let policy = TargetingPolicy::new(TargetingSettings {
++                angle_step_degrees: step,
++                ..Default::default()
++            })
++            .with_recorded_hits(4096);
++            let start = std::time::Instant::now();
++            let d = policy.decide(&current, *energy);
++            let us = start.elapsed().as_micros() as u64;
++            let score = |v, a, victim: Option<u32>, ticks: usize| {
++                let (path, _) =
++                    targeting::fly(&truth, &current, *own, v, a, targeting::REPLAY_SAMPLES)
++                        .unwrap();
++                let actual = match path.termination {
++                    Termination::PlayerCollision(id) if id != *own => Some(id),
++                    _ => None,
+                 };
+-                if latest {
+-                    choice["previous_hits"] = previous_hits(publications, elapsed, &shot, &players);
+-                    if let Some(prediction) = forecast(b, &shot, &players) {
+-                        choice["route_fog"] = route_fog(b, &prediction.points);
+-                        choice["predicted_ticks"] = json!(prediction.points.len() - 1);
+-                    }
+-                }
+-                if matches!(path.termination, Termination::PlanetCollision(_)) {
+-                    choice["planet_blocks"] = planet_blocks(b, &truth, &shot, &players);
+-                }
+-            }
+-            choice
+-        };
+-        let mut shots = json!({});
+-        for &lag in lags {
+-            let at = snapshot(publications, elapsed, lag);
+-            if lag > 0 && at.is_none() {
+-                continue;
+-            }
+-            shots[lag.to_string()] = json!({
+-                "paths_fitted": at.and_then(|(_, b)| b.paths_fitted).unwrap_or(0),
+-                "published_ms": at.map(|p| p.0),
+-                "choice": aim(at.map(|p| &p.1), lag == 0)
++                json!({"v":v,"a":a,"victim":victim,"ticks":ticks.saturating_sub(1),"actual_victim":actual,"actual_ticks":path.points.len()-1})
++            };
++            let choice = d.choice.map(|c| {
++                score(
++                    c.velocity,
++                    c.angle_degrees,
++                    c.predicted_victim,
++                    c.flight_ticks,
++                )
+             });
++            let menu = d
++                .top_hits
++                .iter()
++                .map(|h| score(h.velocity, h.angle_degrees, Some(h.victim), h.flight_ticks))
++                .collect::<Vec<_>>();
++            arms[name] = json!({"us":us,"choice":choice,"menu":menu});
+         }
+-        if let Some(b) = &exact {
+-            shots["oracle"] = json!({"choice":aim(Some(b), false)});
+-        }
+-        json!({
+-            "seq": seq, "ms": elapsed, "paths": arrivals.partition_point(|t| t <= clock),
+-            "energy": energy, "shots": shots
+-        })
++        json!({"seq":seq,"clock":clock,"paths":arrivals.partition_point(|t|t<=clock),"fitted":truth_b.paths_fitted,"energy":energy,"own":own,"arms":arms})
+     });
+     Ok(json!({"skipped":skipped,"decisions":rows}))
+ }
