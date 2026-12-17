@@ -900,7 +900,7 @@ impl<T> FiringController<T> {
 
     /// Learn `rate / 60` from consecutive undisturbed replies: a candidate after two, confirmed
     /// by a third. Returns the reply's step from the candidate's step count. Energy alone cannot
-    /// tell rate 4 at 60 steps per second from rate 2 at 30; the step rate measured from shot
+    /// tell rate 4 at 60 steps per second from rate 8 at 30; the step rate measured from shot
     /// lengths (`set_step_rate_hint`) or else 60 per second picks among them.
     fn learn_rate(&mut self, now: Instant, energy: f64) -> Option<i64> {
         if self.ledger.per_step.is_some() {

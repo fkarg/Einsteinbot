@@ -60,6 +60,7 @@ was less certain. [Builds, conditions and results](docs/benchmarks.md#live-polic
 <summary>Technical reference</summary>
 
 - [Client options and offline tools](docs/usage.md) · [Inspector controls](docs/map-inspector.md)
+- [Engineering the last millisecond](docs/engineering.md) — a tour of the shortcuts inside the bot.
 - [Mathematical derivations](docs/estimator-and-targeting.md) · [Code and runtime behaviour](docs/runtime-contracts.md)
 - [Estimator scorecard](docs/estimator-evaluation.md) · [Tournament protocol](docs/tournament.md) · [Research archive](docs/research-archive.md)
 

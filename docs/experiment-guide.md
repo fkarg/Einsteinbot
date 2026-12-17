@@ -40,6 +40,9 @@ These ideas do different jobs. A faster calculation can leave the shot
 unchanged. A better prediction in replay can still lose a live race.
 The [benchmarks](benchmarks.md) separate those outcomes.
 
+For a closer look at the code, [Engineering the last millisecond](engineering.md)
+shows why the bot sometimes does 75 additions to save a single tick.
+
 ## Ideas we outgrew
 
 The [earlier overview](https://github.com/fkarg/Einsteinbot/blob/417fb24f549c78b0ed6d54a48277af9aaa49fc66/README.md)
