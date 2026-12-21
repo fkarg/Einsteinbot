@@ -21,8 +21,18 @@ pub(super) struct Triangle {
     pub qtb: Vec<f64>,
 }
 
+impl Triangle {
+    fn zeros(n: usize) -> Self {
+        Self {
+            r: vec![0.0; n * n],
+            qtb: vec![0.0; n],
+        }
+    }
+}
+
 /// `a . b` with eight partial sums: a single running sum is a chain of dependent additions that
 /// the compiler may not reorder, and this dot product is most of the cost of a fit.
+#[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     let mut sums = [0.0; 8];
     let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
@@ -40,6 +50,58 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     sums.iter().sum::<f64>() + tail
 }
 
+#[inline]
+fn axpy(dst: &mut [f64], src: &[f64], scale: f64) {
+    for (c, w) in dst.iter_mut().zip(src) {
+        *c += scale * w;
+    }
+}
+
+#[inline]
+fn dot4(v: &[f64], c0: &[f64], c1: &[f64], c2: &[f64], c3: &[f64]) -> [f64; 4] {
+    let n = v.len();
+    let (c0, c1, c2, c3) = (&c0[..n], &c1[..n], &c2[..n], &c3[..n]);
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
+    let (mut b0, mut b1, mut b2, mut b3) = (0.0, 0.0, 0.0, 0.0);
+    let mut i = 0;
+    let n2 = n & !1;
+    while i < n2 {
+        let v0 = v[i];
+        let v1 = v[i + 1];
+        a0 += c0[i] * v0;
+        b0 += c0[i + 1] * v1;
+        a1 += c1[i] * v0;
+        b1 += c1[i + 1] * v1;
+        a2 += c2[i] * v0;
+        b2 += c2[i + 1] * v1;
+        a3 += c3[i] * v0;
+        b3 += c3[i + 1] * v1;
+        i += 2;
+    }
+    if i < n {
+        let vi = v[i];
+        a0 += c0[i] * vi;
+        a1 += c1[i] * vi;
+        a2 += c2[i] * vi;
+        a3 += c3[i] * vi;
+    }
+    [a0 + b0, a1 + b1, a2 + b2, a3 + b3]
+}
+
+#[inline]
+fn axpy4(v: &[f64], c0: &mut [f64], c1: &mut [f64], c2: &mut [f64], c3: &mut [f64], k: [f64; 4]) {
+    let n = v.len();
+    let (c0, c1, c2, c3) = (&mut c0[..n], &mut c1[..n], &mut c2[..n], &mut c3[..n]);
+    let [k0, k1, k2, k3] = k;
+    for i in 0..n {
+        let vi = v[i];
+        c0[i] += k0 * vi;
+        c1[i] += k1 * vi;
+        c2[i] += k2 * vi;
+        c3[i] += k3 * vi;
+    }
+}
+
 /// Householder reflection of column `j` of the column-major `a` (`rows` rows, `n` columns) applied
 /// to the columns after it and to `b`; the column becomes its `R` diagonal. Returns the diagonal
 /// (0 for a zero column, which is left as it is).
@@ -53,16 +115,16 @@ fn reflect(a: &mut [f64], b: &mut [f64], rows: usize, n: usize, j: usize) -> f64
     if axis[0] < 0.0 {
         norm = -norm;
     }
+    let inv_norm = 1.0 / norm;
     for v in axis.iter_mut() {
-        *v /= norm;
+        *v *= inv_norm;
     }
     axis[0] += 1.0;
     let axis = &*axis;
+    let neg_inv_axis0 = -1.0 / axis[0];
     let apply = |column: &mut [f64]| {
-        let scale = -dot(column, axis) / axis[0];
-        for (c, w) in column.iter_mut().zip(axis) {
-            *c += scale * w;
-        }
+        let scale = dot(column, axis) * neg_inv_axis0;
+        axpy(column, axis, scale);
     };
     for k in 0..n - j - 1 {
         apply(&mut tail[k * rows + j..(k + 1) * rows]);
@@ -81,6 +143,9 @@ pub(super) struct Folder {
     /// Buffered rows, column by column.
     columns: Vec<Vec<f64>>,
     rhs: Vec<f64>,
+    /// Reused row-activity mask for `add`.
+    #[cfg(test)]
+    keep: Vec<bool>,
 }
 
 impl Folder {
@@ -90,30 +155,55 @@ impl Folder {
             triangle: None,
             columns: vec![Vec::new(); n],
             rhs: Vec::new(),
+            #[cfg(test)]
+            keep: Vec::new(),
         }
     }
 
-    /// Adds the rows of the column-major `block` with right-hand side `rhs`.
+    /// Adds the rows of the column-major `block` with right-hand side `rhs`, skipping all-zero
+    /// Jacobian rows.
+    #[cfg(test)]
     pub fn add(&mut self, block: &[f64], rhs: &[f64]) {
         let rows = rhs.len();
-        let mut keep = vec![false; rows];
-        for column in block.chunks_exact(rows.max(1)) {
-            for (keep, value) in keep.iter_mut().zip(column) {
+        if rows == 0 {
+            return;
+        }
+        self.keep.clear();
+        self.keep.resize(rows, false);
+        for column in block.chunks_exact(rows) {
+            for (keep, value) in self.keep.iter_mut().zip(column) {
                 *keep |= *value != 0.0;
             }
         }
-        let kept = |values: &[f64]| {
-            values
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(value, _)| *value)
-                .collect::<Vec<_>>()
-        };
         for (c, column) in self.columns.iter_mut().enumerate() {
-            column.extend(kept(&block[c * rows..(c + 1) * rows]));
+            let src = &block[c * rows..(c + 1) * rows];
+            for (&value, &keep) in src.iter().zip(&self.keep) {
+                if keep {
+                    column.push(value);
+                }
+            }
         }
-        self.rhs.extend(kept(rhs));
+        for (&value, &keep) in rhs.iter().zip(&self.keep) {
+            if keep {
+                self.rhs.push(value);
+            }
+        }
+        if self.rhs.len() >= (8 * self.n).max(256) {
+            self.flush();
+        }
+    }
+
+    /// Adds all rows of the column-major `block` with right-hand side `rhs` without scanning for
+    /// zero rows (for callers that already emit only active rows).
+    pub fn add_dense(&mut self, block: &[f64], rhs: &[f64]) {
+        let rows = rhs.len();
+        if rows == 0 {
+            return;
+        }
+        for (c, column) in self.columns.iter_mut().enumerate() {
+            column.extend_from_slice(&block[c * rows..(c + 1) * rows]);
+        }
+        self.rhs.extend_from_slice(rhs);
         if self.rhs.len() >= (8 * self.n).max(256) {
             self.flush();
         }
@@ -123,8 +213,11 @@ impl Folder {
         if self.rhs.is_empty() {
             return;
         }
-        let block: Vec<f64> = self.columns.concat();
-        self.triangle = Some(fold(self.triangle.as_ref(), &block, &self.rhs, self.n));
+        if let Some(acc) = self.triangle.as_mut() {
+            fold_columns(acc, &mut self.columns, &mut self.rhs);
+        } else {
+            self.triangle = Some(qr_columns(&mut self.columns, &mut self.rhs, self.n));
+        }
         self.columns.iter_mut().for_each(Vec::clear);
         self.rhs.clear();
     }
@@ -136,38 +229,274 @@ impl Folder {
     }
 }
 
-/// The triangle of `acc` stacked over the `rows x n` column-major `block` with right-hand side
-/// `rhs` (unpivoted Householder QR).
-fn fold(acc: Option<&Triangle>, block: &[f64], rhs: &[f64], n: usize) -> Triangle {
+/// Unpivoted Householder QR of `rows x n` rows stored column-by-column in `columns` with
+/// right-hand side `rhs` (first flush, no prior triangle: reflector length shrinks as `rows - j`).
+fn qr_columns(columns: &mut [Vec<f64>], rhs: &mut [f64], n: usize) -> Triangle {
     let rows = rhs.len();
-    debug_assert_eq!(block.len(), rows * n);
-    let top = if acc.is_some() { n } else { 0 };
-    let total = top + rows;
-    let mut a = vec![0.0; total * n];
-    let mut b = vec![0.0; total];
-    for c in 0..n {
-        let column = &mut a[c * total..(c + 1) * total];
-        if let Some(acc) = acc {
-            column[..n].copy_from_slice(&acc.r[c * n..(c + 1) * n]);
-        }
-        column[top..].copy_from_slice(&block[c * rows..(c + 1) * rows]);
-    }
-    if let Some(acc) = acc {
-        b[..n].copy_from_slice(&acc.qtb);
-    }
-    b[top..].copy_from_slice(rhs);
     let mut r = vec![0.0; n * n];
-    for j in 0..total.min(n) {
-        let diagonal = reflect(&mut a, &mut b, total, n, j);
-        r[j * n + j] = diagonal;
-    }
-    for c in 0..n {
-        for i in 0..c.min(total) {
-            r[c * n + i] = a[c * total + i];
+    let steps = rows.min(n);
+    for j in 0..steps {
+        let (head, tail) = columns.split_at_mut(j + 1);
+        let col_j = &mut head[j][j..rows];
+        let r_jj = col_j[0];
+        let tail_sq = dot(&col_j[1..], &col_j[1..]);
+        if tail_sq == 0.0 {
+            r[j * n + j] = r_jj;
+            continue;
         }
+        let mut norm = (r_jj * r_jj + tail_sq).sqrt();
+        if r_jj < 0.0 {
+            norm = -norm;
+        }
+        let u0 = r_jj + norm;
+        let inv_u0 = 1.0 / u0;
+        let v_tail = &mut col_j[1..];
+        for v in v_tail.iter_mut() {
+            *v *= inv_u0;
+        }
+        let tau = u0 / norm;
+        r[j * n + j] = -norm;
+        let v_tail = &*v_tail;
+        let mut chunks = tail.chunks_exact_mut(4);
+        for chunk in &mut chunks {
+            let [c0, c1, c2, c3] = chunk else {
+                unreachable!()
+            };
+            let (h0, s0) = c0[j..rows].split_first_mut().expect("j < rows");
+            let (h1, s1) = c1[j..rows].split_first_mut().expect("j < rows");
+            let (h2, s2) = c2[j..rows].split_first_mut().expect("j < rows");
+            let (h3, s3) = c3[j..rows].split_first_mut().expect("j < rows");
+            let [d0, d1, d2, d3] = dot4(v_tail, s0, s1, s2, s3);
+            let k0 = -tau * (*h0 + d0);
+            *h0 += k0;
+            let k1 = -tau * (*h1 + d1);
+            *h1 += k1;
+            let k2 = -tau * (*h2 + d2);
+            *h2 += k2;
+            let k3 = -tau * (*h3 + d3);
+            *h3 += k3;
+            axpy4(v_tail, s0, s1, s2, s3, [k0, k1, k2, k3]);
+        }
+        for c in chunks.into_remainder() {
+            let (h, s) = c[j..rows].split_first_mut().expect("j < rows");
+            let scale = -tau * (*h + dot(s, v_tail));
+            *h += scale;
+            axpy(s, v_tail, scale);
+        }
+        let (rh, rs) = rhs[j..rows].split_first_mut().expect("j < rows");
+        let scale = -tau * (*rh + dot(rs, v_tail));
+        *rh += scale;
+        axpy(rs, v_tail, scale);
     }
-    b.resize(n, 0.0);
-    Triangle { r, qtb: b }
+    for (c, col) in columns.iter().enumerate() {
+        let len = c.min(rows);
+        r[c * n..c * n + len].copy_from_slice(&col[..len]);
+    }
+    let mut qtb = vec![0.0; n];
+    qtb[..steps].copy_from_slice(&rhs[..steps]);
+    Triangle { r, qtb }
+}
+
+/// Fold `rows x n` rows stored column-by-column in `columns` with right-hand side `rhs` into
+/// upper-triangular `acc` in place (triangular-aware Householder QR: skips strict lower zeros of
+/// `acc.r` and updates `acc` without reallocating). `columns` and `rhs` are overwritten as scratch.
+fn fold_columns(acc: &mut Triangle, columns: &mut [Vec<f64>], rhs: &mut [f64]) {
+    let n = acc.qtb.len();
+    let rows = rhs.len();
+    if rows == 0 || n == 0 {
+        return;
+    }
+    for j in 0..n {
+        let (head, tail) = columns.split_at_mut(j + 1);
+        let col_j = &mut head[j][..rows];
+        let tail_sq = dot(col_j, col_j);
+        if tail_sq == 0.0 {
+            continue;
+        }
+        let r_jj = acc.r[j * n + j];
+        let mut norm = (r_jj * r_jj + tail_sq).sqrt();
+        if r_jj < 0.0 {
+            norm = -norm;
+        }
+        let u0 = r_jj + norm;
+        let inv_u0 = 1.0 / u0;
+        for v in col_j.iter_mut() {
+            *v *= inv_u0;
+        }
+        let tau = u0 / norm;
+        acc.r[j * n + j] = -norm;
+        let v_tail = &*col_j;
+        let mut chunks = tail.chunks_exact_mut(4);
+        let mut col_idx = j + 1;
+        for chunk in &mut chunks {
+            let [c0, c1, c2, c3] = chunk else {
+                unreachable!()
+            };
+            let (s0, s1, s2, s3) = (
+                &mut c0[..rows],
+                &mut c1[..rows],
+                &mut c2[..rows],
+                &mut c3[..rows],
+            );
+            let [d0, d1, d2, d3] = dot4(v_tail, s0, s1, s2, s3);
+            let r0 = &mut acc.r[col_idx * n + j];
+            let k0 = -tau * (*r0 + d0);
+            *r0 += k0;
+            let r1 = &mut acc.r[(col_idx + 1) * n + j];
+            let k1 = -tau * (*r1 + d1);
+            *r1 += k1;
+            let r2 = &mut acc.r[(col_idx + 2) * n + j];
+            let k2 = -tau * (*r2 + d2);
+            *r2 += k2;
+            let r3 = &mut acc.r[(col_idx + 3) * n + j];
+            let k3 = -tau * (*r3 + d3);
+            *r3 += k3;
+            axpy4(v_tail, s0, s1, s2, s3, [k0, k1, k2, k3]);
+            col_idx += 4;
+        }
+        for c in chunks.into_remainder() {
+            let slice = &mut c[..rows];
+            let r_jk = &mut acc.r[col_idx * n + j];
+            let scale = -tau * (*r_jk + dot(slice, v_tail));
+            *r_jk += scale;
+            axpy(slice, v_tail, scale);
+            col_idx += 1;
+        }
+        let scale = -tau * (acc.qtb[j] + dot(rhs, v_tail));
+        acc.qtb[j] += scale;
+        axpy(rhs, v_tail, scale);
+    }
+}
+
+/// Fold flat column-major `rows x n` `block` with `rhs` into upper-triangular `acc` in place.
+fn fold_flat(acc: &mut Triangle, block: &mut [f64], rhs: &mut [f64]) {
+    let n = acc.qtb.len();
+    let rows = rhs.len();
+    if rows == 0 || n == 0 {
+        return;
+    }
+    debug_assert_eq!(block.len(), rows * n);
+    for j in 0..n {
+        let (head, tail) = block.split_at_mut((j + 1) * rows);
+        let col_j = &mut head[j * rows..];
+        let tail_sq = dot(col_j, col_j);
+        if tail_sq == 0.0 {
+            continue;
+        }
+        let r_jj = acc.r[j * n + j];
+        let mut norm = (r_jj * r_jj + tail_sq).sqrt();
+        if r_jj < 0.0 {
+            norm = -norm;
+        }
+        let u0 = r_jj + norm;
+        let inv_u0 = 1.0 / u0;
+        for v in col_j.iter_mut() {
+            *v *= inv_u0;
+        }
+        let tau = u0 / norm;
+        acc.r[j * n + j] = -norm;
+        let v_tail = &*col_j;
+        for offset in 0..n - j - 1 {
+            let k = j + 1 + offset;
+            let col_k = &mut tail[offset * rows..(offset + 1) * rows];
+            let r_jk = &mut acc.r[k * n + j];
+            let scale = -tau * (*r_jk + dot(col_k, v_tail));
+            *r_jk += scale;
+            axpy(col_k, v_tail, scale);
+        }
+        let scale = -tau * (acc.qtb[j] + dot(rhs, v_tail));
+        acc.qtb[j] += scale;
+        axpy(rhs, v_tail, scale);
+    }
+}
+
+/// Fold upper-triangular `other` into upper-triangular `acc` in place (`(2/3) n^3` flops,
+/// zero allocations). `other` is overwritten as scratch.
+fn fold_triangle(acc: &mut Triangle, other: &mut Triangle, n: usize) {
+    for j in 0..n {
+        let len = j + 1;
+        let (head, tail) = other.r.split_at_mut((j + 1) * n);
+        let col_j = &mut head[j * n..j * n + len];
+        let tail_sq = dot(col_j, col_j);
+        if tail_sq == 0.0 {
+            continue;
+        }
+        let r_jj = acc.r[j * n + j];
+        let mut norm = (r_jj * r_jj + tail_sq).sqrt();
+        if r_jj < 0.0 {
+            norm = -norm;
+        }
+        let u0 = r_jj + norm;
+        let inv_u0 = 1.0 / u0;
+        for v in col_j.iter_mut() {
+            *v *= inv_u0;
+        }
+        let tau = u0 / norm;
+        acc.r[j * n + j] = -norm;
+        let v_tail = &*col_j;
+        let mut offset = 0;
+        let rem_cols = n - j - 1;
+        while offset + 4 <= rem_cols {
+            let k = j + 1 + offset;
+            let (c0, rest) = tail[offset * n..].split_at_mut(n);
+            let (c1, rest) = rest.split_at_mut(n);
+            let (c2, rest) = rest.split_at_mut(n);
+            let c3 = &mut rest[..n];
+            let (s0, s1, s2, s3) = (
+                &mut c0[..len],
+                &mut c1[..len],
+                &mut c2[..len],
+                &mut c3[..len],
+            );
+            let [d0, d1, d2, d3] = dot4(v_tail, s0, s1, s2, s3);
+            let r0 = &mut acc.r[k * n + j];
+            let k0 = -tau * (*r0 + d0);
+            *r0 += k0;
+            let r1 = &mut acc.r[(k + 1) * n + j];
+            let k1 = -tau * (*r1 + d1);
+            *r1 += k1;
+            let r2 = &mut acc.r[(k + 2) * n + j];
+            let k2 = -tau * (*r2 + d2);
+            *r2 += k2;
+            let r3 = &mut acc.r[(k + 3) * n + j];
+            let k3 = -tau * (*r3 + d3);
+            *r3 += k3;
+            axpy4(v_tail, s0, s1, s2, s3, [k0, k1, k2, k3]);
+            offset += 4;
+        }
+        while offset < rem_cols {
+            let k = j + 1 + offset;
+            let col_k = &mut tail[offset * n..offset * n + len];
+            let r_jk = &mut acc.r[k * n + j];
+            let scale = -tau * (*r_jk + dot(col_k, v_tail));
+            *r_jk += scale;
+            axpy(col_k, v_tail, scale);
+            offset += 1;
+        }
+        let rhs = &mut other.qtb[..len];
+        let scale = -tau * (acc.qtb[j] + dot(rhs, v_tail));
+        acc.qtb[j] += scale;
+        axpy(rhs, v_tail, scale);
+    }
+}
+
+/// Deterministic fixed-order tree-fold of triangles into a single `n x n` triangle.
+fn merge_triangles(mut triangles: Vec<Triangle>, n: usize) -> Option<Triangle> {
+    if triangles.is_empty() {
+        return None;
+    }
+    while triangles.len() > 1 {
+        let mut next = Vec::with_capacity(triangles.len().div_ceil(2));
+        let mut iter = triangles.into_iter();
+        while let Some(mut left) = iter.next() {
+            if let Some(mut right) = iter.next() {
+                fold_triangle(&mut left, &mut right, n);
+            }
+            next.push(left);
+        }
+        triangles = next;
+    }
+    triangles.pop()
 }
 
 /// The pivoted QR of a Jacobian with `n` columns and `rows` rows, from triangles of its row blocks
@@ -189,34 +518,41 @@ impl Reduced {
     /// `extra` is `rows x n` column-major with right-hand side `extra_rhs`; `rows` counts the
     /// Jacobian rows all of them stand for.
     pub fn new(
-        triangles: &[Triangle],
+        triangles: Vec<Triangle>,
         extra: &[f64],
         extra_rhs: &[f64],
         n: usize,
         rows: usize,
     ) -> Self {
-        let m = triangles.len() * n + extra_rhs.len();
-        let mut a = vec![0.0; m * n];
-        let mut b = Vec::with_capacity(m);
-        for c in 0..n {
-            let column = &mut a[c * m..(c + 1) * m];
-            for (t, triangle) in triangles.iter().enumerate() {
-                column[t * n..(t + 1) * n].copy_from_slice(&triangle.r[c * n..(c + 1) * n]);
+        let max_rank = rows.min(n);
+        if n == 0 || (triangles.is_empty() && extra_rhs.is_empty()) {
+            return Self {
+                r: DMatrix::zeros(n, n),
+                permutation: (0..n).collect(),
+                qtb: DVector::zeros(n),
+                column_norms: DVector::zeros(n),
+                max_rank,
+                l_diag: DVector::zeros(n),
+                work: DVector::zeros(n),
+            };
+        }
+        let (mut a, mut b, m) = if triangles.is_empty() && extra_rhs.len() <= n {
+            (extra.to_vec(), extra_rhs.to_vec(), extra_rhs.len())
+        } else {
+            let mut merged = merge_triangles(triangles, n).unwrap_or_else(|| Triangle::zeros(n));
+            if !extra_rhs.is_empty() {
+                let mut extra_buf = extra.to_vec();
+                let mut rhs_buf = extra_rhs.to_vec();
+                fold_flat(&mut merged, &mut extra_buf, &mut rhs_buf);
             }
-            let start = triangles.len() * n;
-            column[start..].copy_from_slice(&extra[c * extra_rhs.len()..(c + 1) * extra_rhs.len()]);
-        }
-        for triangle in triangles {
-            b.extend_from_slice(&triangle.qtb);
-        }
-        b.extend_from_slice(extra_rhs);
+            (merged.r, merged.qtb, n)
+        };
         let norm = |column: &[f64]| column.iter().map(|v| v * v).sum::<f64>().sqrt();
         let column_norms = DVector::from_iterator(n, (0..n).map(|c| norm(&a[c * m..(c + 1) * m])));
         // Pivoted Householder QR (LAPACK xGEQPF with the norm downdate of LAWN 176, as the crate).
         let mut r_diag = column_norms.clone();
         let mut work = column_norms.clone();
         let mut permutation: Vec<usize> = (0..n).collect();
-        let max_rank = rows.min(n);
         for j in 0..m.min(n) {
             let kmax = (j..n)
                 .max_by(|&x, &y| r_diag[x].total_cmp(&r_diag[y]).then(y.cmp(&x)))
@@ -799,7 +1135,7 @@ mod tests {
         }
         assert_eq!(start, rows);
         let triangle = folder.finish().unwrap();
-        let reduced = Reduced::new(&[triangle], &[], &[], n, rows);
+        let reduced = Reduced::new(vec![triangle], &[], &[], n, rows);
         let (r, qtb) = reduced.unpivoted();
         let information = a.tr_mul(&a);
         assert!((r.tr_mul(&r) - &information).amax() < 1e-11 * information.amax());
@@ -813,7 +1149,7 @@ mod tests {
         let mut folder = Folder::new(3);
         folder.add(&[0.0; 12], &[1.0, 2.0, 3.0, 4.0]);
         assert!(folder.finish().is_none());
-        let reduced = Reduced::new(&[], &[], &[], 3, 4);
+        let reduced = Reduced::new(vec![], &[], &[], 3, 4);
         assert_eq!(
             reduced.unpivoted(),
             (DMatrix::zeros(3, 3), DVector::zeros(3))

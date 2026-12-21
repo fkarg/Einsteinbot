@@ -171,9 +171,13 @@ fn stamp(free: &mut [bool], nx: usize, ny: usize, offset: [usize; 2], x: f64, y:
         (lo, hi)
     };
     let ((i0, i1), (j0, j1)) = (range(x, 0, nx), range(y, 1, ny));
+    let r2 = radius * radius;
     for j in j0..j1 {
+        let dy = position(j, 1) - y;
+        let dy2 = dy * dy;
         for i in i0..i1 {
-            if (position(i, 0) - x).hypot(position(j, 1) - y) <= radius {
+            let dx = position(i, 0) - x;
+            if dx * dx + dy2 <= r2 {
                 free[j * nx + i] = false;
             }
         }
@@ -229,17 +233,18 @@ impl Admissible {
                 .clamp(0.0, (n - 1) as f64) as usize
         };
         let (i, j) = (index(p[0], 0, self.nx), index(p[1], 1, self.ny));
-        let mut best = f64::INFINITY;
+        let mut best_sq = f64::INFINITY;
         for jj in j.saturating_sub(1)..(j + 2).min(self.ny) {
             for ii in i.saturating_sub(1)..(i + 2).min(self.nx) {
                 let nearest = self.nearest[jj * self.nx + ii];
                 if nearest != u32::MAX {
                     let q = self.node(nearest);
-                    best = best.min((q[0] - p[0]).hypot(q[1] - p[1]));
+                    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                    best_sq = best_sq.min(dx * dx + dy * dy);
                 }
             }
         }
-        best
+        best_sq.sqrt()
     }
 }
 
@@ -455,22 +460,277 @@ impl Floor {
     }
 }
 
+/// Per-row gains: 5-state `[f, f', n_r, n_r+1, n_r+2]` for full paths (correlated tick rounding),
+/// or 2-state `[f, f']` for thinned paths (`floor.ticks.is_none()`, states 2..5 identically 0).
+#[derive(Clone, Debug)]
+enum GainRows {
+    Full(Vec<[f64; 5]>),
+    Thinned(Vec<[f64; 2]>),
+}
+
+impl Default for GainRows {
+    fn default() -> Self {
+        Self::Thinned(Vec::new())
+    }
+}
+
 /// Kalman whitening of one axis of one path under a fixed noise: per row the transition of the
 /// process state `(f, f')` from the previous row, the gain and the innovation's inverse sd.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Gains {
     transition: Vec<[f64; 4]>,
-    gain: Vec<[f64; 5]>,
+    gain: GainRows,
     inverse_sd: Vec<f64>,
     /// `sum ln S_t` of the innovation variances.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub log_det: f64,
 }
 
-/// Observation of the state `[f, f', n_r, n_r+1, n_r+2]`: the row's second difference.
-const H: [f64; 5] = [1.0, 0.0, 1.0, -2.0, 1.0];
+/// Axis-independent process step for row `t`: stationary variance `[var_f, var_f']`, transition
+/// matrix `F * ratio` (row-major 2x2), and symmetric process noise `[q00, q01, q11]`.
+struct ProcessStep {
+    stationary: [f64; 2],
+    transition: [f64; 4],
+    q: [f64; 3],
+}
+
+#[inline]
+fn process_step(t: usize, arc: &[f64], shape_t: (f64, f64), previous_sd: f64) -> ProcessStep {
+    let (sd, length) = shape_t;
+    if sd == 0.0 {
+        return ProcessStep {
+            stationary: [0.0, 0.0],
+            transition: [0.0; 4],
+            q: [0.0; 3],
+        };
+    }
+    let lambda = 3f64.sqrt() / length;
+    let stationary = [sd * sd, lambda * lambda * sd * sd];
+    if t == 0 {
+        return ProcessStep {
+            stationary,
+            transition: [0.0; 4],
+            q: [0.0; 3],
+        };
+    }
+    let ratio = if previous_sd > 0.0 {
+        sd / previous_sd
+    } else {
+        0.0
+    };
+    let d = arc[t] - arc[t - 1];
+    let e = (-lambda * d).exp();
+    let f = [
+        e * (1.0 + lambda * d),
+        e * d,
+        -e * lambda * lambda * d,
+        e * (1.0 - lambda * d),
+    ];
+    let transition = f.map(|v| v * ratio);
+    let q00 = stationary[0] - (f[0] * f[0] * stationary[0] + f[1] * f[1] * stationary[1]);
+    let q01 = -(f[0] * f[2] * stationary[0] + f[1] * f[3] * stationary[1]);
+    let q11 = stationary[1] - (f[2] * f[2] * stationary[0] + f[3] * f[3] * stationary[1]);
+    ProcessStep {
+        stationary,
+        transition,
+        q: [q00, q01, q11],
+    }
+}
+
+/// One 5-state Kalman covariance step (full path with correlated tick rounding).
+#[inline]
+fn step_full(
+    t: usize,
+    step: &ProcessStep,
+    ticks: &[f64],
+    white: f64,
+    excess: f64,
+    is_missing: bool,
+    p: &mut [[f64; 5]; 5],
+) -> ([f64; 5], f64, f64) {
+    if t == 0 {
+        p[0][0] = step.stationary[0];
+        p[1][1] = step.stationary[1];
+        p[2][2] = ticks[0];
+        p[3][3] = ticks[1];
+        p[4][4] = ticks[2];
+    } else {
+        // P <- F P F' for the sparse transition: (f, f') by `transition`, the tick noises shift by
+        // one (n_r drops out) and a fresh one enters (its variance is added below).
+        let tr = step.transition;
+        let mut q = [[0.0; 5]; 5];
+        for i in 0..2 {
+            let (a0, a1) = (tr[2 * i], tr[2 * i + 1]);
+            for k in 0..2 {
+                let (b0, b1) = (tr[2 * k], tr[2 * k + 1]);
+                q[i][k] = a0 * (b0 * p[0][0] + b1 * p[0][1]) + a1 * (b0 * p[1][0] + b1 * p[1][1]);
+            }
+            for j in 0..2 {
+                let v = a0 * p[0][3 + j] + a1 * p[1][3 + j];
+                q[i][2 + j] = v;
+                q[2 + j][i] = v;
+            }
+        }
+        q[2][2] = p[3][3];
+        q[2][3] = p[3][4];
+        q[3][2] = p[4][3];
+        q[3][3] = p[4][4];
+        *p = q;
+        p[0][0] += step.q[0];
+        p[0][1] += step.q[1];
+        p[1][0] += step.q[1];
+        p[1][1] += step.q[2];
+        p[4][4] += ticks[t + 2];
+    }
+    if is_missing {
+        return ([0.0; 5], 0.0, 0.0);
+    }
+    // H = [1, 0, 1, -2, 1]
+    let ph = [
+        p[0][0] + p[0][2] - 2.0 * p[0][3] + p[0][4],
+        p[1][0] + p[1][2] - 2.0 * p[1][3] + p[1][4],
+        p[2][0] + p[2][2] - 2.0 * p[2][3] + p[2][4],
+        p[3][0] + p[3][2] - 2.0 * p[3][3] + p[3][4],
+        p[4][0] + p[4][2] - 2.0 * p[4][3] + p[4][4],
+    ];
+    let s = ph[0] + ph[2] - 2.0 * ph[3] + ph[4] + white + excess;
+    let inv_s = s.recip();
+    let gain = ph.map(|v| v * inv_s);
+    for i in 0..5 {
+        let gi = gain[i];
+        for j in 0..5 {
+            p[i][j] -= gi * ph[j];
+        }
+    }
+    (gain, s.sqrt().recip(), s.ln())
+}
+
+/// One 2-state Kalman covariance step (thinned path: states 2..5 are identically 0).
+/// `p` holds symmetric `[p00, p01, p11]`.
+#[inline]
+fn step_thinned(
+    t: usize,
+    step: &ProcessStep,
+    white: f64,
+    excess: f64,
+    is_missing: bool,
+    p: &mut [f64; 3],
+) -> ([f64; 2], f64, f64) {
+    if t == 0 {
+        *p = [step.stationary[0], 0.0, step.stationary[1]];
+    } else {
+        let [a0, a1, a2, a3] = step.transition;
+        let [p00, p01, p11] = *p;
+        let t00 = a0 * p00 + a1 * p01;
+        let t01 = a0 * p01 + a1 * p11;
+        let t10 = a2 * p00 + a3 * p01;
+        let t11 = a2 * p01 + a3 * p11;
+        *p = [
+            a0 * t00 + a1 * t01 + step.q[0],
+            a0 * t10 + a1 * t11 + step.q[1],
+            a2 * t10 + a3 * t11 + step.q[2],
+        ];
+    }
+    if is_missing {
+        return ([0.0; 2], 0.0, 0.0);
+    }
+    let [p00, p01, p11] = *p;
+    let s = p00 + white + excess;
+    let inv_s = s.recip();
+    let g0 = p00 * inv_s;
+    let g1 = p01 * inv_s;
+    *p = [p00 - g0 * p00, p01 - g0 * p01, p11 - g1 * p01];
+    ([g0, g1], s.sqrt().recip(), s.ln())
+}
 
 impl Gains {
+    /// Gains for both axes of `floor`, sharing `exp(-lambda * d)`, `transition`, and `q`.
+    pub fn pair(floor: &Floor, shape: &[(f64, f64)], excess: f64) -> [Self; 2] {
+        Self::pair_with_missing(floor, shape, excess, &[])
+    }
+
+    fn pair_with_missing(
+        floor: &Floor,
+        shape: &[(f64, f64)],
+        excess: f64,
+        missing: &[bool],
+    ) -> [Self; 2] {
+        let n = floor.arc.len();
+        let mut transition = Vec::with_capacity(n);
+        let mut inverse_sd = [Vec::with_capacity(n), Vec::with_capacity(n)];
+        let mut log_det = [0.0; 2];
+        let mut prev_sd = 0.0;
+        let gains = if let Some(ticks) = &floor.ticks {
+            let mut g = [Vec::with_capacity(n), Vec::with_capacity(n)];
+            let mut p = [[[0.0; 5]; 5]; 2];
+            for t in 0..n {
+                let step = process_step(t, &floor.arc, shape[t], prev_sd);
+                prev_sd = shape[t].0;
+                transition.push(step.transition);
+                let is_missing = missing.get(t).copied().unwrap_or(false);
+                for axis in 0..2 {
+                    let (gain, inv_sd, ld) = step_full(
+                        t,
+                        &step,
+                        &ticks[axis],
+                        floor.white[axis][t],
+                        excess,
+                        is_missing,
+                        &mut p[axis],
+                    );
+                    g[axis].push(gain);
+                    inverse_sd[axis].push(inv_sd);
+                    log_det[axis] += ld;
+                }
+            }
+            let [g0, g1] = g;
+            [GainRows::Full(g0), GainRows::Full(g1)]
+        } else {
+            let mut g = [Vec::with_capacity(n), Vec::with_capacity(n)];
+            let mut p = [[0.0; 3]; 2];
+            for t in 0..n {
+                let step = process_step(t, &floor.arc, shape[t], prev_sd);
+                prev_sd = shape[t].0;
+                transition.push(step.transition);
+                let is_missing = missing.get(t).copied().unwrap_or(false);
+                for axis in 0..2 {
+                    let (gain, inv_sd, ld) = step_thinned(
+                        t,
+                        &step,
+                        floor.white[axis][t],
+                        excess,
+                        is_missing,
+                        &mut p[axis],
+                    );
+                    g[axis].push(gain);
+                    inverse_sd[axis].push(inv_sd);
+                    log_det[axis] += ld;
+                }
+            }
+            let [g0, g1] = g;
+            [GainRows::Thinned(g0), GainRows::Thinned(g1)]
+        };
+        let [gain0, gain1] = gains;
+        let [inv0, inv1] = inverse_sd;
+        let transition1 = transition.clone();
+        [
+            Gains {
+                transition,
+                gain: gain0,
+                inverse_sd: inv0,
+                log_det: log_det[0],
+            },
+            Gains {
+                transition: transition1,
+                gain: gain1,
+                inverse_sd: inv1,
+                log_det: log_det[1],
+            },
+        ]
+    }
+
     /// Gains of `axis` of `floor` with the process `(sd, length)` per row.
+    #[cfg(test)]
     pub fn new(floor: &Floor, axis: usize, shape: &[(f64, f64)], excess: f64) -> Self {
         Self::with_missing(floor, axis, shape, excess, &[])
     }
@@ -478,6 +738,7 @@ impl Gains {
     /// As `new`, where the rows with `missing[t]` true are not observed (predicted only: their
     /// whitened value is 0 and they add nothing to the log-determinant).
     /// `excess` is a white variance added to every row.
+    #[cfg(test)]
     fn with_missing(
         floor: &Floor,
         axis: usize,
@@ -485,109 +746,8 @@ impl Gains {
         excess: f64,
         missing: &[bool],
     ) -> Self {
-        let n = floor.arc.len();
-        let mut out = Gains {
-            transition: Vec::with_capacity(n),
-            gain: Vec::with_capacity(n),
-            inverse_sd: Vec::with_capacity(n),
-            log_det: 0.0,
-        };
-        out.log_det = Self::gain_rows(floor, axis, shape, excess, missing, |_, a, k, sd| {
-            out.transition.push(a);
-            out.gain.push(k);
-            out.inverse_sd.push(sd);
-        });
-        out
-    }
-
-    fn gain_rows(
-        floor: &Floor,
-        axis: usize,
-        shape: &[(f64, f64)],
-        excess: f64,
-        missing: &[bool],
-        mut row: impl FnMut(usize, [f64; 4], [f64; 5], f64),
-    ) -> f64 {
-        let n = floor.arc.len();
-        let tick = |t: usize| floor.ticks.as_ref().map_or(0.0, |v| v[axis][t]);
-        let mut log_det = 0.0;
-        let mut p = [[0.0; 5]; 5];
-        for t in 0..n {
-            let (sd, length) = shape[t];
-            let lambda = 3f64.sqrt() / length;
-            let stationary = [sd * sd, lambda * lambda * sd * sd];
-            let mut transition = [0.0; 4];
-            if t == 0 {
-                p[0][0] = stationary[0];
-                p[1][1] = stationary[1];
-                for k in 0..3 {
-                    p[2 + k][2 + k] = tick(k);
-                }
-            } else {
-                // The state is rescaled to this row's sd, then stepped by the stationary process.
-                let previous = shape[t - 1].0;
-                let ratio = if previous > 0.0 { sd / previous } else { 0.0 };
-                let d = floor.arc[t] - floor.arc[t - 1];
-                let e = (-lambda * d).exp();
-                let f = [
-                    e * (1.0 + lambda * d),
-                    e * d,
-                    -e * lambda * lambda * d,
-                    e * (1.0 - lambda * d),
-                ];
-                transition = f.map(|v| v * ratio);
-                // P <- F P F' for the sparse transition: (f, f') by `transition`, the tick noises
-                // shift by one (n_r drops out) and a fresh one enters (its variance is added below).
-                let tr = transition;
-                let mut q = [[0.0; 5]; 5];
-                for i in 0..2 {
-                    let (a0, a1) = (tr[2 * i], tr[2 * i + 1]);
-                    for k in 0..2 {
-                        let (b0, b1) = (tr[2 * k], tr[2 * k + 1]);
-                        q[i][k] =
-                            a0 * (b0 * p[0][0] + b1 * p[0][1]) + a1 * (b0 * p[1][0] + b1 * p[1][1]);
-                    }
-                    // Cross terms with the shifted tick noises.
-                    for j in 0..2 {
-                        let v = a0 * p[0][3 + j] + a1 * p[1][3 + j];
-                        q[i][2 + j] = v;
-                        q[2 + j][i] = v;
-                    }
-                }
-                for i in 0..2 {
-                    for j in 0..2 {
-                        q[2 + i][2 + j] = p[3 + i][3 + j];
-                    }
-                }
-                p = q;
-                // Process noise of the stationary step: P_inf - F P_inf F'.
-                let q00 =
-                    stationary[0] - (f[0] * f[0] * stationary[0] + f[1] * f[1] * stationary[1]);
-                let q01 = -(f[0] * f[2] * stationary[0] + f[1] * f[3] * stationary[1]);
-                let q11 =
-                    stationary[1] - (f[2] * f[2] * stationary[0] + f[3] * f[3] * stationary[1]);
-                p[0][0] += q00;
-                p[0][1] += q01;
-                p[1][0] += q01;
-                p[1][1] += q11;
-                p[4][4] += tick(t + 2);
-            }
-            if missing.get(t).copied().unwrap_or(false) {
-                row(t, transition, [0.0; 5], 0.0);
-                continue;
-            }
-            let ph: [f64; 5] = std::array::from_fn(|i| (0..5).map(|j| p[i][j] * H[j]).sum());
-            let s = (0..5).map(|i| H[i] * ph[i]).sum::<f64>() + floor.white[axis][t] + excess;
-            let gain = ph.map(|v| v / s);
-            for i in 0..5 {
-                for j in 0..5 {
-                    p[i][j] -= gain[i] * ph[j];
-                }
-            }
-            row(t, transition, gain, s.sqrt().recip());
-            log_det += s.ln();
-        }
-        log_det
+        let [g0, g1] = Self::pair_with_missing(floor, shape, excess, missing);
+        if axis == 0 { g0 } else { g1 }
     }
 
     /// Replace `v` (one value per row) by its normalized innovations.
@@ -598,43 +758,100 @@ impl Gains {
     /// Independent columns share the same gains. Advance them together so the CPU
     /// can overlap the otherwise serial filter updates.
     pub fn whiten_columns<const N: usize>(&self, mut columns: [&mut [f64]; N]) {
-        let mut states = [[0.0; 5]; N];
-        for t in 0..columns[0].len() {
-            for (m, column) in states.iter_mut().zip(&mut columns) {
-                column[t] = whiten_row(
-                    m,
-                    t,
-                    &self.transition[t],
-                    &self.gain[t],
-                    self.inverse_sd[t],
-                    column[t],
-                );
+        let len = columns[0].len();
+        if len == 0 {
+            return;
+        }
+        match &self.gain {
+            GainRows::Full(gains) => {
+                let mut states = [[0.0; 5]; N];
+                {
+                    let g = &gains[0];
+                    let inv_sd = self.inverse_sd[0];
+                    for (m, column) in states.iter_mut().zip(&mut columns) {
+                        column[0] = whiten_first_full(m, g, inv_sd, column[0]);
+                    }
+                }
+                for t in 1..len {
+                    let a = &self.transition[t];
+                    let g = &gains[t];
+                    let inv_sd = self.inverse_sd[t];
+                    for (m, column) in states.iter_mut().zip(&mut columns) {
+                        column[t] = whiten_step_full(m, a, g, inv_sd, column[t]);
+                    }
+                }
+            }
+            GainRows::Thinned(gains) => {
+                let mut states = [[0.0; 2]; N];
+                {
+                    let g = &gains[0];
+                    let inv_sd = self.inverse_sd[0];
+                    for (m, column) in states.iter_mut().zip(&mut columns) {
+                        column[0] = whiten_first_thinned(m, g, inv_sd, column[0]);
+                    }
+                }
+                for t in 1..len {
+                    let a = &self.transition[t];
+                    let g = &gains[t];
+                    let inv_sd = self.inverse_sd[t];
+                    for (m, column) in states.iter_mut().zip(&mut columns) {
+                        column[t] = whiten_step_thinned(m, a, g, inv_sd, column[t]);
+                    }
+                }
             }
         }
     }
 }
 
-fn whiten_row(
+#[inline]
+fn whiten_first_full(m: &mut [f64; 5], gain: &[f64; 5], inverse_sd: f64, raw: f64) -> f64 {
+    for i in 0..5 {
+        m[i] = gain[i] * raw;
+    }
+    raw * inverse_sd
+}
+
+#[inline]
+fn whiten_step_full(
     m: &mut [f64; 5],
-    t: usize,
     a: &[f64; 4],
     gain: &[f64; 5],
     inverse_sd: f64,
     raw: f64,
 ) -> f64 {
-    if t > 0 {
-        *m = [
-            a[0] * m[0] + a[1] * m[1],
-            a[2] * m[0] + a[3] * m[1],
-            m[3],
-            m[4],
-            0.0,
-        ];
-    }
-    let innovation = raw - (m[0] + m[2] - 2.0 * m[3] + m[4]);
-    for i in 0..5 {
-        m[i] += gain[i] * innovation;
-    }
+    let m0 = a[0] * m[0] + a[1] * m[1];
+    let m1 = a[2] * m[0] + a[3] * m[1];
+    let m2 = m[3];
+    let m3 = m[4];
+    let innovation = raw - (m0 + m2 - 2.0 * m3);
+    m[0] = m0 + gain[0] * innovation;
+    m[1] = m1 + gain[1] * innovation;
+    m[2] = m2 + gain[2] * innovation;
+    m[3] = m3 + gain[3] * innovation;
+    m[4] = gain[4] * innovation;
+    innovation * inverse_sd
+}
+
+#[inline]
+fn whiten_first_thinned(m: &mut [f64; 2], gain: &[f64; 2], inverse_sd: f64, raw: f64) -> f64 {
+    m[0] = gain[0] * raw;
+    m[1] = gain[1] * raw;
+    raw * inverse_sd
+}
+
+#[inline]
+fn whiten_step_thinned(
+    m: &mut [f64; 2],
+    a: &[f64; 4],
+    gain: &[f64; 2],
+    inverse_sd: f64,
+    raw: f64,
+) -> f64 {
+    let m0 = a[0] * m[0] + a[1] * m[1];
+    let m1 = a[2] * m[0] + a[3] * m[1];
+    let innovation = raw - m0;
+    m[0] = m0 + gain[0] * innovation;
+    m[1] = m1 + gain[1] * innovation;
     innovation * inverse_sd
 }
 
@@ -695,37 +912,82 @@ impl Series {
         value
     }
 
-    /// Accumulate the likelihood as each gain is computed. A likelihood
-    /// evaluation only needs the summed innovations and log-determinant.
+    /// Accumulate the likelihood as each gain is computed, sharing `exp(-lambda * d)`,
+    /// `transition`, and `q` across both axes without allocating temporary vectors.
     fn evaluate_log_likelihood(&self, model: ModelError) -> f64 {
-        let shape: Vec<_> = self.distance.iter().map(|d| model.shape(*d)).collect();
-        [0, 1]
-            .map(|axis| {
-                let mut m = [0.0; 5];
-                // Match the identity used by the stored innovations' f64 sum.
-                let mut sum = -0.0;
-                let log_det = Gains::gain_rows(
-                    &self.floor,
-                    axis,
-                    &shape,
-                    model.white * model.white,
-                    &self.missing,
-                    |t, transition, gain, inverse_sd| {
-                        let v = whiten_row(
-                            &mut m,
-                            t,
-                            &transition,
+        let n = self.floor.arc.len();
+        let excess = model.white * model.white;
+        // Match the identity used by the stored innovations' f64 sum.
+        let mut sum = [-0.0_f64; 2];
+        let mut log_det = [0.0_f64; 2];
+        let mut prev_sd = 0.0;
+        if let Some(ticks) = &self.floor.ticks {
+            let mut p = [[[0.0; 5]; 5]; 2];
+            let mut m = [[0.0; 5]; 2];
+            for t in 0..n {
+                let shape_t = model.shape(self.distance[t]);
+                let step = process_step(t, &self.floor.arc, shape_t, prev_sd);
+                prev_sd = shape_t.0;
+                let is_missing = self.missing.get(t).copied().unwrap_or(false);
+                for axis in 0..2 {
+                    let (gain, inv_sd, ld) = step_full(
+                        t,
+                        &step,
+                        &ticks[axis],
+                        self.floor.white[axis][t],
+                        excess,
+                        is_missing,
+                        &mut p[axis],
+                    );
+                    log_det[axis] += ld;
+                    let v = if t == 0 {
+                        whiten_first_full(&mut m[axis], &gain, inv_sd, self.raw[axis][t])
+                    } else {
+                        whiten_step_full(
+                            &mut m[axis],
+                            &step.transition,
                             &gain,
-                            inverse_sd,
+                            inv_sd,
                             self.raw[axis][t],
-                        );
-                        sum += v * v;
-                    },
-                );
-                -0.5 * (sum + log_det)
-            })
-            .into_iter()
-            .sum()
+                        )
+                    };
+                    sum[axis] += v * v;
+                }
+            }
+        } else {
+            let mut p = [[0.0; 3]; 2];
+            let mut m = [[0.0; 2]; 2];
+            for t in 0..n {
+                let shape_t = model.shape(self.distance[t]);
+                let step = process_step(t, &self.floor.arc, shape_t, prev_sd);
+                prev_sd = shape_t.0;
+                let is_missing = self.missing.get(t).copied().unwrap_or(false);
+                for axis in 0..2 {
+                    let (gain, inv_sd, ld) = step_thinned(
+                        t,
+                        &step,
+                        self.floor.white[axis][t],
+                        excess,
+                        is_missing,
+                        &mut p[axis],
+                    );
+                    log_det[axis] += ld;
+                    let v = if t == 0 {
+                        whiten_first_thinned(&mut m[axis], &gain, inv_sd, self.raw[axis][t])
+                    } else {
+                        whiten_step_thinned(
+                            &mut m[axis],
+                            &step.transition,
+                            &gain,
+                            inv_sd,
+                            self.raw[axis][t],
+                        )
+                    };
+                    sum[axis] += v * v;
+                }
+            }
+        }
+        -0.5 * (sum[0] + log_det[0]) + -0.5 * (sum[1] + log_det[1])
     }
 
     /// Normalized innovations of each axis under `model` (0 at missing rows) and their

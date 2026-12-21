@@ -344,30 +344,43 @@ impl<'a> Fit<'a> {
         let path = self.shots[index].path.as_ref().expect("a path");
         let (r, k) = (path.row_count(), theta.len());
         let rows = 2 * r + k;
-        let field = self.field(index, path, theta);
         let mut res = vec![0.0; rows];
-        for axis in 0..2 {
-            path.residual(axis, &field[axis], &mut res[axis * r..(axis + 1) * r]);
-        }
         let mut jacobian = want_jacobian.then(|| vec![0.0; rows * 3 * k]);
-        if let Some(block) = jacobian.as_mut() {
-            let mut derivative: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0; r]);
+        let field = if let Some(block) = jacobian.as_mut() {
+            let mut field = if self.base[index][0].is_empty() {
+                [vec![0.0; r], vec![0.0; r]]
+            } else {
+                self.base[index].clone()
+            };
             for (j, th) in theta.iter().enumerate() {
                 let mass = MASS_PER_RADIUS_CUBED * th[2].powi(3);
-                let dmass = 3.0 * MASS_PER_RADIUS_CUBED * th[2].powi(2);
-                derivative.iter_mut().for_each(|d| d.fill(0.0));
-                path.add_planet_derivatives(*th, mass, dmass, &mut derivative);
-                path.whiten_derivatives(&mut derivative);
-                for param in 0..3 {
-                    let column = &mut block[(3 * j + param) * rows..][..rows];
-                    for axis in 0..2 {
-                        let values = &derivative[param * 2 + axis];
-                        for (out, v) in column[axis * r..(axis + 1) * r].iter_mut().zip(values) {
-                            *out = -*v;
-                        }
-                    }
-                }
+                let (cx, rest) = block[3 * j * rows..].split_at_mut(rows);
+                let (cy, rest) = rest.split_at_mut(rows);
+                let cr = &mut rest[..rows];
+                let (xx, xy_tail) = cx.split_at_mut(r);
+                let (yx, yy_tail) = cy.split_at_mut(r);
+                let (rx, ry_tail) = cr.split_at_mut(r);
+                path.add_planet_and_whitened_jacobian(
+                    *th,
+                    mass,
+                    3.0 / th[2],
+                    &mut field,
+                    [
+                        xx,
+                        &mut xy_tail[..r],
+                        yx,
+                        &mut yy_tail[..r],
+                        rx,
+                        &mut ry_tail[..r],
+                    ],
+                );
             }
+            field
+        } else {
+            self.field(index, path, theta)
+        };
+        for axis in 0..2 {
+            path.residual(axis, &field[axis], &mut res[axis * r..(axis + 1) * r]);
         }
         for (j, th) in theta.iter().enumerate() {
             if !path.may_cross_planet(*th) {
@@ -582,15 +595,416 @@ impl<'a> Fit<'a> {
             .sum()
     }
 
+    /// Squared norm of one path's residuals (window residuals + interior penalties), reusing
+    /// `field` scratch buffers. `None` if any residual is not finite.
+    fn path_residual_norm_squared(
+        &self,
+        index: usize,
+        theta: &[[f64; 3]],
+        field: &mut [Vec<f64>; 2],
+    ) -> Option<f64> {
+        let path = self.shots[index].path.as_ref().expect("a path");
+        let r = path.row_count();
+        if self.base[index][0].is_empty() {
+            for axis in 0..2 {
+                field[axis].clear();
+                field[axis].resize(r, 0.0);
+            }
+        } else {
+            for axis in 0..2 {
+                field[axis].clear();
+                field[axis].extend_from_slice(&self.base[index][axis]);
+            }
+        }
+        for th in theta {
+            let mass = MASS_PER_RADIUS_CUBED * th[2].powi(3);
+            path.add_planet(th[0], th[1], mass, field);
+        }
+        let mut sum = 0.0;
+        for axis in 0..2 {
+            path.residual_in_place(axis, &mut field[axis]);
+            for &v in &field[axis] {
+                if !v.is_finite() {
+                    return None;
+                }
+                sum += v * v;
+            }
+        }
+        for th in theta {
+            if !path.may_cross_planet(*th) {
+                continue;
+            }
+            let (_, px, py) = path
+                .ticks
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                    let t = (((th[0] - a[0]) * ex + (th[1] - a[1]) * ey)
+                        / (ex * ex + ey * ey).max(1e-18))
+                    .clamp(0.0, 1.0);
+                    let (px, py) = (a[0] + t * ex, a[1] + t * ey);
+                    ((th[0] - px).powi(2) + (th[1] - py).powi(2), px, py)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("paths have ticks");
+            let distance = (th[0] - px).hypot(th[1] - py);
+            let value = (th[2] - distance).max(0.0) / PENALTY_SIGMA;
+            if !value.is_finite() {
+                return None;
+            }
+            sum += value * value;
+        }
+        Some(sum)
+    }
+
+    /// Squared norm of the global residuals (contacts + overlaps) without allocating.
+    fn global_residual_norm_squared(&self, theta: &[[f64; 3]]) -> Option<f64> {
+        let contacts: &[Contact] = &self.contacts;
+        #[cfg(test)]
+        let contacts = if CONTACTS_OFF.load(Ordering::Relaxed) {
+            &[]
+        } else {
+            contacts
+        };
+        let mut sum = 0.0;
+        if theta.is_empty() {
+            let v = unexplained_contact();
+            sum += contacts.len() as f64 * (v * v);
+        } else {
+            for contact in contacts {
+                let (_, signed) = theta
+                    .iter()
+                    .enumerate()
+                    .map(|(j, th)| (j, surface_error(th, &contact.point)))
+                    .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .expect("planets");
+                let v = contact_residual(signed, contact.allowance);
+                if !v.is_finite() {
+                    return None;
+                }
+                sum += v * v;
+            }
+        }
+        let k = theta.len();
+        for i in 0..k {
+            let a = &theta[i];
+            for other in &theta[i + 1..] {
+                let distance = (a[0] - other[0]).hypot(a[1] - other[1]);
+                let depth = a[2] + other[2] - distance;
+                if depth > 0.0 {
+                    let v = depth / PENALTY_SIGMA;
+                    sum += v * v;
+                }
+            }
+            for f in &self.fixed {
+                let distance = (a[0] - f.x).hypot(a[1] - f.y);
+                let depth = a[2] + f.radius - distance;
+                if depth > 0.0 {
+                    let v = depth / PENALTY_SIGMA;
+                    sum += v * v;
+                }
+            }
+        }
+        sum.is_finite().then_some(sum)
+    }
+
+    /// Squared norm of the full residual vector without allocating the residual vector.
+    fn residual_norm_squared(&self, theta: &[[f64; 3]], threads: usize) -> Option<f64> {
+        let started = Instant::now();
+        let out = self.compute_residual_norm_squared(theta, threads);
+        if let Some(stats) = self.stats {
+            stats.add(Part::ResidualEval, started.elapsed());
+        }
+        out
+    }
+
+    fn compute_residual_norm_squared(&self, theta: &[[f64; 3]], threads: usize) -> Option<f64> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let k = theta.len();
+        let workers = self.evaluation_threads(k, threads).min(k.max(1));
+        let paths = self.path_indices();
+        let mut total = 0.0;
+        if workers <= 1 {
+            let mut field = [Vec::new(), Vec::new()];
+            for index in paths {
+                total += self.path_residual_norm_squared(index, theta, &mut field)?;
+            }
+        } else {
+            let parts = par_map(&paths, workers, |&index| {
+                let mut field = [Vec::new(), Vec::new()];
+                self.path_residual_norm_squared(index, theta, &mut field)
+            });
+            for part in parts {
+                total += part?;
+            }
+        }
+        total += self.global_residual_norm_squared(theta)?;
+        total.is_finite().then_some(total)
+    }
+
+    /// Compact global rows for QR reduction / information: emits only nonzero-Jacobian contact
+    /// rows (`slope != 0`) and active overlap rows (`depth > 0`), while summing `chi2` over ALL
+    /// contacts and active overlaps. Returns `(active_res, active_block, total_global_chi2)`.
+    fn global_rows_compact(&self, theta: &[[f64; 3]]) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+        let contacts: &[Contact] = &self.contacts;
+        #[cfg(test)]
+        let contacts = if CONTACTS_OFF.load(Ordering::Relaxed) {
+            &[]
+        } else {
+            contacts
+        };
+        let k = theta.len();
+        let n = 3 * k;
+        let mut total_chi2 = 0.0;
+        if k == 0 {
+            let v = unexplained_contact();
+            total_chi2 += contacts.len() as f64 * (v * v);
+            return Some((Vec::new(), Vec::new(), total_chi2));
+        }
+        // Each active row is either a contact (3 entries for planet j) or an overlap (3 or 6 entries).
+        enum ActiveRow {
+            Contact {
+                res: f64,
+                j: usize,
+                gx: f64,
+                gy: f64,
+                gr: f64,
+            },
+            Overlap {
+                res: f64,
+                i: usize,
+                j: Option<usize>,
+                ux: f64,
+                uy: f64,
+            },
+        }
+        let mut active: Vec<ActiveRow> = Vec::new();
+        for contact in contacts {
+            let (j, signed) = theta
+                .iter()
+                .enumerate()
+                .map(|(j, th)| (j, surface_error(th, &contact.point)))
+                .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .expect("planets");
+            let val = contact_residual(signed, contact.allowance);
+            if !val.is_finite() {
+                return None;
+            }
+            total_chi2 += val * val;
+            let h = 1e-4;
+            let slope = (contact_residual(signed + h, contact.allowance)
+                - contact_residual(signed - h, contact.allowance))
+                / (2.0 * h);
+            if slope != 0.0 {
+                let th = &theta[j];
+                let distance = (signed + th[2]).max(1e-9);
+                active.push(ActiveRow::Contact {
+                    res: val,
+                    j,
+                    gx: slope * (th[0] - f64::from(contact.point.x)) / distance,
+                    gy: slope * (th[1] - f64::from(contact.point.y)) / distance,
+                    gr: -slope,
+                });
+            }
+        }
+        for i in 0..k {
+            let a = &theta[i];
+            for (offset, other) in theta[i + 1..].iter().enumerate() {
+                let (dx, dy) = (a[0] - other[0], a[1] - other[1]);
+                let distance = dx.hypot(dy);
+                let depth = a[2] + other[2] - distance;
+                if depth > 0.0 {
+                    let val = depth / PENALTY_SIGMA;
+                    total_chi2 += val * val;
+                    let d = distance.max(1e-9);
+                    active.push(ActiveRow::Overlap {
+                        res: val,
+                        i,
+                        j: Some(i + 1 + offset),
+                        ux: dx / d,
+                        uy: dy / d,
+                    });
+                }
+            }
+            for f in &self.fixed {
+                let (dx, dy) = (a[0] - f.x, a[1] - f.y);
+                let distance = dx.hypot(dy);
+                let depth = a[2] + f.radius - distance;
+                if depth > 0.0 {
+                    let val = depth / PENALTY_SIGMA;
+                    total_chi2 += val * val;
+                    let d = distance.max(1e-9);
+                    active.push(ActiveRow::Overlap {
+                        res: val,
+                        i,
+                        j: None,
+                        ux: dx / d,
+                        uy: dy / d,
+                    });
+                }
+            }
+        }
+        let rows = active.len();
+        if rows == 0 {
+            return Some((Vec::new(), Vec::new(), total_chi2));
+        }
+        let mut res = Vec::with_capacity(rows);
+        let mut block = vec![0.0; rows * n];
+        for (row, item) in active.into_iter().enumerate() {
+            match item {
+                ActiveRow::Contact {
+                    res: v,
+                    j,
+                    gx,
+                    gy,
+                    gr,
+                } => {
+                    res.push(v);
+                    block[3 * j * rows + row] = gx;
+                    block[(3 * j + 1) * rows + row] = gy;
+                    block[(3 * j + 2) * rows + row] = gr;
+                }
+                ActiveRow::Overlap {
+                    res: v,
+                    i,
+                    j,
+                    ux,
+                    uy,
+                } => {
+                    res.push(v);
+                    block[3 * i * rows + row] = -ux / PENALTY_SIGMA;
+                    block[(3 * i + 1) * rows + row] = -uy / PENALTY_SIGMA;
+                    block[(3 * i + 2) * rows + row] = 1.0 / PENALTY_SIGMA;
+                    if let Some(j) = j {
+                        block[3 * j * rows + row] = ux / PENALTY_SIGMA;
+                        block[(3 * j + 1) * rows + row] = uy / PENALTY_SIGMA;
+                        block[(3 * j + 2) * rows + row] = 1.0 / PENALTY_SIGMA;
+                    }
+                }
+            }
+        }
+        Some((res, block, total_chi2))
+    }
+
+    /// Compact path block for QR reduction / information: emits the `2 * r` window rows and only
+    /// active (`depth > 0`) interior-sample penalty rows, reusing scratch buffers.
+    fn path_block_compact(
+        &self,
+        index: usize,
+        theta: &[[f64; 3]],
+        field: &mut [Vec<f64>; 2],
+        res: &mut Vec<f64>,
+        block: &mut Vec<f64>,
+        penalties: &mut Vec<(usize, f64, f64, f64)>,
+    ) -> Option<f64> {
+        let path = self.shots[index].path.as_ref().expect("a path");
+        let (r, k) = (path.row_count(), theta.len());
+        penalties.clear();
+        for (j, th) in theta.iter().enumerate() {
+            if !path.may_cross_planet(*th) {
+                continue;
+            }
+            let (_, px, py) = path
+                .ticks
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                    let t = (((th[0] - a[0]) * ex + (th[1] - a[1]) * ey)
+                        / (ex * ex + ey * ey).max(1e-18))
+                    .clamp(0.0, 1.0);
+                    let (px, py) = (a[0] + t * ex, a[1] + t * ey);
+                    ((th[0] - px).powi(2) + (th[1] - py).powi(2), px, py)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("paths have ticks");
+            let distance = (th[0] - px).hypot(th[1] - py);
+            let depth = th[2] - distance;
+            if depth > 0.0 {
+                let d = distance.max(1e-9);
+                penalties.push((
+                    j,
+                    depth / PENALTY_SIGMA,
+                    -(th[0] - px) / d / PENALTY_SIGMA,
+                    -(th[1] - py) / d / PENALTY_SIGMA,
+                ));
+            }
+        }
+        let rows = 2 * r + penalties.len();
+        if self.base[index][0].is_empty() {
+            for axis in 0..2 {
+                field[axis].clear();
+                field[axis].resize(r, 0.0);
+            }
+        } else {
+            for axis in 0..2 {
+                field[axis].clear();
+                field[axis].extend_from_slice(&self.base[index][axis]);
+            }
+        }
+        res.resize(rows, 0.0);
+        block.resize(rows * 3 * k, 0.0);
+        if !penalties.is_empty() {
+            for c in 0..3 * k {
+                block[c * rows + 2 * r..(c + 1) * rows].fill(0.0);
+            }
+        }
+        for (j, th) in theta.iter().enumerate() {
+            let mass = MASS_PER_RADIUS_CUBED * th[2].powi(3);
+            let (cx, rest) = block[3 * j * rows..].split_at_mut(rows);
+            let (cy, rest) = rest.split_at_mut(rows);
+            let cr = &mut rest[..rows];
+            let (xx, xy_tail) = cx.split_at_mut(r);
+            let (yx, yy_tail) = cy.split_at_mut(r);
+            let (rx, ry_tail) = cr.split_at_mut(r);
+            path.add_planet_and_whitened_jacobian(
+                *th,
+                mass,
+                3.0 / th[2],
+                field,
+                [
+                    xx,
+                    &mut xy_tail[..r],
+                    yx,
+                    &mut yy_tail[..r],
+                    rx,
+                    &mut ry_tail[..r],
+                ],
+            );
+        }
+        for axis in 0..2 {
+            path.residual(axis, &field[axis], &mut res[axis * r..(axis + 1) * r]);
+        }
+        for (idx, &(j, value, gx, gy)) in penalties.iter().enumerate() {
+            let row = 2 * r + idx;
+            res[row] = value;
+            block[3 * j * rows + row] = gx;
+            block[(3 * j + 1) * rows + row] = gy;
+            block[(3 * j + 2) * rows + row] = 1.0 / PENALTY_SIGMA;
+        }
+        let mut path_chi2 = 0.0;
+        for &v in res.iter() {
+            if !v.is_finite() {
+                return None;
+            }
+            path_chi2 += v * v;
+        }
+        Some(path_chi2)
+    }
+
     /// The path blocks' Jacobians (chained to `u` when given, else with respect to `theta`) folded
     /// into triangles: consecutive paths grouped by rows (from the data alone, so the result does
-    /// not depend on `threads`), each group on its own thread. `None` if a residual is not finite.
+    /// not depend on `threads`), each group on its own thread. Also returns the deterministic sum
+    /// of squared path residuals. `None` if a residual is not finite.
     fn triangles(
         &self,
         theta: &[[f64; 3]],
         u: Option<&DVector<f64>>,
         threads: usize,
-    ) -> Option<Vec<Triangle>> {
+    ) -> Option<(Vec<Triangle>, f64)> {
         let (k, n) = (theta.len(), 3 * theta.len());
         let threads = self.evaluation_threads(k, threads);
         let paths = self.path_indices();
@@ -608,44 +1022,86 @@ impl<'a> Fit<'a> {
             groups.last_mut().expect("pushed").push(index);
             rows += rows_of(index);
         }
-        let triangles = par_map(&groups, threads, |group| {
+        let group_results = par_map(&groups, threads, |group| {
             let mut folder = Folder::new(n);
+            let mut field = [Vec::new(), Vec::new()];
+            let mut res = Vec::new();
+            let mut block = Vec::new();
+            let mut penalties = Vec::new();
+            let mut group_chi2 = 0.0;
             for &index in group {
-                let (res, block) = self.path_block(index, theta, true);
-                if !res.iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                let mut block = block.expect("requested");
+                let path_chi2 = self.path_block_compact(
+                    index,
+                    theta,
+                    &mut field,
+                    &mut res,
+                    &mut block,
+                    &mut penalties,
+                )?;
+                group_chi2 += path_chi2;
                 if let Some(u) = u {
                     self.chain(theta, u, &mut block, res.len());
                 }
-                folder.add(&block, &res);
+                folder.add_dense(&block, &res);
             }
-            Some(folder.finish())
+            Some((folder.finish(), group_chi2))
         });
-        Some(
-            triangles
-                .into_iter()
-                .collect::<Option<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect(),
-        )
+        let mut triangles = Vec::new();
+        let mut chi2 = 0.0;
+        for item in group_results {
+            let (tri, group_chi2) = item?;
+            if let Some(tri) = tri {
+                triangles.push(tri);
+            }
+            chi2 += group_chi2;
+        }
+        Some((triangles, chi2))
+    }
+
+    /// `J^T J` with respect to `theta` and `chi2` in a single pass from the folded path triangles
+    /// (`R^T R` each) and the global rows, without forming `J`.
+    fn information_and_chi2(
+        &self,
+        theta: &[[f64; 3]],
+        threads: usize,
+    ) -> Option<(DMatrix<f64>, f64)> {
+        let n = 3 * theta.len();
+        let (triangles, mut chi2) = self.triangles(theta, None, threads)?;
+        let mut information = DMatrix::zeros(n, n);
+        for triangle in &triangles {
+            // `triangle.r` is upper triangular (column-major): accumulate symmetric `R^T R`.
+            for j in 0..n {
+                let col_j = &triangle.r[j * n..];
+                for i in 0..=j {
+                    let col_i = &triangle.r[i * n..];
+                    let mut sum = 0.0;
+                    for k in 0..=i {
+                        sum += col_i[k] * col_j[k];
+                    }
+                    information[(i, j)] += sum;
+                }
+            }
+        }
+        for j in 0..n {
+            for i in 0..j {
+                information[(j, i)] = information[(i, j)];
+            }
+        }
+        let (res, block, global_chi2) = self.global_rows_compact(theta)?;
+        chi2 += global_chi2;
+        if !res.is_empty() {
+            let global = DMatrix::from_column_slice(res.len(), n, &block);
+            information += global.tr_mul(&global);
+        }
+        Some((information, chi2))
     }
 
     /// `J^T J` with respect to `theta`, from the folded path triangles (`R^T R` each) and the
     /// global rows, without forming `J`.
+    #[cfg(test)]
     fn information(&self, theta: &[[f64; 3]], threads: usize) -> Option<DMatrix<f64>> {
-        let n = 3 * theta.len();
-        let mut information = DMatrix::zeros(n, n);
-        for triangle in self.triangles(theta, None, threads)? {
-            let r = DMatrix::from_column_slice(n, n, &triangle.r);
-            information += r.tr_mul(&r);
-        }
-        let (res, block) = self.global_rows(theta, true);
-        let global = DMatrix::from_column_slice(res.len(), n, &block.expect("requested"));
-        information += global.tr_mul(&global);
-        Some(information)
+        self.information_and_chi2(theta, threads)
+            .map(|(info, _)| info)
     }
 
     /// The pivoted QR of the Jacobian with respect to the logistic coordinates `u` (of `theta`)
@@ -656,15 +1112,21 @@ impl<'a> Fit<'a> {
         if self.cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        let (n, total) = (3 * theta.len(), self.path_rows(theta.len()));
-        let triangles = self.triangles(theta, Some(u), threads)?;
-        let (res, block) = self.global_rows(theta, true);
-        if !res.iter().all(|v| v.is_finite()) {
-            return None;
+        let k = theta.len();
+        let (n, total) = (3 * k, self.path_rows(k));
+        let (triangles, _) = self.triangles(theta, Some(u), threads)?;
+        let (res, mut block, _) = self.global_rows_compact(theta)?;
+        if !res.is_empty() {
+            self.chain(theta, u, &mut block, res.len());
         }
-        let mut block = block.expect("requested");
-        self.chain(theta, u, &mut block, res.len());
-        Some(Reduced::new(&triangles, &block, &res, n, total + res.len()))
+        let global_total = self.contacts.len() + k * k.saturating_sub(1) / 2 + k * self.fixed.len();
+        Some(Reduced::new(
+            triangles,
+            &block,
+            &res,
+            n,
+            total + global_total,
+        ))
     }
 
     /// Chains a column-major Jacobian block (`rows` rows) with respect to `theta` to the logistic
@@ -705,8 +1167,7 @@ impl<'a> Fit<'a> {
 
     /// Chi-square.
     pub fn chi2(&self, theta: &[[f64; 3]]) -> Option<f64> {
-        self.evaluate(theta, false, 1)
-            .map(|(residuals, _)| residuals.norm_squared())
+        self.residual_norm_squared(theta, 1)
     }
 
     /// Gravity fit alone, with the same rows and whitening as the joint fit.
@@ -790,8 +1251,16 @@ impl<'a> Fit<'a> {
     pub fn refine_once(&self, start: &[[f64; 3]], budget: &Budget) -> Option<Refined> {
         let mut refinement = Refinement::new(self, start);
         self.advance(&mut refinement, budget);
-        let theta = refinement.theta(self, start);
-        let chi2 = self.chi2(&theta)?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (theta, chi2) = if let Some((norm, ref u)) = refinement.best {
+            (self.decode(u), norm * norm)
+        } else {
+            let theta = refinement.theta(self, start);
+            let chi2 = self.chi2(&theta)?;
+            (theta, chi2)
+        };
         Some(Refined {
             theta,
             chi2,
@@ -833,10 +1302,12 @@ impl<'a> Fit<'a> {
 
     fn laplace(&self, theta: &[[f64; 3]], threads: usize) -> Option<Evidence> {
         debug_assert!(self.fixed.is_empty());
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let k = theta.len();
-        let (residuals, _) = self.evaluate(theta, false, threads)?;
-        let chi2 = residuals.norm_squared();
         if k == 0 {
+            let chi2 = self.residual_norm_squared(theta, threads)?;
             return Some(Evidence {
                 log_evidence: -0.5 * chi2,
                 covariance: None,
@@ -844,7 +1315,10 @@ impl<'a> Fit<'a> {
             });
         }
         let covariance_started = Instant::now();
-        let information = self.information(theta, threads)?;
+        let (information, chi2) = self.information_and_chi2(theta, threads)?;
+        if let Some(stats) = self.stats {
+            stats.add(Part::JacobianEval, covariance_started.elapsed());
+        }
         // Gaussian prior as wide as a uniform one over the allowed ranges.
         let prior_sd = |i: usize| {
             [
@@ -1030,8 +1504,10 @@ impl lm::Problem for Lm<'_> {
         if !self.fit.feasible(&theta) {
             return Some(f64::INFINITY);
         }
-        let (residuals, _) = self.fit.evaluate(&theta, false, self.budget.threads)?;
-        let norm = residuals.norm();
+        let chi2 = self
+            .fit
+            .residual_norm_squared(&theta, self.budget.threads)?;
+        let norm = chi2.sqrt();
         if self.best.as_ref().is_none_or(|(lowest, _)| norm < *lowest) {
             self.best = Some((norm, u.clone()));
         }

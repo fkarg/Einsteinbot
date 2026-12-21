@@ -176,7 +176,7 @@ impl PathData {
             arc,
         };
         let shape = vec![(0.0, f64::INFINITY); rows];
-        let whitener = [0, 1].map(|axis| Gains::new(&floor, axis, &shape, 0.0));
+        let whitener = Gains::pair(&floor, &shape, 0.0);
         Some(Self {
             nodes,
             tick_bounds: [0, 1].map(|axis| {
@@ -285,11 +285,14 @@ impl PathData {
 
     /// Use `noise`'s model-error process on top of the floor.
     pub fn set_noise(&mut self, noise: &Noise) {
-        self.shape = (0..self.row_count())
-            .map(|r| noise.shape(self.center(r)))
-            .collect();
+        let rows = self.y[0].len();
+        let centers = self.centers.as_deref();
+        let ticks = &self.ticks;
+        self.shape.clear();
+        self.shape
+            .extend((0..rows).map(|r| noise.shape(centers.map_or(ticks[r + 1], |c| c[r]))));
         self.excess = noise.model.white * noise.model.white;
-        self.whitener = [0, 1].map(|axis| Gains::new(&self.floor, axis, &self.shape, self.excess));
+        self.whitener = Gains::pair(&self.floor, &self.shape, self.excess);
     }
 
     /// Position on the path at the centre of row `r`.
@@ -320,16 +323,82 @@ impl PathData {
             y,
             |p| {
                 let (dx, dy) = (x - p[0], y - p[1]);
-                let d = dx.hypot(dy).max(1e-9);
-                let magnitude = mass / (d * d);
-                [dx / d * magnitude, dy / d * magnitude]
+                let d2 = (dx * dx + dy * dy).max(1e-18);
+                let scale = mass / (d2 * d2.sqrt());
+                [dx * scale, dy * scale]
             },
             rows,
         );
     }
 
+    /// Add one planet's kernel-weighted field to `field` (per axis), write the negated
+    /// kernel-weighted derivatives with respect to `[x, y, radius]` (`theta`, indexed
+    /// `parameter * 2 + axis`) into `columns`, and whiten `columns` in place.
+    pub fn add_planet_and_whitened_jacobian(
+        &self,
+        theta: [f64; 3],
+        mass: f64,
+        dmass_over_mass: f64,
+        field: &mut [Vec<f64>; 2],
+        mut columns: [&mut [f64]; 6],
+    ) {
+        let (x, y) = (theta[0], theta[1]);
+        let [outer, centre] = self.quad_weights;
+        let [fx, fy] = field;
+        let [xx, xy, yx, yy, rx, ry] = &mut columns;
+        let term = |p: V2| -> [f64; 5] {
+            let (dx, dy) = (x - p[0], y - p[1]);
+            let d2 = (dx * dx + dy * dy).max(1e-18);
+            let m_r3 = mass / (d2 * d2.sqrt());
+            let three_m_r5 = 3.0 * m_r3 / d2;
+            [
+                dx * m_r3,
+                dy * m_r3,
+                m_r3 - dx * dx * three_m_r5,
+                -dx * dy * three_m_r5,
+                m_r3 - dy * dy * three_m_r5,
+            ]
+        };
+        for (r, (points, far2)) in self.quad.iter().enumerate() {
+            let (dx, dy) = (x - points[1][0], y - points[1][1]);
+            let sum = if dx * dx + dy * dy > *far2 {
+                let (a, b, c) = (term(points[0]), term(points[1]), term(points[2]));
+                [
+                    outer * (a[0] + c[0]) + centre * b[0],
+                    outer * (a[1] + c[1]) + centre * b[1],
+                    outer * (a[2] + c[2]) + centre * b[2],
+                    outer * (a[3] + c[3]) + centre * b[3],
+                    outer * (a[4] + c[4]) + centre * b[4],
+                ]
+            } else {
+                let first = self.first_node(r);
+                let (mut s0, mut s1, mut s2, mut s3, mut s4) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for (w, p) in self.kernel.iter().zip(&self.nodes[first..]) {
+                    let v = term(*p);
+                    s0 += w * v[0];
+                    s1 += w * v[1];
+                    s2 += w * v[2];
+                    s3 += w * v[3];
+                    s4 += w * v[4];
+                }
+                [s0, s1, s2, s3, s4]
+            };
+            fx[r] += sum[0];
+            fy[r] += sum[1];
+            xx[r] = -sum[2];
+            xy[r] = -sum[3];
+            yx[r] = -sum[3];
+            yy[r] = -sum[4];
+            rx[r] = -dmass_over_mass * sum[0];
+            ry[r] = -dmass_over_mass * sum[1];
+        }
+        self.whitener[0].whiten_columns([xx, yx, rx]);
+        self.whitener[1].whiten_columns([xy, yy, ry]);
+    }
+
     /// Add the kernel-weighted derivatives of one planet's field with respect to its
     /// `[x, y, radius]` (`theta`), indexed `parameter * 2 + axis`, to `rows`.
+    #[cfg(test)]
     pub fn add_planet_derivatives(
         &self,
         theta: [f64; 3],
@@ -397,6 +466,15 @@ impl PathData {
         self.whiten(axis, out);
     }
 
+    /// Whitened residual (normalized innovations of `y - prediction`) of one axis, in place in
+    /// `prediction`.
+    pub fn residual_in_place(&self, axis: usize, prediction: &mut [f64]) {
+        for (p, y) in prediction.iter_mut().zip(&self.y[axis]) {
+            *p = y - *p;
+        }
+        self.whiten(axis, prediction);
+    }
+
     /// Unwhitened `y - prediction` of one axis.
     pub fn raw_residual(&self, axis: usize, prediction: &[f64], out: &mut [f64]) {
         for ((o, y), p) in out.iter_mut().zip(&self.y[axis]).zip(prediction) {
@@ -404,6 +482,7 @@ impl PathData {
         }
     }
 
+    #[cfg(test)]
     pub fn whiten_derivatives(&self, columns: &mut [Vec<f64>; 6]) {
         let [xx, xy, yx, yy, rx, ry] = columns;
         self.whitener[0].whiten_columns([xx, yx, rx]);
