@@ -107,12 +107,30 @@ hazards + post-kill guard) against an alternative flat linear velocity penalty
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **`1C` (`197aeb6`, shipped)** | 44 → 42 s | 43.6 → **48.4** (**+4.83**, med +3.0, `[+0.67, +9.33]`, 12W/6L) | 51.4 → **54.7** (+3.25, `[+0.17, +6.75]`, 11W/1T/6L) | 0.482 → **0.529** (**+4.66 pp**, 95% *t* `[+0.0029, +0.0904]`, boot `[+0.0087, +0.0866]`, 12W/1T/5L) | 11.0 → 10.9 | **Default** |
 | **`H1` (flat linear cost, rejected)** | 44 → 44 s | 46.0 → 45.9 (−0.08, 10W/8L) | — | 0.504 → 0.489 (−1.5 pp) | 11.1 → 10.7 (−0.44, 95% CI `[−0.73, −0.16]`, `shots/min` 90.8 → 94.1) | **Rejected** |
+| **`H3` (cross-map 55t vs `7866fd2`, 24 pairs `522100–522123`)** | 42 → 42 s | 49.6 → 46.7 (−2.94, med −1.5, `[−6.88, +0.81]`, 11W/1T/12L; −5.0 at 20–60 s) | 57.6 → 54.6 (−2.94) | 0.525 → 0.498 (**−2.77 pp**, 95% *t* `[−5.51, −0.03]` pp, boot `[−5.46, −0.26]` pp, 9W/15L) | 10.8 → 10.8 | **Rejected** |
 
 Flat linear velocity cost (`H1`) trimmed energy per shot and raised fire rate
 but penalized cheap `v <= 12` shots, lowering `kills/launch` and leaving
-`kills/min` flat. `1C`'s nonlinear hinge curbs only `v > 12` dumps (and turns
-off when `own_doom >= 0.25` or in the last 3 s), converting saved energy and
-cleaner shortlists into higher hit rate and +4.83 `kills/min`.
+`kills/min` flat. Cross-map agreement reranking (`H3`) gained `+19` true hits
+offline on frozen rosters but pushed live shots onto slower (+3 ticks at
+20–60 s) routes that lost races (`−2.77 pp` `kills/launch`). `1C`'s nonlinear
+hinge curbs only `v > 12` dumps (and turns off when `own_doom >= 0.25` or in
+the last 3 s), converting saved energy and cleaner shortlists into higher hit
+rate and +4.83 `kills/min`.
+
+### 8-player 2:2:2 (+2 dummies) live arena on Jolly (6 × 60 s, 5 CPUs/bot, rate 4, 24 planets)
+
+Six independent 60-second rounds (`seeds 522000–522005`, 12 bot-minutes per
+team, randomized join order and dedicated 5-CPU `taskset` blocks per real bot,
+unlimited loopback byte budget on `Gravitoast`). `Einstein_New` (`7866fd2`)
+won all **6 of 6** games.
+
+| Team (2 bots each) | `kills/min` | `@0–20 s` | `@20–60 s` | Non-dummy `k/m` | `points/min` | `shots/min` | `kills/shot` | `energy/shot` | `kills/100e` | CPU/game |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Einstein_New` (`7866fd2`)** | **73.42** | **64.50** | **77.88** | **50.17** | **79.17** | 116.1 | 0.632 | **9.99** | **6.33** | 139.3 s |
+| **`Einstein_Old` (`aa35d26`)** | 60.00 | 55.50 | 62.25 | 45.00 | 68.92 | 105.0 | 0.571 | 10.84 | 5.27 | 152.9 s |
+| **`Gravitoast` (`18e9acb`, `--threads 5`)** | 41.92 | 34.00 | 45.88 | 29.67 | 46.58 | 60.6 | **0.692** | 15.35 | 4.51 | 17.6 s |
+| **`Dummy` (`--dummy`)** | 2.17 | 2.00 | 2.25 | 2.08 | 2.17 | 58.6 | 0.037 | 5.13 | 0.72 | 0.1 s |
 
 ### Cumulative offline workloads (`7866fd2` vs `aa35d26`, `--release`)
 
