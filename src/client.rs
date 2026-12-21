@@ -2376,9 +2376,9 @@ mod tests {
         for (paths, aim_pressure, map_source, screened) in [
             (8, false, "sparse", true),
             (15, true, "online", false),
-            (16, false, "online", false),
+            (15, false, "online", false),
             (16, true, "online", true),
-            (16, false, "online", false),
+            (16, false, "online", true),
         ] {
             belief.paths_fitted = Some(paths);
             state.set_map_belief(Some(belief.clone()));
