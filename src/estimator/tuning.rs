@@ -44,6 +44,9 @@ pub struct SearchTuning {
     pub trace_birth_labels: bool,
     /// Weakest planets tried as deaths after a birth (and at the cap).
     pub death_trials: usize,
+    /// Skip non-cap death trials whose leave-one-out delta-chi2 exceeds this cap
+    /// (unless the planet is near minimum radius, overlaps another planet, or crosses a path).
+    pub death_delta_cap: Option<f64>,
     pub extra_removal: ExtraRemoval,
     /// Rows kept by the live search's thinning.
     pub row_cap: usize,
@@ -53,6 +56,9 @@ pub struct SearchTuning {
     pub local_evaluations: u64,
     /// A joint partial still improving after this many slices of work counts as finished.
     pub max_rounds: usize,
+    /// At fixed path checkpoints, polish a sparse proposal, strip LOO-weak planets, and adopt
+    /// when Laplace evidence strictly improves.
+    pub sparse_bridge: bool,
 }
 
 impl Default for SearchTuning {
@@ -71,12 +77,14 @@ impl Default for SearchTuning {
             probe_joint_births: false,
             learned_birth_weights: None,
             trace_birth_labels: false,
-            death_trials: search::DEATH_TRIALS,
+            death_trials: 1,
+            death_delta_cap: Some(search::DEATH_DELTA_CAP),
             extra_removal: ExtraRemoval::Off,
             row_cap: search::ROW_CAP,
             local_radius: search::LOCAL_RADIUS,
             local_evaluations: search::LOCAL_EVALUATIONS,
             max_rounds: search::MAX_ROUNDS,
+            sparse_bridge: true,
         }
     }
 }

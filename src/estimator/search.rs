@@ -43,8 +43,11 @@ const SEED_RADII: [f64; 3] = [20.0, 30.0, 40.0];
 const AUDIT_JOINT_REFITS: usize = 3;
 /// During these opening paths, try the first birth start before backups and publish each birth.
 const OPENING_BIRTH_PATHS: usize = 12;
-/// Weakest planets tried as deaths per level.
+/// Weakest planets tried as deaths per level of the offline audit cascade.
 pub(super) const DEATH_TRIALS: usize = 2;
+/// Live search skips non-cap death trials above this leave-one-out delta-chi2 unless near the
+/// minimum radius, overlapping another planet, or crossing a surviving path.
+pub(super) const DEATH_DELTA_CAP: f64 = 200.0;
 /// Levels of the death descent of the cascade (planets removed one by one from the best mode).
 pub(super) const DEATH_DEPTH: usize = 6;
 /// Modes closer than this in centre and radius are the same planet.
@@ -430,6 +433,12 @@ enum Source {
     Rays,
 }
 
+pub(super) enum ProposalOutcome {
+    Adopted(Vec<[f64; 3]>),
+    Preempted(Vec<[f64; 3]>),
+    Rejected,
+}
+
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub struct RayWork {
     proposed: u64,
@@ -625,9 +634,10 @@ pub(super) struct Search {
     comparing_backups: bool,
     /// Try the leading birth before spending work on the rest.
     first_only: bool,
-    /// A death trial (the two planets whose removal costs least chi2, refit jointly, kept when
-    /// the evidence rises) follows every birth.
+    /// A death trial (the weakest planet whose removal costs least chi2, refit jointly, kept when
+    /// the evidence rises) follows every birth when it passes the leave-one-out delta-chi2 gate.
     deaths_due: bool,
+    death_from_cap: bool,
     /// The cap or offline extra removal has run since the last path or adoption.
     cap_trial_done: bool,
 }
@@ -686,6 +696,7 @@ impl Search {
         self.comparing_backups = false;
         self.seeded = false;
         self.deaths_due = false;
+        self.death_from_cap = false;
     }
 
     fn finish(&mut self) {
@@ -700,6 +711,125 @@ impl Search {
         self.clear_pending();
         self.pending = true;
         self.cap_trial_done = false;
+    }
+
+    /// Adopt a proposal map and run a death check first to prune any unsupported planet.
+    pub(super) fn adopt_with_deaths(&mut self, theta: Vec<[f64; 3]>) {
+        let non_empty = !theta.is_empty();
+        self.adopt(theta);
+        self.deaths_due = non_empty;
+    }
+
+    /// Short joint polish of a whole-map sparse proposal on thinned rows: merges unmatched current
+    /// planets, polishes, strips LOO-weak (<35 chi2) planets so real planets cannot subsidize
+    /// spurious far-field sparse planets, and adopts only when Laplace log evidence rises by >1.
+    pub(super) fn try_adopt_proposal(
+        &mut self,
+        proposal: &[[f64; 3]],
+        slice: &Slice,
+    ) -> ProposalOutcome {
+        if proposal.is_empty() || proposal.len() > slice.max_planets {
+            return ProposalOutcome::Rejected;
+        }
+        let mut start: Vec<[f64; 3]> = proposal.to_vec();
+        for &existing in &self.theta {
+            if start.len() >= slice.max_planets {
+                break;
+            }
+            if !start.iter().any(|p| distance(p, &existing) <= 15.0)
+                && !overlaps_any(&existing, &start)
+            {
+                start.push(existing);
+            }
+        }
+        let shots = self.thin(slice.noise, slice.tuning.row_cap);
+        let joint = Fit::new(
+            &shots,
+            WorldParameters::default(),
+            slice.cancelled,
+            false,
+            vec![],
+        )
+        .with_contacts(&self.contacts)
+        .with_cut(slice.deadline, slice.preempt)
+        .with_stats(slice.stats);
+        if !joint.feasible(&start) {
+            return ProposalOutcome::Rejected;
+        }
+        let budget = Budget {
+            evaluations: 60,
+            deadline: Some(slice.deadline),
+            threads: slice.threads,
+        };
+        let Some(refined) = slice
+            .stats
+            .time(Part::BirthJoint, || joint.refine_once(&start, &budget))
+        else {
+            return ProposalOutcome::Rejected;
+        };
+        if slice.cancelled.load(Ordering::Relaxed) {
+            return ProposalOutcome::Rejected;
+        }
+        if refined.cut && slice.cut() {
+            return ProposalOutcome::Preempted(refined.theta);
+        }
+        let mut cand_theta = refined.theta;
+        const MIN_LOO_CHI2: f64 = 35.0;
+        for pass in 0..2 {
+            let mut dropped = false;
+            while cand_theta.len() > 1 {
+                let Some(deltas) = joint.leave_one_out_chi2_deltas(&cand_theta) else {
+                    break;
+                };
+                let weakest = deltas.into_iter().enumerate().min_by(|a, b| {
+                    a.1.unwrap_or(f64::NEG_INFINITY)
+                        .total_cmp(&b.1.unwrap_or(f64::NEG_INFINITY))
+                });
+                match weakest {
+                    Some((idx, d)) if d.is_none_or(|v| v < MIN_LOO_CHI2) => {
+                        cand_theta.remove(idx);
+                        dropped = true;
+                    }
+                    _ => break,
+                }
+            }
+            if !dropped {
+                break;
+            }
+            let repolish = Budget {
+                evaluations: if pass == 0 { 40 } else { 20 },
+                deadline: Some(slice.deadline),
+                threads: slice.threads,
+            };
+            if let Some(r) = slice.stats.time(Part::BirthJoint, || {
+                joint.refine_once(&cand_theta, &repolish)
+            }) {
+                cand_theta = r.theta;
+                if slice.cancelled.load(Ordering::Relaxed) {
+                    return ProposalOutcome::Rejected;
+                }
+                if r.cut && slice.cut() {
+                    return ProposalOutcome::Preempted(cand_theta);
+                }
+            }
+        }
+        if cand_theta.is_empty() || !joint.feasible(&cand_theta) {
+            return ProposalOutcome::Rejected;
+        }
+        let Some(parent) = mode_at(&joint, &self.theta) else {
+            return ProposalOutcome::Rejected;
+        };
+        let Some(cand) = mode_at(&joint, &cand_theta) else {
+            return ProposalOutcome::Rejected;
+        };
+        if cand.log_evidence.is_finite()
+            && parent.log_evidence.is_finite()
+            && cand.log_evidence > parent.log_evidence + 1.0
+        {
+            ProposalOutcome::Adopted(cand_theta)
+        } else {
+            ProposalOutcome::Rejected
+        }
     }
 
     /// A new path: refit the planets within `LOCAL_RADIUS` of its rows (the others are fixed
@@ -842,6 +972,7 @@ impl Search {
                 if capped || self.extra_removal_due(slice.tuning.extra_removal) {
                     self.cap_trial_done = true;
                     self.deaths_due = true;
+                    self.death_from_cap = true;
                     continue;
                 }
             }
@@ -859,9 +990,28 @@ impl Search {
                     .filter_map(|(i, delta)| Some((i, delta?)))
                     .collect();
                 weakest.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let from_cap = self.death_from_cap;
+                let cap = slice.tuning.death_delta_cap;
+                let keep = |&(i, delta): &(usize, f64)| -> bool {
+                    let Some(cap) = cap else {
+                        return true;
+                    };
+                    if from_cap || delta <= cap {
+                        return true;
+                    }
+                    let planet = self.theta[i];
+                    planet[2] <= 21.0
+                        || self
+                            .theta
+                            .iter()
+                            .enumerate()
+                            .any(|(j, other)| j != i && overlapping(&planet, other))
+                        || self.paths.iter().any(|shot| shot.survives_inside(planet))
+                };
                 self.partials = weakest
                     .iter()
                     .take(slice.tuning.death_trials)
+                    .filter(|entry| keep(entry))
                     .map(|(i, _)| {
                         let mut theta = self.theta.clone();
                         theta.remove(*i);
@@ -876,6 +1026,7 @@ impl Search {
                     .collect();
                 if self.partials.is_empty() {
                     self.deaths_due = false;
+                    self.death_from_cap = false;
                 }
                 continue;
             }
@@ -1271,6 +1422,7 @@ impl Search {
             }
             let deaths = self.deaths_due;
             self.deaths_due = false;
+            self.death_from_cap = false;
             match child {
                 Some((evidence, partial))
                     if evidence > parent
@@ -1644,7 +1796,55 @@ mod tests {
 
     #[test]
     fn default_live_search_jointly_refits_only_the_leader() {
-        assert_eq!(SearchTuning::default().joint_refits, 1);
+        let defaults = SearchTuning::default();
+        assert_eq!(defaults.joint_refits, 1);
+        assert_eq!(defaults.death_trials, 1);
+        assert_eq!(defaults.death_delta_cap, Some(DEATH_DELTA_CAP));
+    }
+
+    #[test]
+    fn death_delta_cap_skips_strong_non_cap_planets_but_keeps_exceptions() {
+        let shots = shots();
+        let (cancelled, stats) = (AtomicBool::new(false), Stats::default());
+        let noise = Noise::new(ModelError::PRIOR, &[], &shots, Some(24));
+        let tuning = SearchTuning {
+            death_trials: 1,
+            death_delta_cap: Some(200.0),
+            ..SearchTuning::default()
+        };
+        let mut slice = slice(&cancelled, &stats, &noise, 1);
+        slice.tuning = &tuning;
+        // Two well-supported true planets: both have huge leave-one-out delta-chi2 and r=30.
+        let mut search = Search::new();
+        for shot in &shots {
+            search.add_path(shot, &slice);
+        }
+        search.theta = vec![[500.0, 500.0, 30.0], [1200.0, 700.0, 30.0]];
+        search.deaths_due = true;
+        search.death_from_cap = false;
+        search.partials.clear();
+        // Run one iteration: the death gate should prune the strong planet and clear deaths_due.
+        let mut no_seed_slice = slice;
+        let no_seed_tuning = SearchTuning {
+            max_seeds: 0,
+            ..tuning
+        };
+        no_seed_slice.tuning = &no_seed_tuning;
+        search.step(&no_seed_slice);
+        assert!(!search.deaths_due);
+        assert_eq!(search.theta.len(), 2);
+
+        // With r <= 21, the exception keeps the death trial even at high delta-chi2.
+        let mut min_r = Search::new();
+        for shot in &shots {
+            min_r.add_path(shot, &no_seed_slice);
+        }
+        min_r.theta = vec![[500.0, 500.0, 20.5], [1200.0, 700.0, 30.0]];
+        min_r.deaths_due = true;
+        min_r.death_from_cap = false;
+        min_r.partials.clear();
+        min_r.step(&no_seed_slice);
+        assert!(min_r.deaths_due && min_r.partials.len() == 1);
     }
 
     #[test]

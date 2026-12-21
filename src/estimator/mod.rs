@@ -62,7 +62,7 @@ use crate::strategy::MapBelief;
 use audit::{Audit, Stage};
 use fit::{CONTACT_MATCH, Evidence, Fit, planet_at};
 use noise::{Admissible, ModelError, Noise, TickMask};
-use search::{Search, SearchStep, Slice};
+use search::{ProposalOutcome, Search, SearchStep, Slice};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -407,6 +407,10 @@ pub struct Estimator {
     slice_stops: SliceStops,
     /// The latest full-row refit: cut ones continue, a finished one warm-starts the next.
     polish: Option<Polish>,
+    /// Pending sparse-to-ordinary bridge checkpoint run.
+    sparse_bridge_due: bool,
+    /// Pending whole-map sparse proposal awaiting thinned-row polish and Laplace evidence test.
+    sparse_proposal: Option<(Vec<[f64; 3]>, usize)>,
 }
 
 /// Cached admissible region for a `(mask.paths(), planets)` key.
@@ -538,8 +542,44 @@ impl Default for Estimator {
             polish_work: PolishWork::default(),
             slice_stops: SliceStops::default(),
             polish: None,
+            sparse_bridge_due: false,
+            sparse_proposal: None,
         }
     }
+}
+
+fn sparse_bridge_checkpoint(n: usize) -> bool {
+    matches!(n, 12 | 24 | 48 | 96)
+}
+
+fn clamp_sparse_planets(
+    planets: &[crate::protocol::Planet],
+    cap: usize,
+    world: WorldParameters,
+) -> Vec<[f64; 3]> {
+    let margin = 0.01;
+    planets
+        .iter()
+        .take(cap)
+        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.radius.is_finite())
+        .map(|p| {
+            let r = p
+                .radius
+                .clamp(fit::RADIUS_RANGE.0 + margin, fit::RADIUS_RANGE.1 - margin);
+            let x = p.x.clamp(r + margin, world.battlefield_width - r - margin);
+            let y = p.y.clamp(r + margin, world.battlefield_height - r - margin);
+            [x, y, r]
+        })
+        .collect()
+}
+
+fn matches_maintained(maintained: &[[f64; 3]], proposal: &[[f64; 3]]) -> bool {
+    maintained.len() == proposal.len()
+        && proposal.iter().all(|p| {
+            maintained
+                .iter()
+                .any(|m| (m[0] - p[0]).hypot(m[1] - p[1]) <= 2.0 && (m[2] - p[2]).abs() <= 1.0)
+        })
 }
 
 impl Estimator {
@@ -672,6 +712,12 @@ impl Estimator {
         self.recovery_used = 0;
         self.polish_due = true;
         self.limit = (!self.search.idle()).then_some(SearchLimit::WorkBudget);
+        if self.settings.search.sparse_bridge
+            && self.search.theta.len() < self.settings.cap()
+            && (before + 1..=self.searched).any(sparse_bridge_checkpoint)
+        {
+            self.sparse_bridge_due = true;
+        }
         if self.audit.is_none()
             && self.settings.audit_enabled
             && (before + 1..=self.searched).any(audit::due)
@@ -776,6 +822,8 @@ impl Estimator {
     /// Whether `step` has work: a finished audit to adopt, search slices owed, or a map to polish.
     pub fn search_pending(&self) -> bool {
         self.audit.as_ref().is_some_and(Audit::finished)
+            || self.sparse_bridge_due
+            || self.sparse_proposal.is_some()
             || (!self.search.idle() && self.slices_left > 0)
             || self.polish_due
     }
@@ -900,6 +948,44 @@ impl Estimator {
         if self.audit.as_ref().is_some_and(Audit::finished) {
             if let Some(belief) = self.collect_audit() {
                 return Some(belief);
+            }
+        }
+        if self.sparse_bridge_due && !aim_pressure {
+            self.sparse_bridge_due = false;
+            if self.settings.search.sparse_bridge && self.search.theta.len() < self.settings.cap() {
+                let obs: Vec<ShotObservation> = self.shots.iter().map(|s| s.obs.clone()).collect();
+                let planets = self
+                    .stats
+                    .time(Part::Seeding, || sparse::fit(&obs, sparse::Mode::Full));
+                let theta =
+                    clamp_sparse_planets(&planets, self.settings.cap(), WorldParameters::default());
+                if !theta.is_empty() && !matches_maintained(&self.search.theta, &theta) {
+                    self.sparse_proposal = Some((theta, 2));
+                }
+            }
+            return None;
+        }
+        if !aim_pressure && let Some((proposal, rounds_left)) = self.sparse_proposal.take() {
+            let noise = self.noise();
+            let slice = self
+                .settings
+                .slice(cancelled, preempt, &self.stats, &noise, &self.spawns);
+            match self.search.try_adopt_proposal(&proposal, &slice) {
+                ProposalOutcome::Adopted(adopted) => {
+                    self.search.adopt_with_deaths(adopted.clone());
+                    self.polish = None;
+                    self.polish_due = true;
+                    self.slices_left = self.settings.slices_per_path;
+                    self.limit = Some(SearchLimit::WorkBudget);
+                    return Some(self.publish(&adopted, None, false));
+                }
+                ProposalOutcome::Preempted(partial) => {
+                    if rounds_left > 1 {
+                        self.sparse_proposal = Some((partial, rounds_left - 1));
+                    }
+                    return None;
+                }
+                ProposalOutcome::Rejected => return None,
             }
         }
         let polish_ready = self.polish_due;
