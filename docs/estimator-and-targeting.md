@@ -1,6 +1,6 @@
 # Estimator and targeting model
 
-Optional mathematical detail for [How Einsteinbot learns and aims](how-it-works.md). This page derives the gravity measurements, likelihood, and model selection. See the [runtime contracts](runtime-contracts.md) for operational invariants and [benchmarks](benchmarks.md) for measurements.
+Optional mathematical detail for [How Einsteinbot learns and aims](how-it-works.md). This page derives the gravity measurements, likelihood, and model selection, and closes with [the numerical, algebraic, and hardware subtleties](#8-numerical-algebraic-and-hardware-subtleties) behind why the fast implementation works (and why naive shortcuts break). See the [runtime contracts](runtime-contracts.md) for operational invariants and [benchmarks](benchmarks.md) for measurements.
 
 Both solvers measure bends (§§1–2). [Sparse discovery](#sparse-discovery)
 asks which new planet would explain a pattern across many paths. The
@@ -644,3 +644,167 @@ rather than relying on the ranking estimate of $W$.
 The [map boundary and board-mode rules](runtime-contracts.md#transport-recording-and-round-boundaries)
 describe when observations stop belonging to the current map and when the
 client pauses firing.
+
+### 8. Numerical, algebraic, and hardware subtleties
+
+The equations in §§1–6 define *what* Einsteinbot computes; making them fast
+enough to run inside a 60 Hz real-time game without losing accuracy required
+solving six places where floating-point arithmetic, numerical analysis,
+statistical inference, and CPU microarchitecture interact non-obviously.
+
+#### Bit-exact IEEE-754 SIMD without FMA ([`map.rs`](../src/map.rs))
+
+NewtonWars integrates trajectories at 25 substeps per tick (1,500 substeps per
+second). Near planets, inverse-square gravity is chaotic: a **single rounding
+difference in the 53rd significand bit of an `f64`** (1 ULP, $\approx 10^{-16}$)
+can flip whether a 100-tick grazing orbit hits a target or clips a planet.
+
+Standard SIMD vectorization breaks bit-exactness with the scalar C server in
+two ways:
+
+1. **Fused multiply-add (FMA)** computes `a * b + c` with **one** rounding
+   instead of two (`round(a * b) + c`). That is mathematically more accurate,
+   which makes it *disagree* with the server's unfused arithmetic.
+2. **Floating-point addition is non-associative:**
+   `((a0 + a1) + a2) + a3` is not bit-identical to `(a0 + a2) + (a1 + a3)`.
+
+`GravitySoa` solves both while still evaluating 4 planets per cycle on `x86_64`
+AVX2 (and 2–4 wide on `aarch64` NEON):
+
+- Planets are stored on the stack in 32-byte-aligned Structure-of-Arrays
+  buffers (`xs`, `ys`, `masses`, `radii_sq`) so one 256-bit vector load pulls
+  4 planets with zero pointer chasing.
+- The AVX2 kernel uses strictly **non-FMA** IEEE-754 instructions
+  (`_mm256_sub_pd`, `_mm256_mul_pd`, `_mm256_add_pd`, `_mm256_sqrt_pd`,
+  `_mm256_div_pd`) and branchless comparison masks (`_CMP_LE_OQ` OR-accumulated
+  into `_mm256_movemask_pd`).
+- The four lanes are unpacked **in registers** (`_mm256_extractf128_pd` +
+  `_mm_unpackhi_pd`, avoiding stack store-to-load forwarding stalls) and added
+  to `(ax, ay)` in exact server planet order `0 → 1 → 2 → 3`.
+
+Every output matches the scalar server loop bit-for-bit (`f64::to_bits()`)
+while running **3.11× faster** on independent points (**2.31×** along chained
+trajectories) on `x86_64` AVX2.
+
+#### The 250σ double-integration trap & closed-form 7-point split Gauss–Radau ([`window.rs`](../src/estimator/window.rs))
+
+Two subtleties govern the quadrature of the Verlet triangle (§2):
+
+1. **Why a naive 1-point far rule explodes by 250σ ($\Delta\chi^2 = 63{,}000$).**
+   Positions arrive rounded to `f32` ($p_t + \epsilon_t$). Taking the second
+   difference $B_s = p_{s+1} - 2p_s + p_{s-1}$ applies the difference operator
+   $D = [1, -2, 1]$ to the rounding noise, producing correlated covariance
+   $D \Lambda D^\top$. When the Kalman filter whitens a full path (§3), it
+   applies $D^{-1}$ — **discrete double integration**. A tiny, smooth 1-point
+   quadrature bias ($< 0.03$ marginal `floor_sd` per row) gets integrated
+   *twice* along a 400-tick flight, growing as $O(T^2)$ into a massive phantom
+   signal. Even a 2-point rule perturbed a borderline thinned birth on
+   `capture:186` (`24 → 21/24`), so Einsteinbot keeps **3-point** as its
+   coarsest tier and asserts strict whitened-$L_2$ accuracy in unit tests.
+2. **Why the 7-point near rule needs no eigensolver and half the storage.**
+   Standard Gauss quadrature loses accuracy across $[-1, 1]$ because both the
+   Verlet tent kernel $1 - |u|$ and the piecewise cubic Hermite path have a
+   kink at $u = 0$. Splitting into $[-1, 0]$ and $[0, 1]$ and pinning one node
+   at $u = 0$ leaves the modified half-interval measure
+   $\tilde w_k = k(n - k) / n^3$, which is **perfectly symmetric around
+   $u = \tfrac12$** for every $n \ge 4$. All odd central moments vanish, giving
+   closed-form 3-point Gaussian nodes
+   $u \in \{\tfrac12 - \delta,\ \tfrac12,\ \tfrac12 + \delta\}$ with
+   $\delta = \sqrt{\tilde M_4 / \tilde M_2}$. Because $u_0 + u_2 = 1$ and
+   $u_1 = \tfrac12$, the exact same 3 Hermite points on tick interval
+   $[s, s+1]$ serve as the right half of row $s$ and (in reverse) the left half
+   of row $s+1$ — 48 bytes per row, exact to degree 6 on each half, cutting
+   49-point grazing fallbacks by **98.7%**.
+
+#### Matrix-free Bryson–Frazier adjoint smoothing & structural sparsity ([`residual.rs`](../src/estimator/residual.rs), [`noise.rs`](../src/estimator/noise.rs))
+
+Textbook Rauch–Tung–Striebel (RTS) smoothing propagates the conditional mean
+backward via $C_k = P_{k|k} F^\top P_{k+1|k}^{-1}$, which requires solving a
+$5\times 5$ Cholesky or SVD system at every single tick. The **Bryson–Frazier**
+formulation instead propagates a 5-element adjoint (Lagrange multiplier) vector
+$\lambda_k$ backward using the scalar innovation variance $S_k$ and Kalman gain
+$K_k$ already computed during the forward pass:
+
+```math
+\lambda_k = H^\top S_k^{-1} e_k + (F - K_k H)^\top \lambda_{k+1},
+\qquad
+\hat x_{k|N} = \hat x_{k|k-1} + P_{k|k-1}\lambda_k.
+```
+
+That eliminates every matrix inversion while producing the exact same posterior
+mean (**3.5× faster** residual builds). Two structural zeros shrink the Kalman
+loop further:
+
+- On **thinned paths**, sampled rows do not share ticks, so the three `f32`
+  rounding states $[n_r, n_{r+1}, n_{r+2}]$ are identically zero — collapsing
+  the $5\times 5$ filter to a $2\times 2$ specialization over $[f, f']$.
+- On **full paths**, column 4 of $P$ is structurally zero before each
+  prediction step and $P$ is symmetric, so only the upper triangle of the
+  active block is updated.
+
+#### Recycling converged LM QR triangles for free Laplace evidence ([`fit.rs`](../src/estimator/fit.rs), [`lm.rs`](../src/estimator/lm.rs))
+
+Evaluating Laplace evidence (§4) requires the Gauss–Newton Hessian
+$H = J_\theta^\top J_\theta$ at the converged map. Previously, after
+Levenberg–Marquardt finished converging (iterating all the way to machine
+epsilon $30\varepsilon \approx 6.6 \times 10^{-15}$), the estimator discarded
+its factorized Jacobian, re-evaluated every row's Jacobian from scratch, ran a
+fresh Householder QR, formed $R^\top R$ in a triple loop, and inverted the
+$3K \times 3K$ posterior covariance even in search/audit callers that only read
+$\log Z_K$.
+
+Because LM operates in bounded sigmoid coordinates $u$ whose Jacobian differs
+from physical coordinates only by a diagonal column scaling
+$J_u = J_\theta D(u)$, caching the upper-triangular worker factors $R_t$ from
+LM's final interior step recovers the exact physical Hessian directly:
+
+```math
+J_\theta^\top J_\theta
+= D(u)^{-1}\!\left(\sum_t R_t^\top R_t + J_{\rm global}^\top J_{\rm global}\right)\!D(u)^{-1}.
+```
+
+Paired with physical convergence stopping (settling once a warm start moves
+$\le 10^{-3}$ on step 1 or two consecutive steps stay $\le 5\times 10^{-4}$
+world units), lazy covariance (`log_evidence_after` skips the $3K\times 3K$
+inversion when covariance is unneeded), and blocked `gemm_tr` for standalone
+`information_and_chi2`, `Part::Evidence` runs **12.3× faster** and 120-path
+offline estimator CPU drops **3.04×**.
+
+#### The Matérn-3/2 diagonal valley in noise estimation ([`noise.rs`](../src/estimator/noise.rs))
+
+Once most planets are localized, the type-II MAP likelihood over the unseen-pull
+hyperparameters $(s, l)$ forms a narrow diagonal valley along $s \propto l^{1.5}$
+(larger correlation length can be traded against larger amplitude). Unbounded
+axis-aligned coordinate search walked that diagonal ridge in tiny alternating
+staircase steps — burning up to **200+ sweeps (~1,200 objective evaluations =
+9,328 Kalman filter passes = 1.77 million rows)** on a single bullet arrival!
+
+Replacing coordinate search with diagonal Hooke–Jeeves steps broke the dyadic
+grid that `Series::cache` relies on and nudged `capture:186` into a worse basin
+(`24 → 21/24` recall). Instead, capping per-level dyadic sweeps (`12` at
+`step >= 1`, `3` below) and skipping the redundant second 3D search whenever
+`white` is already below the measurement floor cut `Part::Noise` by **12.2×**
+while preserving exact cache-grid hits.
+
+#### Quadratic Taylor gravity tiles & the Bayesian subsidy loophole ([`quadtree.rs`](../src/wave/quadtree.rs), [`search.rs`](../src/estimator/search.rs))
+
+Two final math-meets-systems tricks close the loop between the estimator and
+targeting:
+
+- **72-byte quadratic Taylor tiles.** During background wave generation, linear
+  (bilinear) interpolation across 30-unit cells missed inverse-square gravity
+  curvature and lost 53 cached routes. Folding every smooth planet
+  $\ge 90$ units from a tile into its cell-centre 2nd-order Taylor expansion —
+  acceleration $\mathbf{a}_0$, Jacobian $\nabla\mathbf{a}$, and symmetric
+  Hessian $\nabla^2\mathbf{a}$ (9 `f64`s = 72 bytes, roughly one cache line) —
+  captures both slope and tidal curvature in registers, cutting direct
+  near-field planet evaluations **13.5×** and wave RAM **2.23×** while
+  *gaining* oracle hits.
+- **The Bayesian subsidy loophole.** Laplace log-evidence (§4) scores an entire
+  planet configuration at once. When bridging whole-map sparse proposals into
+  the ordinary estimator, 3 newly discovered real planets (earning e.g. `+500`
+  log-evidence each) could easily pay the `-20` complexity penalty for a fake
+  far-field planet bundled in the same proposal, pushing capture spurious
+  planets from `0 → 2.5`. Stripping every planet whose leave-one-out
+  $\Delta\chi^2 < 35$ *before* the Laplace gate closes the subsidy loophole
+  while keeping the basin-escape wins.
