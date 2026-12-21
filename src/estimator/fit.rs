@@ -19,7 +19,7 @@ use super::window::PathData;
 use super::work::{Part, Stats, par_map};
 use crate::protocol::{Planet, Point};
 use crate::simulation::WorldParameters;
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DMatrixView, DVector};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -314,6 +314,7 @@ impl<'a> Fit<'a> {
     }
 
     /// Residual vector (and its Jacobian with respect to `theta`) of the free planets.
+    #[cfg(test)]
     pub(super) fn evaluate(
         &self,
         theta: &[[f64; 3]],
@@ -335,6 +336,7 @@ impl<'a> Fit<'a> {
 
     /// The rows of one path: its whitened window residuals, axis by axis, then one interior-sample
     /// penalty per planet; with their Jacobian with respect to `theta` (column-major) if wanted.
+    #[cfg(test)]
     fn path_block(
         &self,
         index: usize,
@@ -418,6 +420,7 @@ impl<'a> Fit<'a> {
 
     /// One surface-likelihood term per contact (none with contacts off; the flat map's are all
     /// `unexplained_contact()`), with their Jacobian (column-major) if wanted.
+    #[cfg(test)]
     fn contact_rows(
         &self,
         theta: &[[f64; 3]],
@@ -466,6 +469,7 @@ impl<'a> Fit<'a> {
     /// One overlap penalty per pair of free planets and per (free, fixed) pair: the depth by which
     /// the disks overlap (`max(0, r_i + r_j - distance)`) over `PENALTY_SIGMA`, with its Jacobian
     /// with respect to the free planets (column-major) if wanted.
+    #[cfg(test)]
     fn overlap_rows(
         &self,
         theta: &[[f64; 3]],
@@ -508,6 +512,7 @@ impl<'a> Fit<'a> {
     }
 
     /// The rows not tied to a path, contacts then overlaps, as one column-major block.
+    #[cfg(test)]
     fn global_rows(&self, theta: &[[f64; 3]], want_jacobian: bool) -> (Vec<f64>, Option<Vec<f64>>) {
         let (mut res, contacts) = self.contact_rows(theta, want_jacobian);
         let (overlaps, overlap_block) = self.overlap_rows(theta, want_jacobian);
@@ -548,6 +553,7 @@ impl<'a> Fit<'a> {
             .collect()
     }
 
+    #[cfg(test)]
     fn compute(
         &self,
         theta: &[[f64; 3]],
@@ -710,7 +716,7 @@ impl<'a> Fit<'a> {
     }
 
     /// Squared norm of the full residual vector without allocating the residual vector.
-    fn residual_norm_squared(&self, theta: &[[f64; 3]], threads: usize) -> Option<f64> {
+    pub(super) fn residual_norm_squared(&self, theta: &[[f64; 3]], threads: usize) -> Option<f64> {
         let started = Instant::now();
         let out = self.compute_residual_norm_squared(theta, threads);
         if let Some(stats) = self.stats {
@@ -995,18 +1001,8 @@ impl<'a> Fit<'a> {
         Some(path_chi2)
     }
 
-    /// The path blocks' Jacobians (chained to `u` when given, else with respect to `theta`) folded
-    /// into triangles: consecutive paths grouped by rows (from the data alone, so the result does
-    /// not depend on `threads`), each group on its own thread. Also returns the deterministic sum
-    /// of squared path residuals. `None` if a residual is not finite.
-    fn triangles(
-        &self,
-        theta: &[[f64; 3]],
-        u: Option<&DVector<f64>>,
-        threads: usize,
-    ) -> Option<(Vec<Triangle>, f64)> {
-        let (k, n) = (theta.len(), 3 * theta.len());
-        let threads = self.evaluation_threads(k, threads);
+    /// Deterministic path groups partitioned by row count (independent of `threads`).
+    fn path_groups(&self, k: usize) -> Vec<Vec<usize>> {
         let paths = self.path_indices();
         let rows_of =
             |index: usize| 2 * self.shots[index].path.as_ref().expect("a path").row_count() + k;
@@ -1022,6 +1018,22 @@ impl<'a> Fit<'a> {
             groups.last_mut().expect("pushed").push(index);
             rows += rows_of(index);
         }
+        groups
+    }
+
+    /// The path blocks' Jacobians (chained to `u` when given, else with respect to `theta`) folded
+    /// into triangles: consecutive paths grouped by rows (from the data alone, so the result does
+    /// not depend on `threads`), each group on its own thread. Also returns the deterministic sum
+    /// of squared path residuals. `None` if a residual is not finite.
+    fn triangles(
+        &self,
+        theta: &[[f64; 3]],
+        u: Option<&DVector<f64>>,
+        threads: usize,
+    ) -> Option<(Vec<Triangle>, f64)> {
+        let (k, n) = (theta.len(), 3 * theta.len());
+        let threads = self.evaluation_threads(k, threads);
+        let groups = self.path_groups(k);
         let group_results = par_map(&groups, threads, |group| {
             let mut folder = Folder::new(n);
             let mut field = [Vec::new(), Vec::new()];
@@ -1058,40 +1070,87 @@ impl<'a> Fit<'a> {
         Some((triangles, chi2))
     }
 
-    /// `J^T J` with respect to `theta` and `chi2` in a single pass from the folded path triangles
-    /// (`R^T R` each) and the global rows, without forming `J`.
+    /// `J^T J` with respect to `theta` and `chi2` in a single pass via direct blocked GEMM
+    /// (`J_block^T * J_block`) per deterministic path group, avoiding Householder QR and `R^T R`.
     fn information_and_chi2(
         &self,
         theta: &[[f64; 3]],
         threads: usize,
     ) -> Option<(DMatrix<f64>, f64)> {
-        let n = 3 * theta.len();
-        let (triangles, mut chi2) = self.triangles(theta, None, threads)?;
-        let mut information = DMatrix::zeros(n, n);
-        for triangle in &triangles {
-            // `triangle.r` is upper triangular (column-major): accumulate symmetric `R^T R`.
-            for j in 0..n {
-                let col_j = &triangle.r[j * n..];
-                for i in 0..=j {
-                    let col_i = &triangle.r[i * n..];
-                    let mut sum = 0.0;
-                    for k in 0..=i {
-                        sum += col_i[k] * col_j[k];
+        let (k, n) = (theta.len(), 3 * theta.len());
+        let threads = self.evaluation_threads(k, threads);
+        let groups = self.path_groups(k);
+        let flush_rows = (4 * n).max(256);
+        let group_results = par_map(&groups, threads, |group| {
+            let mut group_info = DMatrix::zeros(n, n);
+            let mut field = [Vec::new(), Vec::new()];
+            let mut res = Vec::new();
+            let mut block = Vec::new();
+            let mut penalties = Vec::new();
+            let mut cols: Vec<Vec<f64>> = vec![Vec::new(); n];
+            let mut flat = Vec::new();
+            let mut buf_rows = 0usize;
+            let mut group_chi2 = 0.0;
+            let flush = |cols: &mut [Vec<f64>],
+                         flat: &mut Vec<f64>,
+                         buf_rows: &mut usize,
+                         info: &mut DMatrix<f64>| {
+                if *buf_rows == 0 {
+                    return;
+                }
+                let m = *buf_rows;
+                flat.clear();
+                flat.reserve(m * n);
+                for col in cols.iter_mut() {
+                    flat.extend_from_slice(col);
+                    col.clear();
+                }
+                let view = DMatrixView::from_slice(flat, m, n);
+                info.gemm_tr(1.0, &view, &view, 1.0);
+                *buf_rows = 0;
+            };
+            for &index in group {
+                let path_chi2 = self.path_block_compact(
+                    index,
+                    theta,
+                    &mut field,
+                    &mut res,
+                    &mut block,
+                    &mut penalties,
+                )?;
+                group_chi2 += path_chi2;
+                let rows = res.len();
+                if rows == 0 {
+                    continue;
+                }
+                if rows >= 128 {
+                    let view = DMatrixView::from_slice(&block[..rows * n], rows, n);
+                    group_info.gemm_tr(1.0, &view, &view, 1.0);
+                } else {
+                    for (c, col) in cols.iter_mut().enumerate() {
+                        col.extend_from_slice(&block[c * rows..(c + 1) * rows]);
                     }
-                    information[(i, j)] += sum;
+                    buf_rows += rows;
+                    if buf_rows >= flush_rows {
+                        flush(&mut cols, &mut flat, &mut buf_rows, &mut group_info);
+                    }
                 }
             }
-        }
-        for j in 0..n {
-            for i in 0..j {
-                information[(j, i)] = information[(i, j)];
-            }
+            flush(&mut cols, &mut flat, &mut buf_rows, &mut group_info);
+            Some((group_info, group_chi2))
+        });
+        let mut information = DMatrix::zeros(n, n);
+        let mut chi2 = 0.0;
+        for item in group_results {
+            let (group_info, group_chi2) = item?;
+            information += group_info;
+            chi2 += group_chi2;
         }
         let (res, block, global_chi2) = self.global_rows_compact(theta)?;
         chi2 += global_chi2;
         if !res.is_empty() {
-            let global = DMatrix::from_column_slice(res.len(), n, &block);
-            information += global.tr_mul(&global);
+            let global = DMatrixView::from_slice(&block, res.len(), n);
+            information.gemm_tr(1.0, &global, &global, 1.0);
         }
         Some((information, chi2))
     }
@@ -1108,7 +1167,18 @@ impl<'a> Fit<'a> {
     /// and `Q^T` of the residuals, without forming the full Jacobian: the path blocks folded into
     /// triangles (`triangles`), then the triangles and the contact and overlap rows reduced last.
     /// `None` if cancelled or a residual is not finite.
+    #[cfg(test)]
     fn reduce(&self, theta: &[[f64; 3]], u: &DVector<f64>, threads: usize) -> Option<Reduced> {
+        self.reduce_inner(theta, u, threads, false).map(|(r, _)| r)
+    }
+
+    fn reduce_inner(
+        &self,
+        theta: &[[f64; 3]],
+        u: &DVector<f64>,
+        threads: usize,
+        want_cache: bool,
+    ) -> Option<(Reduced, Option<CachedReduce>)> {
         if self.cancelled.load(Ordering::Relaxed) {
             return None;
         }
@@ -1119,14 +1189,95 @@ impl<'a> Fit<'a> {
         if !res.is_empty() {
             self.chain(theta, u, &mut block, res.len());
         }
+        let cached = if want_cache && self.fixed.is_empty() && k > 0 && Self::all_interior(u) {
+            Some(CachedReduce {
+                theta: theta.to_vec(),
+                u: u.clone(),
+                triangles: triangles.clone(),
+                global_block: block.clone(),
+                global_rows: res.len(),
+            })
+        } else {
+            None
+        };
         let global_total = self.contacts.len() + k * k.saturating_sub(1) / 2 + k * self.fixed.len();
-        Some(Reduced::new(
-            triangles,
-            &block,
-            &res,
-            n,
-            total + global_total,
+        Some((
+            Reduced::new(triangles, &block, &res, n, total + global_total),
+            cached,
         ))
+    }
+
+    /// Whether every logistic coordinate is far enough inside `(0, 1)` that `D(u)^{-1}` is
+    /// well-conditioned (`sigmoid(v) * (1 - sigmoid(v)) >= 1e-3`).
+    fn all_interior(u: &DVector<f64>) -> bool {
+        u.iter().all(|&v| {
+            let s = 1.0 / (1.0 + (-v).exp());
+            s * (1.0 - s) >= 1e-3
+        })
+    }
+
+    /// Reconstruct `J_theta^T J_theta = D(u)^{-T} (sum R_t^T R_t + J_global_u^T J_global_u) D(u)^{-1}`
+    /// from the last `reduce_inner` call when `theta` is within `1e-3` of the cached point.
+    fn information_from_cached(
+        &self,
+        theta: &[[f64; 3]],
+        cached: &CachedReduce,
+    ) -> Option<DMatrix<f64>> {
+        let k = theta.len();
+        if k == 0 || k != cached.theta.len() {
+            return None;
+        }
+        let max_dtheta = theta
+            .iter()
+            .zip(&cached.theta)
+            .flat_map(|(a, b)| (0..3).map(move |i| (a[i] - b[i]).abs()))
+            .fold(0.0, f64::max);
+        if max_dtheta > 1e-3 {
+            return None;
+        }
+        let n = 3 * k;
+        let mut h = DMatrix::zeros(n, n);
+        for tri in &cached.triangles {
+            let view = DMatrixView::from_slice(&tri.r, n, n);
+            h.gemm_tr(1.0, &view, &view, 1.0);
+        }
+        if cached.global_rows > 0 {
+            let g = DMatrixView::from_slice(&cached.global_block, cached.global_rows, n);
+            h.gemm_tr(1.0, &g, &g, 1.0);
+        }
+        let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+        for (j, th) in cached.theta.iter().enumerate() {
+            let (ux, uy, ur) = (cached.u[3 * j], cached.u[3 * j + 1], cached.u[3 * j + 2]);
+            let (sx, sy, sr) = (sigmoid(ux), sigmoid(uy), sigmoid(ur));
+            let e = (RADIUS_RANGE.1 - RADIUS_RANGE.0) * sr * (1.0 - sr);
+            let a = (self.world.battlefield_width - 2.0 * th[2]) * sx * (1.0 - sx);
+            let b = (self.world.battlefield_height - 2.0 * th[2]) * sy * (1.0 - sy);
+            let c = (1.0 - 2.0 * sx) * e;
+            let d = (1.0 - 2.0 * sy) * e;
+            let (inv_a, inv_b, inv_e) = (1.0 / a, 1.0 / b, 1.0 / e);
+            let (kx, ky) = (-c * inv_a * inv_e, -d * inv_b * inv_e);
+            let base = 3 * j;
+            for col in 0..n {
+                let (hx, hy, hr) = (h[(base, col)], h[(base + 1, col)], h[(base + 2, col)]);
+                h[(base, col)] = hx * inv_a;
+                h[(base + 1, col)] = hy * inv_b;
+                h[(base + 2, col)] = kx * hx + ky * hy + inv_e * hr;
+            }
+            for row in 0..n {
+                let (hx, hy, hr) = (h[(row, base)], h[(row, base + 1)], h[(row, base + 2)]);
+                h[(row, base)] = hx * inv_a;
+                h[(row, base + 1)] = hy * inv_b;
+                h[(row, base + 2)] = kx * hx + ky * hy + inv_e * hr;
+            }
+        }
+        for j in 0..n {
+            for i in 0..j {
+                let sym = 0.5 * (h[(i, j)] + h[(j, i)]);
+                h[(i, j)] = sym;
+                h[(j, i)] = sym;
+            }
+        }
+        Some(h)
     }
 
     /// Chains a column-major Jacobian block (`rows` rows) with respect to `theta` to the logistic
@@ -1435,11 +1586,22 @@ impl<'a> Fit<'a> {
             used: refinement.used,
             first: refinement.used,
             cut: false,
+            converged: false,
             slice_bounded,
+            last_factor: refinement.last_factor.take(),
+            last_norm: refinement.last_norm,
+            trials_since_factor: refinement.trials_since_factor,
+            small_steps: refinement.small_steps,
+            cached_reduce: refinement.cached_reduce.take(),
         };
         lm::resume(&mut problem, &mut refinement.lm, LM_PATIENCE);
         refinement.best = problem.best;
         refinement.used = problem.used;
+        refinement.last_factor = problem.last_factor;
+        refinement.last_norm = problem.last_norm;
+        refinement.trials_since_factor = problem.trials_since_factor;
+        refinement.small_steps = problem.small_steps;
+        refinement.cached_reduce = problem.cached_reduce;
         if let Some(stats) = self.stats {
             stats.add(Part::LmSolve, started.elapsed());
         }
@@ -1449,14 +1611,67 @@ impl<'a> Fit<'a> {
     /// may use `threads`.
     pub fn evidence(&self, theta: &[[f64; 3]], threads: usize) -> Option<Evidence> {
         let started = Instant::now();
-        let out = self.laplace(theta, threads);
+        let out = self.laplace(theta, threads, true, None);
         if let Some(stats) = self.stats {
             stats.add(Part::Evidence, started.elapsed());
         }
         out
     }
 
-    fn laplace(&self, theta: &[[f64; 3]], threads: usize) -> Option<Evidence> {
+    /// Laplace evidence and covariance at `theta` immediately after `refinement` finished on the
+    /// same `Fit`, reusing the unchained QR triangles when `theta` is interior and within `1e-3`.
+    pub fn evidence_after(
+        &self,
+        theta: &[[f64; 3]],
+        refinement: &Refinement,
+        threads: usize,
+    ) -> Option<Evidence> {
+        let started = Instant::now();
+        let out = self.laplace(theta, threads, true, Some(refinement));
+        if let Some(stats) = self.stats {
+            stats.add(Part::Evidence, started.elapsed());
+        }
+        out
+    }
+
+    /// Laplace log-evidence only at `theta` (skips posterior covariance inversion and
+    /// identifiability classification when only model comparison is needed).
+    pub fn log_evidence(&self, theta: &[[f64; 3]], threads: usize) -> Option<f64> {
+        let started = Instant::now();
+        let out = self
+            .laplace(theta, threads, false, None)
+            .map(|e| e.log_evidence);
+        if let Some(stats) = self.stats {
+            stats.add(Part::Evidence, started.elapsed());
+        }
+        out
+    }
+
+    /// Laplace log-evidence at `theta` immediately after an optional `refinement` on the same
+    /// `Fit`, reusing the unchained QR triangles when applicable.
+    pub fn log_evidence_after(
+        &self,
+        theta: &[[f64; 3]],
+        refinement: Option<&Refinement>,
+        threads: usize,
+    ) -> Option<f64> {
+        let started = Instant::now();
+        let out = self
+            .laplace(theta, threads, false, refinement)
+            .map(|e| e.log_evidence);
+        if let Some(stats) = self.stats {
+            stats.add(Part::Evidence, started.elapsed());
+        }
+        out
+    }
+
+    fn laplace(
+        &self,
+        theta: &[[f64; 3]],
+        threads: usize,
+        need_covariance: bool,
+        refinement: Option<&Refinement>,
+    ) -> Option<Evidence> {
         debug_assert!(self.fixed.is_empty());
         if self.cancelled.load(Ordering::Relaxed) {
             return None;
@@ -1471,10 +1686,25 @@ impl<'a> Fit<'a> {
             });
         }
         let covariance_started = Instant::now();
-        let (information, chi2) = self.information_and_chi2(theta, threads)?;
-        if let Some(stats) = self.stats {
-            stats.add(Part::JacobianEval, covariance_started.elapsed());
-        }
+        let reused = refinement.and_then(|r| {
+            let (norm, u) = r.best.as_ref()?;
+            let cached = r.cached_reduce.as_ref()?;
+            if self.decode(u) != theta {
+                return None;
+            }
+            let info = self.information_from_cached(theta, cached)?;
+            Some((info, norm * norm))
+        });
+        let (information, chi2) = match reused {
+            Some(pair) => pair,
+            None => {
+                let pair = self.information_and_chi2(theta, threads)?;
+                if let Some(stats) = self.stats {
+                    stats.add(Part::JacobianEval, covariance_started.elapsed());
+                }
+                pair
+            }
+        };
         // Gaussian prior as wide as a uniform one over the allowed ranges.
         let prior_sd = |i: usize| {
             [
@@ -1491,6 +1721,16 @@ impl<'a> Fit<'a> {
             .cholesky()
             .map(|c| (0..3 * k).map(|i| c.l()[(i, i)].ln()).sum())?;
         let log_evidence = -0.5 * chi2 - occam - k as f64 * PLANET_PRIOR_ODDS.ln();
+        if !need_covariance {
+            if let Some(stats) = self.stats {
+                stats.add(Part::Covariance, covariance_started.elapsed());
+            }
+            return log_evidence.is_finite().then_some(Evidence {
+                log_evidence,
+                covariance: None,
+                identifiability: Vec::new(),
+            });
+        }
         // The posterior covariance under the same Gaussian prior, `(H / c + S^-2)^-1` with the
         // likelihood inflated by `c` when the residuals exceed what the noise model expects: always
         // defined, and close to the prior where the data say little. Per planet, whether the data
@@ -1568,6 +1808,14 @@ pub(super) struct Refined {
     pub cut: bool,
 }
 
+struct CachedReduce {
+    theta: Vec<[f64; 3]>,
+    u: DVector<f64>,
+    triangles: Vec<Triangle>,
+    global_block: Vec<f64>,
+    global_rows: usize,
+}
+
 /// A refinement that can be cut and continued later (`Fit::advance`): the solver's state, the
 /// best point evaluated on the current rows and the evaluations spent.
 pub(super) struct Refinement {
@@ -1576,6 +1824,16 @@ pub(super) struct Refinement {
     best: Option<(f64, DVector<f64>)>,
     /// Evaluations so far (`Budget::evaluations` bounds them).
     pub used: u64,
+    /// `(chi2, theta)` at the last Jacobian factorization, for physical convergence stopping.
+    last_factor: Option<(f64, Vec<[f64; 3]>)>,
+    /// Residual norm of the most recently evaluated feasible point.
+    last_norm: Option<f64>,
+    /// Residual evaluations since the last Jacobian factorization (1 means the first step was accepted).
+    trials_since_factor: u32,
+    /// Consecutive accepted un-rejected steps below the physical convergence tolerance.
+    small_steps: u8,
+    /// Unchained QR triangles from the latest `reduce_inner` call on the current rows.
+    cached_reduce: Option<CachedReduce>,
 }
 
 impl Refinement {
@@ -1584,6 +1842,11 @@ impl Refinement {
             lm: lm::State::new(fit.encode(start)),
             best: None,
             used: 0,
+            last_factor: None,
+            last_norm: None,
+            trials_since_factor: 0,
+            small_steps: 0,
+            cached_reduce: None,
         }
     }
 
@@ -1611,10 +1874,23 @@ impl Refinement {
     /// (`lm::State::problem_changed`), with its scaling and evaluation count.
     pub fn rows_changed(&mut self, fit: &Fit, start: &[[f64; 3]], order: &[usize]) {
         self.best = None;
+        self.last_factor = None;
+        self.last_norm = None;
+        self.trials_since_factor = 0;
+        self.small_steps = 0;
+        self.cached_reduce = None;
         self.lm.problem_changed(order, 3);
         self.lm.x = fit.encode(start);
     }
 }
+
+/// Physical stopping tolerances for LM refinement: once an un-rejected Gauss-Newton step changes
+/// every planet coordinate by less than `LM_XTOL` world units and reduces `chi2` by less than
+/// `LM_FTOL_REL * max(chi2, 1)` (and `LM_FTOL_ABS`), further iterations only polish sub-pixel
+/// noise toward machine epsilon (`30 * f64::EPSILON`).
+const LM_XTOL: f64 = 5e-4;
+const LM_FTOL_REL: f64 = 1e-6;
+const LM_FTOL_ABS: f64 = 1e-3;
 
 struct Lm<'a> {
     fit: &'a Fit<'a>,
@@ -1627,9 +1903,16 @@ struct Lm<'a> {
     /// The last refused evaluation was a cut (time, pre-emption or cancellation), not the end of
     /// the evaluation budget.
     cut: bool,
+    /// Stopped early because the accepted step satisfied physical convergence tolerances.
+    converged: bool,
     /// When true, reaching `budget.evaluations` counts as an interruption so the refinement can
     /// resume across slice boundaries.
     slice_bounded: bool,
+    last_factor: Option<(f64, Vec<[f64; 3]>)>,
+    last_norm: Option<f64>,
+    trials_since_factor: u32,
+    small_steps: u8,
+    cached_reduce: Option<CachedReduce>,
 }
 
 impl Lm<'_> {
@@ -1661,12 +1944,19 @@ impl lm::Problem for Lm<'_> {
         // An overlapping point counts as infinitely bad: the step is rejected and the trust
         // region shrinks, so iterates stay feasible (an infeasible start does not move).
         if !self.fit.feasible(&theta) {
+            if self.last_factor.is_some() {
+                self.trials_since_factor = self.trials_since_factor.saturating_add(1);
+            }
             return Some(f64::INFINITY);
         }
         let chi2 = self
             .fit
             .residual_norm_squared(&theta, self.budget.threads)?;
         let norm = chi2.sqrt();
+        self.last_norm = Some(norm);
+        if self.last_factor.is_some() {
+            self.trials_since_factor = self.trials_since_factor.saturating_add(1);
+        }
         if self.best.as_ref().is_none_or(|(lowest, _)| norm < *lowest) {
             self.best = Some((norm, u.clone()));
         }
@@ -1674,18 +1964,66 @@ impl lm::Problem for Lm<'_> {
     }
 
     fn reduced(&mut self, u: &DVector<f64>) -> Option<Reduced> {
+        let theta = self.fit.decode(u);
+        let next_small_steps = if let (Some((prev_chi2, prev_theta)), Some(norm)) =
+            (&self.last_factor, self.last_norm)
+        {
+            let cur_chi2 = norm * norm;
+            let d_chi2 = (prev_chi2 - cur_chi2).max(0.0);
+            let max_dtheta = theta
+                .iter()
+                .zip(prev_theta.iter())
+                .flat_map(|(a, b)| (0..3).map(move |i| (a[i] - b[i]).abs()))
+                .fold(0.0, f64::max);
+            let warm_settled = self.used <= 3
+                && self.trials_since_factor == 1
+                && max_dtheta <= 1e-3
+                && d_chi2 <= 1e-3;
+            if warm_settled {
+                self.converged = true;
+                return None;
+            }
+            if self.trials_since_factor == 1
+                && max_dtheta <= LM_XTOL
+                && d_chi2 <= (LM_FTOL_REL * prev_chi2.max(1.0)).min(LM_FTOL_ABS)
+            {
+                let next = self.small_steps.saturating_add(1);
+                if next >= 2 {
+                    self.converged = true;
+                    return None;
+                }
+                next
+            } else {
+                0
+            }
+        } else {
+            self.small_steps
+        };
         if !self.spend() {
             return None;
         }
+        self.small_steps = next_small_steps;
         let started = Instant::now();
-        let out = self.fit.reduce(&self.fit.decode(u), u, self.budget.threads);
+        let out = self.fit.reduce_inner(&theta, u, self.budget.threads, true);
         if let Some(stats) = self.fit.stats {
             stats.add(Part::JacobianEval, started.elapsed());
         }
-        out
+        if let Some((reduced, cached)) = out {
+            if let Some(norm) = self.last_norm {
+                self.last_factor = Some((norm * norm, theta));
+            }
+            self.trials_since_factor = 0;
+            self.cached_reduce = cached;
+            Some(reduced)
+        } else {
+            None
+        }
     }
 
     fn interrupted(&self) -> bool {
+        if self.converged {
+            return false;
+        }
         // Cancellation can also come during an evaluation (which then returns `None`).
         self.cut
             || (self.slice_bounded && self.used >= self.budget.evaluations)
@@ -1805,6 +2143,17 @@ mod tests {
             );
             assert_eq!(other.covariance, evidence.covariance, "{threads} threads");
         }
+        // Unchaining the logistic-coordinate QR triangles matches `information_and_chi2`.
+        let u = fit.encode(&theta);
+        let (_, cached) = fit.reduce_inner(&theta, &u, 1, true).unwrap();
+        let unchained = fit
+            .information_from_cached(&theta, cached.as_ref().unwrap())
+            .unwrap();
+        assert!(
+            (&unchained - &dense).amax() < 1e-9 * dense.amax(),
+            "unchained diff {}",
+            (&unchained - &dense).amax()
+        );
     }
 
     /// Shots around one planet of radius 36 at (800, 500), the planet P18 split into three.
@@ -1993,7 +2342,13 @@ mod tests {
                     used: refinement.used,
                     first: refinement.used,
                     cut: false,
+                    converged: false,
                     slice_bounded: false,
+                    last_factor: refinement.last_factor.take(),
+                    last_norm: refinement.last_norm,
+                    trials_since_factor: refinement.trials_since_factor,
+                    small_steps: refinement.small_steps,
+                    cached_reduce: refinement.cached_reduce.take(),
                 },
                 every,
                 calls: 0,
@@ -2002,6 +2357,11 @@ mod tests {
             lm::resume(&mut problem, &mut refinement.lm, LM_PATIENCE);
             refinement.best = problem.lm.best;
             refinement.used = problem.lm.used;
+            refinement.last_factor = problem.lm.last_factor;
+            refinement.last_norm = problem.lm.last_norm;
+            refinement.trials_since_factor = problem.lm.trials_since_factor;
+            refinement.small_steps = problem.lm.small_steps;
+            refinement.cached_reduce = problem.lm.cached_reduce;
             cuts += problem.cuts;
         }
         cuts
@@ -2069,7 +2429,13 @@ mod tests {
                 used: 0,
                 first: 0,
                 cut: false,
+                converged: false,
                 slice_bounded: false,
+                last_factor: None,
+                last_norm: None,
+                trials_since_factor: 0,
+                small_steps: 0,
+                cached_reduce: None,
             },
             every: 9,
             calls: 0,
@@ -2078,6 +2444,11 @@ mod tests {
         lm::resume(&mut problem, &mut cut.lm, LM_PATIENCE);
         cut.best = problem.lm.best;
         cut.used = problem.lm.used;
+        cut.last_factor = problem.lm.last_factor;
+        cut.last_norm = problem.lm.last_norm;
+        cut.trials_since_factor = problem.lm.trials_since_factor;
+        cut.small_steps = problem.lm.small_steps;
+        cut.cached_reduce = problem.lm.cached_reduce;
         assert!(!cut.finished() && cut.used == 8);
         // Planet 0 of the new order is the old planet 2, and so on.
         let order = [2, 0, 1];

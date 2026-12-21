@@ -291,6 +291,10 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
         work: Value::Null,
     };
     let (mut evaluations, mut slowest_ms, mut violations, mut time_cuts) = (0u64, 0.0f64, 0, 0);
+    let mut part_ms: std::collections::BTreeMap<einsteinbot::estimator::Part, f64> =
+        std::collections::BTreeMap::new();
+    let mut part_calls: std::collections::BTreeMap<einsteinbot::estimator::Part, u64> =
+        std::collections::BTreeMap::new();
     let (mut pred, mut pred_flat): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
     let flat = PlanetMap { planets: vec![] };
     let mut observed: Vec<ShotObservation> = Vec::new();
@@ -336,6 +340,10 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
         observed.push(obs.clone());
         let report = estimator.current_update_report();
         evaluations += report.evaluations;
+        for part in &report.parts {
+            *part_ms.entry(part.part).or_insert(0.0) += part.total_ms;
+            *part_calls.entry(part.part).or_insert(0) += part.calls;
+        }
         violations += usize::from(!report.violations.is_empty());
         let belief = estimator.belief();
         time_cuts +=
@@ -370,6 +378,8 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
         "slice_stops": estimator.slice_stops(),
         "evaluations": evaluations,
         "evaluations_per_path": evaluations as f64 / n as f64,
+        "part_ms": part_ms,
+        "part_calls": part_calls,
         "cpu_s": cpu_seconds() - cpu0,
         "wall_s": wall0.elapsed().as_secs_f64(),
         "slowest_update_ms": slowest_ms,

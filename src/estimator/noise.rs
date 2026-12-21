@@ -664,6 +664,7 @@ fn process_step(t: usize, arc: &[f64], shape_t: (f64, f64), previous_sd: f64) ->
 }
 
 /// One 5-state Kalman covariance step (full path with correlated tick rounding).
+/// Only the upper triangle of `p` (`p[i][j]` for `i <= j`) is maintained and read.
 #[inline]
 fn step_full(
     t: usize,
@@ -683,48 +684,48 @@ fn step_full(
     } else {
         // P <- F P F' for the sparse transition: (f, f') by `transition`, the tick noises shift by
         // one (n_r drops out) and a fresh one enters (its variance is added below).
-        let tr = step.transition;
-        let mut q = [[0.0; 5]; 5];
-        for i in 0..2 {
-            let (a0, a1) = (tr[2 * i], tr[2 * i + 1]);
-            for k in 0..2 {
-                let (b0, b1) = (tr[2 * k], tr[2 * k + 1]);
-                q[i][k] = a0 * (b0 * p[0][0] + b1 * p[0][1]) + a1 * (b0 * p[1][0] + b1 * p[1][1]);
-            }
-            for j in 0..2 {
-                let v = a0 * p[0][3 + j] + a1 * p[1][3 + j];
-                q[i][2 + j] = v;
-                q[2 + j][i] = v;
-            }
-        }
-        q[2][2] = p[3][3];
-        q[2][3] = p[3][4];
-        q[3][2] = p[4][3];
-        q[3][3] = p[4][4];
-        *p = q;
-        p[0][0] += step.q[0];
-        p[0][1] += step.q[1];
-        p[1][0] += step.q[1];
-        p[1][1] += step.q[2];
-        p[4][4] += ticks[t + 2];
+        let [a0, a1, a2, a3] = step.transition;
+        let p00 = p[0][0];
+        let p01 = p[0][1];
+        let p11 = p[1][1];
+        let t00 = a0 * p00 + a1 * p01;
+        let t01 = a0 * p01 + a1 * p11;
+        let t10 = a2 * p00 + a3 * p01;
+        let t11 = a2 * p01 + a3 * p11;
+        let q00 = a0 * t00 + a1 * t01 + step.q[0];
+        let q01 = a0 * t10 + a1 * t11 + step.q[1];
+        let q11 = a2 * t10 + a3 * t11 + step.q[2];
+        let q02 = a0 * p[0][3] + a1 * p[1][3];
+        let q03 = a0 * p[0][4] + a1 * p[1][4];
+        let q12 = a2 * p[0][3] + a3 * p[1][3];
+        let q13 = a2 * p[0][4] + a3 * p[1][4];
+        let q22 = p[3][3];
+        let q23 = p[3][4];
+        let q33 = p[4][4];
+        let q44 = ticks[t + 2];
+        p[0] = [q00, q01, q02, q03, 0.0];
+        p[1] = [0.0, q11, q12, q13, 0.0];
+        p[2] = [0.0, 0.0, q22, q23, 0.0];
+        p[3] = [0.0, 0.0, 0.0, q33, 0.0];
+        p[4] = [0.0, 0.0, 0.0, 0.0, q44];
     }
     if is_missing {
         return ([0.0; 5], 0.0, 0.0);
     }
-    // H = [1, 0, 1, -2, 1]
+    // H = [1, 0, 1, -2, 1]; p[i][4] == 0 for i < 4 before the measurement update.
     let ph = [
-        p[0][0] + p[0][2] - 2.0 * p[0][3] + p[0][4],
-        p[1][0] + p[1][2] - 2.0 * p[1][3] + p[1][4],
-        p[2][0] + p[2][2] - 2.0 * p[2][3] + p[2][4],
-        p[3][0] + p[3][2] - 2.0 * p[3][3] + p[3][4],
-        p[4][0] + p[4][2] - 2.0 * p[4][3] + p[4][4],
+        p[0][0] + p[0][2] - 2.0 * p[0][3],
+        p[0][1] + p[1][2] - 2.0 * p[1][3],
+        p[0][2] + p[2][2] - 2.0 * p[2][3],
+        p[0][3] + p[2][3] - 2.0 * p[3][3],
+        p[4][4],
     ];
     let s = ph[0] + ph[2] - 2.0 * ph[3] + ph[4] + white + excess;
     let inv_s = s.recip();
     let gain = ph.map(|v| v * inv_s);
     for i in 0..5 {
         let gi = gain[i];
-        for j in 0..5 {
+        for j in i..5 {
             p[i][j] -= gi * ph[j];
         }
     }
@@ -1188,8 +1189,12 @@ pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelErr
         // the prior would never leave it: scan it by decades first.
         if free.contains(&2) {
             for k in 0..9 {
+                let next = (1e-9f64 * 10f64.powi(k)).ln();
+                if next == u[2] {
+                    continue;
+                }
                 let mut trial = u;
-                trial[2] = (1e-9f64 * 10f64.powi(k)).ln();
+                trial[2] = next;
                 let value = objective(trial);
                 if value > best {
                     (u, best) = (trial, value);
@@ -1198,20 +1203,31 @@ pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelErr
         }
         let mut step = 1.0;
         while step > 0.02 {
-            let mut moved = false;
-            for &axis in free {
-                for sign in [1.0, -1.0] {
-                    let mut trial = u;
-                    trial[axis] = (trial[axis] + sign * step).clamp(bounds[axis].0, bounds[axis].1);
-                    let value = objective(trial);
-                    if value > best {
-                        (u, best, moved) = (trial, value, true);
+            let max_sweeps = if step >= 1.0 { 12 } else { 3 };
+            let mut sweeps = 0usize;
+            loop {
+                let mut moved = false;
+                for &axis in free {
+                    for sign in [1.0, -1.0] {
+                        let next = (u[axis] + sign * step).clamp(bounds[axis].0, bounds[axis].1);
+                        if next == u[axis] {
+                            continue;
+                        }
+                        let mut trial = u;
+                        trial[axis] = next;
+                        let value = objective(trial);
+                        if value > best {
+                            (u, best, moved) = (trial, value, true);
+                            break;
+                        }
                     }
                 }
+                sweeps += 1;
+                if !moved || sweeps >= max_sweeps {
+                    break;
+                }
             }
-            if !moved {
-                step /= 2.0;
-            }
+            step /= 2.0;
         }
         u
     };
@@ -1222,10 +1238,34 @@ pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelErr
         search(&earlier, &[0, 1, 2], centre)
     };
     if let Some(current) = current {
-        // All three free here, so a smooth signature on the current path goes to the background
-        // in this estimate and only what is not smooth to the white term; only the latter is kept.
+        // Fast check: when the earlier white term is already below the measurement floor and no
+        // above-floor white decade improves the joint objective on `all` at `(u[0], u[1])`,
+        // freeing `(scale, length)` could only absorb more residual and pull `white` further down.
         let all: Vec<&Series> = earlier.iter().copied().chain([current]).collect();
-        u[2] = search(&all, &[0, 1, 2], u)[2];
+        let need_white_search = if u[2] > 1e-5f64.ln() {
+            true
+        } else {
+            let eval_all = |v: [f64; 3]| -> f64 {
+                let prior: f64 = (0..3)
+                    .map(|i| -0.5 * ((v[i] - centre[i]) / sd[i]).powi(2))
+                    .sum();
+                all.iter()
+                    .map(|s| s.log_likelihood(model_of(v)))
+                    .sum::<f64>()
+                    + prior
+            };
+            let base = eval_all(u);
+            (4..9).any(|k| {
+                let mut trial = u;
+                trial[2] = (1e-9f64 * 10f64.powi(k)).ln();
+                eval_all(trial) > base
+            })
+        };
+        if need_white_search {
+            // All three free here, so a smooth signature on the current path goes to the background
+            // in this estimate and only what is not smooth to the white term; only the latter is kept.
+            u[2] = search(&all, &[0, 1, 2], u)[2];
+        }
     }
     model_of(u)
 }

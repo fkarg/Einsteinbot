@@ -20,7 +20,7 @@ mod rays;
 use super::Shot;
 use super::contacts::Contact;
 use super::fit::{
-    Budget, CONTACT_MATCH, Evidence, Fit, Refinement, any_overlap, overlapping, planet_at, theta_of,
+    Budget, CONTACT_MATCH, Fit, Refinement, any_overlap, overlapping, planet_at, theta_of,
 };
 use super::noise::{Admissible, Noise, apply};
 use super::rows::RowIndex;
@@ -132,7 +132,7 @@ pub(super) fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 }
 
 pub(super) fn mode_at(joint: &Fit, theta: &[[f64; 3]]) -> Option<Mode> {
-    let Evidence { log_evidence, .. } = joint.evidence(theta, 1)?;
+    let log_evidence = joint.log_evidence(theta, 1)?;
     Some(Mode {
         planets: theta.iter().map(|th| planet_at(*th)).collect(),
         log_evidence,
@@ -1396,6 +1396,7 @@ impl Search {
             }
             // The active refits have settled: adopt the best if it beats the map's evidence.
             let parent = mode_at(&joint, &self.theta).map_or(f64::NEG_INFINITY, |m| m.log_evidence);
+            let paths_len = self.paths.len();
             let child = self.partials[..active]
                 .iter()
                 .filter(|p| !any_overlap(&p.theta))
@@ -1405,7 +1406,16 @@ impl Search {
                             - joint.trajectory_chi2(&p.theta)
                             >= 1.0
                 })
-                .filter_map(|p| mode_at(&joint, &p.theta).map(|m| (m.log_evidence, p)))
+                .filter_map(|p| {
+                    let cached = p
+                        .refinement
+                        .as_ref()
+                        .filter(|pr| pr.paths == paths_len && pr.noise.matches(slice.noise))
+                        .map(|pr| &pr.refinement);
+                    joint
+                        .log_evidence_after(&p.theta, cached, 1)
+                        .map(|ev| (ev, p))
+                })
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             if self.first_only {
                 self.first_only = false;

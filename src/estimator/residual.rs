@@ -293,10 +293,6 @@ fn observed_rows(
     // Paths are smoothed independently, so in parallel; the rows keep the path order.
     par_map(&paths, threads, |path| {
         let n = path.row_count();
-        let mut prediction = [vec![0.0; n], vec![0.0; n]];
-        for p in planets {
-            path.add_planet(p.x, p.y, p.mass, &mut prediction);
-        }
         let centers: Vec<[f64; 2]> = (0..n).map(|r| path.center(r)).collect();
         let missing: Vec<bool> = centers
             .iter()
@@ -310,6 +306,10 @@ fn observed_rows(
             .collect();
         if missing.iter().all(|m| *m) {
             return Vec::new();
+        }
+        let mut prediction = [vec![0.0; n], vec![0.0; n]];
+        for p in planets {
+            path.add_planet(p.x, p.y, p.mass, &mut prediction);
         }
         let shape: Vec<(f64, f64)> = centers.iter().map(|c| noise.shape(*c)).collect();
         let steps = build_steps(&path.floor().arc, &shape);
@@ -452,49 +452,45 @@ fn smooth_posterior_with_steps(
             p[3][3] = tick(1);
             p[4][4] = tick(2);
         } else {
-            let tr = step.tr;
+            let [a0, a1, a2, a3] = step.tr;
             m = [
-                tr[0] * m[0] + tr[1] * m[1],
-                tr[2] * m[0] + tr[3] * m[1],
+                a0 * m[0] + a1 * m[1],
+                a2 * m[0] + a3 * m[1],
                 m[3],
                 m[4],
                 0.0,
             ];
-            let mut next = [[0.0; 5]; 5];
-            for i in 0..2 {
-                let (a0, a1) = (tr[2 * i], tr[2 * i + 1]);
-                for k in 0..2 {
-                    let (b0, b1) = (tr[2 * k], tr[2 * k + 1]);
-                    next[i][k] =
-                        a0 * (b0 * p[0][0] + b1 * p[0][1]) + a1 * (b0 * p[1][0] + b1 * p[1][1]);
-                }
-                for j in 0..2 {
-                    let v = a0 * p[0][3 + j] + a1 * p[1][3 + j];
-                    next[i][2 + j] = v;
-                    next[2 + j][i] = v;
-                }
-            }
-            for i in 0..2 {
-                for j in 0..2 {
-                    next[2 + i][2 + j] = p[3 + i][3 + j];
-                }
-            }
-            next[0][0] += step.q[0];
-            next[0][1] += step.q[1];
-            next[1][0] += step.q[1];
-            next[1][1] += step.q[2];
-            next[4][4] += tick(t + 2);
-            p = next;
+            let (p00, p01, p11) = (p[0][0], p[0][1], p[1][1]);
+            let t00 = a0 * p00 + a1 * p01;
+            let t01 = a0 * p01 + a1 * p11;
+            let t10 = a2 * p00 + a3 * p01;
+            let t11 = a2 * p01 + a3 * p11;
+            let q00 = a0 * t00 + a1 * t01 + step.q[0];
+            let q01 = a0 * t10 + a1 * t11 + step.q[1];
+            let q11 = a2 * t10 + a3 * t11 + step.q[2];
+            let q02 = a0 * p[0][3] + a1 * p[1][3];
+            let q03 = a0 * p[0][4] + a1 * p[1][4];
+            let q12 = a2 * p[0][3] + a3 * p[1][3];
+            let q13 = a2 * p[0][4] + a3 * p[1][4];
+            let q22 = p[3][3];
+            let q23 = p[3][4];
+            let q33 = p[4][4];
+            let q44 = tick(t + 2);
+            p[0] = [q00, q01, q02, q03, 0.0];
+            p[1] = [0.0, q11, q12, q13, 0.0];
+            p[2] = [0.0, 0.0, q22, q23, 0.0];
+            p[3] = [0.0, 0.0, 0.0, q33, 0.0];
+            p[4] = [0.0, 0.0, 0.0, 0.0, q44];
         }
         m_pred0.push(m[0]);
         p_pred0.push(p[0]);
         if !missing[t] {
             let ph = [
-                p[0][0] + p[0][2] - 2.0 * p[0][3] + p[0][4],
-                p[1][0] + p[1][2] - 2.0 * p[1][3] + p[1][4],
-                p[2][0] + p[2][2] - 2.0 * p[2][3] + p[2][4],
-                p[3][0] + p[3][2] - 2.0 * p[3][3] + p[3][4],
-                p[4][0] + p[4][2] - 2.0 * p[4][3] + p[4][4],
+                p[0][0] + p[0][2] - 2.0 * p[0][3],
+                p[0][1] + p[1][2] - 2.0 * p[1][3],
+                p[0][2] + p[2][2] - 2.0 * p[2][3],
+                p[0][3] + p[2][3] - 2.0 * p[3][3],
+                p[4][4],
             ];
             let s = ph[0] + ph[2] - 2.0 * ph[3] + ph[4] + white[t] + excess;
             let inv_s = 1.0 / s;
@@ -506,9 +502,7 @@ fn smooth_posterior_with_steps(
             for i in 0..5 {
                 let gi = gain[i];
                 for j in i..5 {
-                    let v = p[i][j] - gi * ph[j];
-                    p[i][j] = v;
-                    p[j][i] = v;
+                    p[i][j] -= gi * ph[j];
                 }
             }
             gains.push(gain);

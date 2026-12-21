@@ -1159,7 +1159,7 @@ impl Estimator {
                 }
                 let theta = refinement.theta(&full, &map);
                 // Not pre-empted once started: a finished evidence is published, never dropped.
-                let evidence = full.evidence(&theta, self.settings.threads);
+                let evidence = full.evidence_after(&theta, &refinement, self.settings.threads);
                 // The next refit starts from this one (`resume_polish`).
                 self.polish = Some(Polish { refinement, key });
                 (theta, evidence)
@@ -1458,17 +1458,15 @@ fn resume_polish(
         })
         .collect();
     let unfinished = !refinement.finished();
-    let chi2 = |theta: &[[f64; 3]]| {
-        full.evaluate(theta, false, threads)
-            .map(|(residuals, _)| residuals.norm_squared())
-    };
+    let chi2 = |theta: &[[f64; 3]]| full.residual_norm_squared(theta, threads);
     let better = order.iter().any(Option::is_some)
         && full.feasible(&warm)
-        && match (chi2(&warm), chi2(&key.map)) {
-            (Some(warm), Some(map)) => warm <= map,
-            (Some(_), None) => true,
-            _ => false,
-        };
+        && (warm == key.map
+            || match (chi2(&warm), chi2(&key.map)) {
+                (Some(warm), Some(map)) => warm <= map,
+                (Some(_), None) => true,
+                _ => false,
+            });
     if !better {
         if unfinished {
             *wasted += refinement.used;
