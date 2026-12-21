@@ -34,26 +34,174 @@ impl Triangle {
 /// the compiler may not reorder, and this dot product is most of the cost of a fit.
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut sums = [0.0; 8];
-    let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f64 = chunks_a
-        .remainder()
-        .iter()
-        .zip(chunks_b.remainder())
-        .map(|(x, y)| x * y)
-        .sum();
-    for (x, y) in chunks_a.zip(chunks_b) {
-        for i in 0..8 {
-            sums[i] += x[i] * y[i];
-        }
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA support were verified at runtime above.
+        return unsafe { dot_avx2_fma(a, b) };
     }
-    sums.iter().sum::<f64>() + tail
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64};
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        let mut i = 0;
+        let mut sum = unsafe {
+            let mut s0 = vdupq_n_f64(0.0);
+            let mut s1 = vdupq_n_f64(0.0);
+            let mut s2 = vdupq_n_f64(0.0);
+            let mut s3 = vdupq_n_f64(0.0);
+            while i + 8 <= n {
+                s0 = vfmaq_f64(s0, vld1q_f64(ap.add(i)), vld1q_f64(bp.add(i)));
+                s1 = vfmaq_f64(s1, vld1q_f64(ap.add(i + 2)), vld1q_f64(bp.add(i + 2)));
+                s2 = vfmaq_f64(s2, vld1q_f64(ap.add(i + 4)), vld1q_f64(bp.add(i + 4)));
+                s3 = vfmaq_f64(s3, vld1q_f64(ap.add(i + 6)), vld1q_f64(bp.add(i + 6)));
+                i += 8;
+            }
+            while i + 2 <= n {
+                s0 = vfmaq_f64(s0, vld1q_f64(ap.add(i)), vld1q_f64(bp.add(i)));
+                i += 2;
+            }
+            let s = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
+            vgetq_lane_f64::<0>(s) + vgetq_lane_f64::<1>(s)
+        };
+        if i < n {
+            sum += a[i] * b[i];
+        }
+        return sum;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sums = [0.0; 8];
+        let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
+        let tail: f64 = chunks_a
+            .remainder()
+            .iter()
+            .zip(chunks_b.remainder())
+            .map(|(x, y)| x * y)
+            .sum();
+        for (x, y) in chunks_a.zip(chunks_b) {
+            for i in 0..8 {
+                sums[i] += x[i] * y[i];
+            }
+        }
+        sums.iter().sum::<f64>() + tail
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::{
+        _mm_add_pd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd, _mm256_castpd256_pd128,
+        _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd,
+    };
+    let n = a.len();
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    let mut i = 0;
+    let mut sum = unsafe {
+        let mut s0 = _mm256_setzero_pd();
+        let mut s1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), s0);
+            s1 = _mm256_fmadd_pd(
+                _mm256_loadu_pd(ap.add(i + 4)),
+                _mm256_loadu_pd(bp.add(i + 4)),
+                s1,
+            );
+            i += 8;
+        }
+        if i + 4 <= n {
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(i)), _mm256_loadu_pd(bp.add(i)), s0);
+            i += 4;
+        }
+        let s = _mm256_add_pd(s0, s1);
+        let s2 = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd::<1>(s));
+        _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
+    };
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
 }
 
 #[inline]
 fn axpy(dst: &mut [f64], src: &[f64], scale: f64) {
+    let n = dst.len().min(src.len());
+    let (dst, src) = (&mut dst[..n], &src[..n]);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA support were verified at runtime above.
+        unsafe { axpy_avx2_fma(dst, src, scale) };
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+        let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+        let mut i = 0;
+        unsafe {
+            let vk = vdupq_n_f64(scale);
+            while i + 4 <= n {
+                let d0 = vfmaq_f64(vld1q_f64(dp.add(i)), vld1q_f64(sp.add(i)), vk);
+                let d1 = vfmaq_f64(vld1q_f64(dp.add(i + 2)), vld1q_f64(sp.add(i + 2)), vk);
+                vst1q_f64(dp.add(i), d0);
+                vst1q_f64(dp.add(i + 2), d1);
+                i += 4;
+            }
+            if i + 2 <= n {
+                let d0 = vfmaq_f64(vld1q_f64(dp.add(i)), vld1q_f64(sp.add(i)), vk);
+                vst1q_f64(dp.add(i), d0);
+                i += 2;
+            }
+        }
+        if i < n {
+            dst[i] += scale * src[i];
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     for (c, w) in dst.iter_mut().zip(src) {
         *c += scale * w;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn axpy_avx2_fma(dst: &mut [f64], src: &[f64], scale: f64) {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    let n = dst.len();
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    let mut i = 0;
+    unsafe {
+        let vk = _mm256_set1_pd(scale);
+        while i + 8 <= n {
+            let d0 = _mm256_fmadd_pd(vk, _mm256_loadu_pd(sp.add(i)), _mm256_loadu_pd(dp.add(i)));
+            let d1 = _mm256_fmadd_pd(
+                vk,
+                _mm256_loadu_pd(sp.add(i + 4)),
+                _mm256_loadu_pd(dp.add(i + 4)),
+            );
+            _mm256_storeu_pd(dp.add(i), d0);
+            _mm256_storeu_pd(dp.add(i + 4), d1);
+            i += 8;
+        }
+        if i + 4 <= n {
+            let d0 = _mm256_fmadd_pd(vk, _mm256_loadu_pd(sp.add(i)), _mm256_loadu_pd(dp.add(i)));
+            _mm256_storeu_pd(dp.add(i), d0);
+            i += 4;
+        }
+    }
+    while i < n {
+        dst[i] += scale * src[i];
+        i += 1;
     }
 }
 
@@ -61,44 +209,336 @@ fn axpy(dst: &mut [f64], src: &[f64], scale: f64) {
 fn dot4(v: &[f64], c0: &[f64], c1: &[f64], c2: &[f64], c3: &[f64]) -> [f64; 4] {
     let n = v.len();
     let (c0, c1, c2, c3) = (&c0[..n], &c1[..n], &c2[..n], &c3[..n]);
-    let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
-    let (mut b0, mut b1, mut b2, mut b3) = (0.0, 0.0, 0.0, 0.0);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA support were verified at runtime above.
+        return unsafe { dot4_avx2_fma(v, c0, c1, c2, c3) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64};
+        let (vp, p0, p1, p2, p3) = (
+            v.as_ptr(),
+            c0.as_ptr(),
+            c1.as_ptr(),
+            c2.as_ptr(),
+            c3.as_ptr(),
+        );
+        let mut i = 0;
+        let mut out = unsafe {
+            let mut a0 = vdupq_n_f64(0.0);
+            let mut b0 = vdupq_n_f64(0.0);
+            let mut a1 = vdupq_n_f64(0.0);
+            let mut b1 = vdupq_n_f64(0.0);
+            let mut a2 = vdupq_n_f64(0.0);
+            let mut b2 = vdupq_n_f64(0.0);
+            let mut a3 = vdupq_n_f64(0.0);
+            let mut b3 = vdupq_n_f64(0.0);
+            while i + 4 <= n {
+                let v0 = vld1q_f64(vp.add(i));
+                let v1 = vld1q_f64(vp.add(i + 2));
+                a0 = vfmaq_f64(a0, vld1q_f64(p0.add(i)), v0);
+                b0 = vfmaq_f64(b0, vld1q_f64(p0.add(i + 2)), v1);
+                a1 = vfmaq_f64(a1, vld1q_f64(p1.add(i)), v0);
+                b1 = vfmaq_f64(b1, vld1q_f64(p1.add(i + 2)), v1);
+                a2 = vfmaq_f64(a2, vld1q_f64(p2.add(i)), v0);
+                b2 = vfmaq_f64(b2, vld1q_f64(p2.add(i + 2)), v1);
+                a3 = vfmaq_f64(a3, vld1q_f64(p3.add(i)), v0);
+                b3 = vfmaq_f64(b3, vld1q_f64(p3.add(i + 2)), v1);
+                i += 4;
+            }
+            if i + 2 <= n {
+                let v0 = vld1q_f64(vp.add(i));
+                a0 = vfmaq_f64(a0, vld1q_f64(p0.add(i)), v0);
+                a1 = vfmaq_f64(a1, vld1q_f64(p1.add(i)), v0);
+                a2 = vfmaq_f64(a2, vld1q_f64(p2.add(i)), v0);
+                a3 = vfmaq_f64(a3, vld1q_f64(p3.add(i)), v0);
+                i += 2;
+            }
+            let s0 = vaddq_f64(a0, b0);
+            let s1 = vaddq_f64(a1, b1);
+            let s2 = vaddq_f64(a2, b2);
+            let s3 = vaddq_f64(a3, b3);
+            [
+                vgetq_lane_f64::<0>(s0) + vgetq_lane_f64::<1>(s0),
+                vgetq_lane_f64::<0>(s1) + vgetq_lane_f64::<1>(s1),
+                vgetq_lane_f64::<0>(s2) + vgetq_lane_f64::<1>(s2),
+                vgetq_lane_f64::<0>(s3) + vgetq_lane_f64::<1>(s3),
+            ]
+        };
+        if i < n {
+            let vi = v[i];
+            out[0] += c0[i] * vi;
+            out[1] += c1[i] * vi;
+            out[2] += c2[i] * vi;
+            out[3] += c3[i] * vi;
+        }
+        return out;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
+        let (mut b0, mut b1, mut b2, mut b3) = (0.0, 0.0, 0.0, 0.0);
+        let mut i = 0;
+        let n2 = n & !1;
+        while i < n2 {
+            let v0 = v[i];
+            let v1 = v[i + 1];
+            a0 += c0[i] * v0;
+            b0 += c0[i + 1] * v1;
+            a1 += c1[i] * v0;
+            b1 += c1[i + 1] * v1;
+            a2 += c2[i] * v0;
+            b2 += c2[i + 1] * v1;
+            a3 += c3[i] * v0;
+            b3 += c3[i + 1] * v1;
+            i += 2;
+        }
+        if i < n {
+            let vi = v[i];
+            a0 += c0[i] * vi;
+            a1 += c1[i] * vi;
+            a2 += c2[i] * vi;
+            a3 += c3[i] * vi;
+        }
+        [a0 + b0, a1 + b1, a2 + b2, a3 + b3]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot4_avx2_fma(v: &[f64], c0: &[f64], c1: &[f64], c2: &[f64], c3: &[f64]) -> [f64; 4] {
+    use std::arch::x86_64::{
+        _mm_add_pd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd, _mm256_castpd256_pd128,
+        _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_setzero_pd,
+    };
+    let n = v.len();
+    let (vp, p0, p1, p2, p3) = (
+        v.as_ptr(),
+        c0.as_ptr(),
+        c1.as_ptr(),
+        c2.as_ptr(),
+        c3.as_ptr(),
+    );
     let mut i = 0;
-    let n2 = n & !1;
-    while i < n2 {
-        let v0 = v[i];
-        let v1 = v[i + 1];
-        a0 += c0[i] * v0;
-        b0 += c0[i + 1] * v1;
-        a1 += c1[i] * v0;
-        b1 += c1[i + 1] * v1;
-        a2 += c2[i] * v0;
-        b2 += c2[i + 1] * v1;
-        a3 += c3[i] * v0;
-        b3 += c3[i + 1] * v1;
-        i += 2;
-    }
-    if i < n {
+    let mut out = unsafe {
+        let mut a0 = _mm256_setzero_pd();
+        let mut b0 = _mm256_setzero_pd();
+        let mut a1 = _mm256_setzero_pd();
+        let mut b1 = _mm256_setzero_pd();
+        let mut a2 = _mm256_setzero_pd();
+        let mut b2 = _mm256_setzero_pd();
+        let mut a3 = _mm256_setzero_pd();
+        let mut b3 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            let v0 = _mm256_loadu_pd(vp.add(i));
+            let v1 = _mm256_loadu_pd(vp.add(i + 4));
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(i)), v0, a0);
+            b0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(i + 4)), v1, b0);
+            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(i)), v0, a1);
+            b1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(i + 4)), v1, b1);
+            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(i)), v0, a2);
+            b2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(i + 4)), v1, b2);
+            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(i)), v0, a3);
+            b3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(i + 4)), v1, b3);
+            i += 8;
+        }
+        if i + 4 <= n {
+            let v0 = _mm256_loadu_pd(vp.add(i));
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(i)), v0, a0);
+            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(i)), v0, a1);
+            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(i)), v0, a2);
+            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(i)), v0, a3);
+            i += 4;
+        }
+        macro_rules! hsum {
+            ($a:expr, $b:expr) => {{
+                let s = _mm256_add_pd($a, $b);
+                let s2 = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd::<1>(s));
+                _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2))
+            }};
+        }
+        [hsum!(a0, b0), hsum!(a1, b1), hsum!(a2, b2), hsum!(a3, b3)]
+    };
+    while i < n {
         let vi = v[i];
-        a0 += c0[i] * vi;
-        a1 += c1[i] * vi;
-        a2 += c2[i] * vi;
-        a3 += c3[i] * vi;
+        out[0] += c0[i] * vi;
+        out[1] += c1[i] * vi;
+        out[2] += c2[i] * vi;
+        out[3] += c3[i] * vi;
+        i += 1;
     }
-    [a0 + b0, a1 + b1, a2 + b2, a3 + b3]
+    out
 }
 
 #[inline]
 fn axpy4(v: &[f64], c0: &mut [f64], c1: &mut [f64], c2: &mut [f64], c3: &mut [f64], k: [f64; 4]) {
     let n = v.len();
     let (c0, c1, c2, c3) = (&mut c0[..n], &mut c1[..n], &mut c2[..n], &mut c3[..n]);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA support were verified at runtime above.
+        unsafe { axpy4_avx2_fma(v, c0, c1, c2, c3, k) };
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+        let [k0, k1, k2, k3] = k;
+        let (vp, p0, p1, p2, p3) = (
+            v.as_ptr(),
+            c0.as_mut_ptr(),
+            c1.as_mut_ptr(),
+            c2.as_mut_ptr(),
+            c3.as_mut_ptr(),
+        );
+        let mut i = 0;
+        unsafe {
+            let vk0 = vdupq_n_f64(k0);
+            let vk1 = vdupq_n_f64(k1);
+            let vk2 = vdupq_n_f64(k2);
+            let vk3 = vdupq_n_f64(k3);
+            while i + 4 <= n {
+                let v0 = vld1q_f64(vp.add(i));
+                let v1 = vld1q_f64(vp.add(i + 2));
+                vst1q_f64(p0.add(i), vfmaq_f64(vld1q_f64(p0.add(i)), v0, vk0));
+                vst1q_f64(p0.add(i + 2), vfmaq_f64(vld1q_f64(p0.add(i + 2)), v1, vk0));
+                vst1q_f64(p1.add(i), vfmaq_f64(vld1q_f64(p1.add(i)), v0, vk1));
+                vst1q_f64(p1.add(i + 2), vfmaq_f64(vld1q_f64(p1.add(i + 2)), v1, vk1));
+                vst1q_f64(p2.add(i), vfmaq_f64(vld1q_f64(p2.add(i)), v0, vk2));
+                vst1q_f64(p2.add(i + 2), vfmaq_f64(vld1q_f64(p2.add(i + 2)), v1, vk2));
+                vst1q_f64(p3.add(i), vfmaq_f64(vld1q_f64(p3.add(i)), v0, vk3));
+                vst1q_f64(p3.add(i + 2), vfmaq_f64(vld1q_f64(p3.add(i + 2)), v1, vk3));
+                i += 4;
+            }
+            if i + 2 <= n {
+                let v0 = vld1q_f64(vp.add(i));
+                vst1q_f64(p0.add(i), vfmaq_f64(vld1q_f64(p0.add(i)), v0, vk0));
+                vst1q_f64(p1.add(i), vfmaq_f64(vld1q_f64(p1.add(i)), v0, vk1));
+                vst1q_f64(p2.add(i), vfmaq_f64(vld1q_f64(p2.add(i)), v0, vk2));
+                vst1q_f64(p3.add(i), vfmaq_f64(vld1q_f64(p3.add(i)), v0, vk3));
+                i += 2;
+            }
+        }
+        if i < n {
+            let vi = v[i];
+            c0[i] += k0 * vi;
+            c1[i] += k1 * vi;
+            c2[i] += k2 * vi;
+            c3[i] += k3 * vi;
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let [k0, k1, k2, k3] = k;
+        for i in 0..n {
+            let vi = v[i];
+            c0[i] += k0 * vi;
+            c1[i] += k1 * vi;
+            c2[i] += k2 * vi;
+            c3[i] += k3 * vi;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn axpy4_avx2_fma(
+    v: &[f64],
+    c0: &mut [f64],
+    c1: &mut [f64],
+    c2: &mut [f64],
+    c3: &mut [f64],
+    k: [f64; 4],
+) {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    let n = v.len();
     let [k0, k1, k2, k3] = k;
-    for i in 0..n {
+    let (vp, p0, p1, p2, p3) = (
+        v.as_ptr(),
+        c0.as_mut_ptr(),
+        c1.as_mut_ptr(),
+        c2.as_mut_ptr(),
+        c3.as_mut_ptr(),
+    );
+    let mut i = 0;
+    unsafe {
+        let vk0 = _mm256_set1_pd(k0);
+        let vk1 = _mm256_set1_pd(k1);
+        let vk2 = _mm256_set1_pd(k2);
+        let vk3 = _mm256_set1_pd(k3);
+        while i + 8 <= n {
+            let v0 = _mm256_loadu_pd(vp.add(i));
+            let v1 = _mm256_loadu_pd(vp.add(i + 4));
+            _mm256_storeu_pd(
+                p0.add(i),
+                _mm256_fmadd_pd(vk0, v0, _mm256_loadu_pd(p0.add(i))),
+            );
+            _mm256_storeu_pd(
+                p0.add(i + 4),
+                _mm256_fmadd_pd(vk0, v1, _mm256_loadu_pd(p0.add(i + 4))),
+            );
+            _mm256_storeu_pd(
+                p1.add(i),
+                _mm256_fmadd_pd(vk1, v0, _mm256_loadu_pd(p1.add(i))),
+            );
+            _mm256_storeu_pd(
+                p1.add(i + 4),
+                _mm256_fmadd_pd(vk1, v1, _mm256_loadu_pd(p1.add(i + 4))),
+            );
+            _mm256_storeu_pd(
+                p2.add(i),
+                _mm256_fmadd_pd(vk2, v0, _mm256_loadu_pd(p2.add(i))),
+            );
+            _mm256_storeu_pd(
+                p2.add(i + 4),
+                _mm256_fmadd_pd(vk2, v1, _mm256_loadu_pd(p2.add(i + 4))),
+            );
+            _mm256_storeu_pd(
+                p3.add(i),
+                _mm256_fmadd_pd(vk3, v0, _mm256_loadu_pd(p3.add(i))),
+            );
+            _mm256_storeu_pd(
+                p3.add(i + 4),
+                _mm256_fmadd_pd(vk3, v1, _mm256_loadu_pd(p3.add(i + 4))),
+            );
+            i += 8;
+        }
+        if i + 4 <= n {
+            let v0 = _mm256_loadu_pd(vp.add(i));
+            _mm256_storeu_pd(
+                p0.add(i),
+                _mm256_fmadd_pd(vk0, v0, _mm256_loadu_pd(p0.add(i))),
+            );
+            _mm256_storeu_pd(
+                p1.add(i),
+                _mm256_fmadd_pd(vk1, v0, _mm256_loadu_pd(p1.add(i))),
+            );
+            _mm256_storeu_pd(
+                p2.add(i),
+                _mm256_fmadd_pd(vk2, v0, _mm256_loadu_pd(p2.add(i))),
+            );
+            _mm256_storeu_pd(
+                p3.add(i),
+                _mm256_fmadd_pd(vk3, v0, _mm256_loadu_pd(p3.add(i))),
+            );
+            i += 4;
+        }
+    }
+    while i < n {
         let vi = v[i];
         c0[i] += k0 * vi;
         c1[i] += k1 * vi;
         c2[i] += k2 * vi;
         c3[i] += k3 * vi;
+        i += 1;
     }
 }
 
@@ -1155,5 +1595,60 @@ mod tests {
             (DMatrix::zeros(3, 3), DVector::zeros(3))
         );
         assert_eq!(reduced.max_a_t_b_scaled(1.0), Some(0.0));
+    }
+
+    #[test]
+    fn simd_dot_and_axpy_kernels_match_scalar_across_lengths() {
+        for n in 0..=35 {
+            let v: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+            let orig: [Vec<f64>; 4] = std::array::from_fn(|col| {
+                (0..n)
+                    .map(|i| ((i + col * 13) as f64 * 0.53).cos())
+                    .collect()
+            });
+            let expected_dots: [f64; 4] =
+                std::array::from_fn(|col| v.iter().zip(&orig[col]).map(|(x, y)| x * y).sum());
+            let got_dot = dot(&v, &orig[0]);
+            assert!(
+                (got_dot - expected_dots[0]).abs() < 1e-12,
+                "dot mismatch at n={n}: got={got_dot} expected={}",
+                expected_dots[0]
+            );
+            let got_dot4 = dot4(&v, &orig[0], &orig[1], &orig[2], &orig[3]);
+            for col in 0..4 {
+                assert!(
+                    (got_dot4[col] - expected_dots[col]).abs() < 1e-12,
+                    "dot4[{col}] mismatch at n={n}: got={} expected={}",
+                    got_dot4[col],
+                    expected_dots[col]
+                );
+            }
+
+            let scales = [-1.25, 0.75, -0.5, 2.125];
+            let mut single = orig[0].clone();
+            axpy(&mut single, &v, scales[0]);
+            for i in 0..n {
+                let expected = orig[0][i] + scales[0] * v[i];
+                assert!(
+                    (single[i] - expected).abs() < 1e-13,
+                    "axpy mismatch at n={n}, i={i}"
+                );
+            }
+
+            let mut c0 = orig[0].clone();
+            let mut c1 = orig[1].clone();
+            let mut c2 = orig[2].clone();
+            let mut c3 = orig[3].clone();
+            axpy4(&v, &mut c0, &mut c1, &mut c2, &mut c3, scales);
+            for (col, actual) in [&c0, &c1, &c2, &c3].into_iter().enumerate() {
+                for i in 0..n {
+                    let expected = orig[col][i] + scales[col] * v[i];
+                    assert!(
+                        (actual[i] - expected).abs() < 1e-13,
+                        "axpy4[{col}] mismatch at n={n}, i={i}"
+                    );
+                }
+            }
+        }
     }
 }

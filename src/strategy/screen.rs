@@ -79,20 +79,20 @@ impl<'a> Screen<'a> {
     }
 
     #[inline]
-    fn acceleration_with(
-        &self,
-        position: Vec2,
-        cursor: &mut Option<ResidualCursor<'_>>,
-    ) -> Option<Vec2> {
-        let px = position.x;
-        let py = position.y;
+    fn planet_acceleration(&self, px: f64, py: f64) -> (f64, f64) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified at runtime above.
+            return unsafe { self.planet_acceleration_avx2(px, py) };
+        }
+
         let len = self.xs.len();
         let mut base = 0;
 
         #[cfg(target_arch = "aarch64")]
         let (mut ax, mut ay) = {
             use std::arch::aarch64::{
-                vaddq_f64, vdivq_f64, vdupq_n_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64,
+                vaddq_f64, vdivq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64,
                 vsqrtq_f64, vsubq_f64,
             };
             let vpx = unsafe { vdupq_n_f64(px) };
@@ -110,17 +110,31 @@ impl<'a> Screen<'a> {
                     let ms0 = vld1q_f64(self.masses.as_ptr().add(base));
                     let ms1 = vld1q_f64(self.masses.as_ptr().add(base + 2));
 
-                    let r2_0 = vaddq_f64(vmulq_f64(dx0, dx0), vmulq_f64(dy0, dy0));
-                    let r2_1 = vaddq_f64(vmulq_f64(dx1, dx1), vmulq_f64(dy1, dy1));
+                    let r2_0 = vfmaq_f64(vmulq_f64(dx0, dx0), dy0, dy0);
+                    let r2_1 = vfmaq_f64(vmulq_f64(dx1, dx1), dy1, dy1);
                     let inv_r3_0 = vdivq_f64(ms0, vmulq_f64(r2_0, vsqrtq_f64(r2_0)));
                     let inv_r3_1 = vdivq_f64(ms1, vmulq_f64(r2_1, vsqrtq_f64(r2_1)));
 
-                    vax0 = vaddq_f64(vax0, vmulq_f64(dx0, inv_r3_0));
-                    vax1 = vaddq_f64(vax1, vmulq_f64(dx1, inv_r3_1));
-                    vay0 = vaddq_f64(vay0, vmulq_f64(dy0, inv_r3_0));
-                    vay1 = vaddq_f64(vay1, vmulq_f64(dy1, inv_r3_1));
+                    vax0 = vfmaq_f64(vax0, dx0, inv_r3_0);
+                    vax1 = vfmaq_f64(vax1, dx1, inv_r3_1);
+                    vay0 = vfmaq_f64(vay0, dy0, inv_r3_0);
+                    vay1 = vfmaq_f64(vay1, dy1, inv_r3_1);
                 }
                 base += 4;
+            }
+            if base + 2 <= len {
+                unsafe {
+                    let dx0 = vsubq_f64(vld1q_f64(self.xs.as_ptr().add(base)), vpx);
+                    let dy0 = vsubq_f64(vld1q_f64(self.ys.as_ptr().add(base)), vpy);
+                    let ms0 = vld1q_f64(self.masses.as_ptr().add(base));
+
+                    let r2_0 = vfmaq_f64(vmulq_f64(dx0, dx0), dy0, dy0);
+                    let inv_r3_0 = vdivq_f64(ms0, vmulq_f64(r2_0, vsqrtq_f64(r2_0)));
+
+                    vax0 = vfmaq_f64(vax0, dx0, inv_r3_0);
+                    vay0 = vfmaq_f64(vay0, dy0, inv_r3_0);
+                }
+                base += 2;
             }
             unsafe {
                 let vax = vaddq_f64(vax0, vax1);
@@ -162,7 +176,64 @@ impl<'a> Screen<'a> {
             ay += dy * inv_r3;
             base += 1;
         }
+        (ax, ay)
+    }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn planet_acceleration_avx2(&self, px: f64, py: f64) -> (f64, f64) {
+        use std::arch::x86_64::{
+            _mm_add_pd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd, _mm256_castpd256_pd128,
+            _mm256_div_pd, _mm256_extractf128_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
+            _mm256_setzero_pd, _mm256_sqrt_pd, _mm256_sub_pd,
+        };
+        let len = self.xs.len();
+        let mut base = 0;
+
+        let (mut ax, mut ay) = unsafe {
+            let vpx = _mm256_set1_pd(px);
+            let vpy = _mm256_set1_pd(py);
+            let mut vax = _mm256_setzero_pd();
+            let mut vay = _mm256_setzero_pd();
+            while base + 4 <= len {
+                let dx = _mm256_sub_pd(_mm256_loadu_pd(self.xs.as_ptr().add(base)), vpx);
+                let dy = _mm256_sub_pd(_mm256_loadu_pd(self.ys.as_ptr().add(base)), vpy);
+                let ms = _mm256_loadu_pd(self.masses.as_ptr().add(base));
+
+                let r2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+                let inv_r3 = _mm256_div_pd(ms, _mm256_mul_pd(r2, _mm256_sqrt_pd(r2)));
+
+                vax = _mm256_add_pd(vax, _mm256_mul_pd(dx, inv_r3));
+                vay = _mm256_add_pd(vay, _mm256_mul_pd(dy, inv_r3));
+                base += 4;
+            }
+            let ax2 = _mm_add_pd(_mm256_castpd256_pd128(vax), _mm256_extractf128_pd::<1>(vax));
+            let ay2 = _mm_add_pd(_mm256_castpd256_pd128(vay), _mm256_extractf128_pd::<1>(vay));
+            (
+                _mm_cvtsd_f64(ax2) + _mm_cvtsd_f64(_mm_unpackhi_pd(ax2, ax2)),
+                _mm_cvtsd_f64(ay2) + _mm_cvtsd_f64(_mm_unpackhi_pd(ay2, ay2)),
+            )
+        };
+
+        while base < len {
+            let dx = self.xs[base] - px;
+            let dy = self.ys[base] - py;
+            let r2 = dx * dx + dy * dy;
+            let inv_r3 = self.masses[base] / (r2 * r2.sqrt());
+            ax += dx * inv_r3;
+            ay += dy * inv_r3;
+            base += 1;
+        }
+        (ax, ay)
+    }
+
+    #[inline]
+    fn acceleration_with(
+        &self,
+        position: Vec2,
+        cursor: &mut Option<ResidualCursor<'_>>,
+    ) -> Option<Vec2> {
+        let (mut ax, mut ay) = self.planet_acceleration(position.x, position.y);
         if !ax.is_finite() || !ay.is_finite() {
             return None;
         }
@@ -330,5 +401,126 @@ impl<'a> Screen<'a> {
             velocity = next_velocity;
         }
         passage
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Planet;
+
+    fn sample_map(n: usize) -> PlanetMap {
+        PlanetMap {
+            planets: (0..n)
+                .map(|i| Planet {
+                    x: 120.0 + (i % 6) as f64 * 260.0,
+                    y: 140.0 + (i / 6) as f64 * 220.0,
+                    radius: 25.0 + (i % 5) as f64 * 5.0,
+                    mass: 1500.0 + i as f64 * 310.0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn planet_acceleration_matches_scalar_reference() {
+        for n in [0, 1, 3, 4, 7, 8, 11, 24, 27] {
+            let map = sample_map(n);
+            let targets = [(Vec2::new(1400.0, 600.0), 0.0)];
+            let screen = Screen::new(
+                Vec2::new(80.0, 80.0),
+                &targets,
+                &map,
+                None,
+                WorldParameters::default(),
+                4.0,
+                180,
+                None,
+                1.0,
+                0.0,
+            );
+            for k in 0..32 {
+                let p = Vec2::new(60.0 + k as f64 * 51.0, 90.0 + ((k * 73) % 850) as f64);
+                let (ax, ay) = screen.planet_acceleration(p.x, p.y);
+                let (mut ex, mut ey) = (0.0_f64, 0.0_f64);
+                for planet in &map.planets {
+                    let dx = planet.x - p.x;
+                    let dy = planet.y - p.y;
+                    let r2 = dx * dx + dy * dy;
+                    let inv_r3 = planet.mass / (r2 * r2.sqrt());
+                    ex += dx * inv_r3;
+                    ey += dy * inv_r3;
+                }
+                let scale = ex.abs().max(ey.abs()).max(1e-6);
+                assert!(
+                    (ax - ex).abs() <= 1e-12 * scale && (ay - ey).abs() <= 1e-12 * scale,
+                    "n={n} p={p:?} got=({ax},{ay}) expected=({ex},{ey})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_screen_24_planets() {
+        let map = sample_map(24);
+        let targets = [
+            (Vec2::new(1400.0, 600.0), 0.0),
+            (Vec2::new(900.0, 800.0), 0.0),
+        ];
+        let screen = Screen::new(
+            Vec2::new(80.0, 80.0),
+            &targets,
+            &map,
+            None,
+            WorldParameters::default(),
+            4.0,
+            180,
+            None,
+            1.0,
+            0.0,
+        );
+        let controls: Vec<(i32, i32)> = (0..36)
+            .flat_map(|a| [6, 10, 14, 18, 22].into_iter().map(move |v| (v, a * 10)))
+            .collect();
+
+        // Microbench planet_acceleration
+        let positions: Vec<Vec2> = (0..1024)
+            .map(|k| Vec2::new(50.0 + (k as f64) * 1.7, 50.0 + ((k * 37) % 900) as f64))
+            .collect();
+        let iters = 4000;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0.0_f64;
+        for _ in 0..iters {
+            for &p in &positions {
+                let (ax, ay) = screen.planet_acceleration(p.x, p.y);
+                sink += ax + ay;
+            }
+        }
+        let dt_acc = t0.elapsed();
+        println!(
+            "planet_acceleration: {:.2} ns/call (sink={sink:.6})",
+            dt_acc.as_nanos() as f64 / (iters * positions.len()) as f64
+        );
+
+        // Full Screen::passage over 180 controls x 20 rounds
+        let rounds = 20;
+        let t1 = std::time::Instant::now();
+        let mut qsink = 0.0_f64;
+        for _ in 0..rounds {
+            for &ctrl in &controls {
+                let p = screen.passage(ctrl, || true);
+                if p.miss.is_finite() {
+                    qsink += p.miss;
+                }
+            }
+        }
+        let dt_pass = t1.elapsed();
+        println!(
+            "Screen::passage ({} controls): {:.2} us/control ({:.2} ms/sweep, sink={qsink:.3})",
+            controls.len(),
+            dt_pass.as_nanos() as f64 / (rounds * controls.len()) as f64 / 1000.0,
+            dt_pass.as_secs_f64() * 1000.0 / rounds as f64,
+        );
     }
 }

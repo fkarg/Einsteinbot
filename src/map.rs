@@ -51,13 +51,13 @@ pub(crate) const SOA_MIN_PLANETS: usize = 8;
 const SOA_MAX_PLANETS: usize = 64;
 
 /// Stack-resident 4-wide SoA copy of a `PlanetMap` for bit-exact gravity integration.
-#[repr(align(32))]
+#[repr(C, align(32))]
 pub(crate) struct GravitySoa {
-    len: usize,
     xs: [f64; SOA_MAX_PLANETS],
     ys: [f64; SOA_MAX_PLANETS],
     masses: [f64; SOA_MAX_PLANETS],
     radii_sq: [f64; SOA_MAX_PLANETS],
+    len: usize,
 }
 
 impl GravitySoa {
@@ -77,11 +77,11 @@ impl GravitySoa {
             radii_sq[i] = planet.radius * planet.radius;
         }
         Some(Self {
-            len,
             xs,
             ys,
             masses,
             radii_sq,
+            len,
         })
     }
 
@@ -90,6 +90,12 @@ impl GravitySoa {
         &self,
         position: Vec2,
     ) -> Result<(Vec2, Option<usize>), SingularFieldError> {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified at runtime above.
+            return unsafe { self.acceleration_sample_avx2::<CHECK_COLLISION>(position) };
+        }
+
         let mut rx = 0.0_f64;
         let mut ry = 0.0_f64;
         let mut collision = None;
@@ -159,6 +165,33 @@ impl GravitySoa {
                 }
                 base += 4;
             }
+            if base + 2 <= len {
+                unsafe {
+                    let xs0 = vld1q_f64(self.xs.as_ptr().add(base));
+                    let ys0 = vld1q_f64(self.ys.as_ptr().add(base));
+                    let ms0 = vld1q_f64(self.masses.as_ptr().add(base));
+
+                    let dx0 = vsubq_f64(xs0, vpx);
+                    let dy0 = vsubq_f64(ys0, vpy);
+                    let d2_0 = vaddq_f64(vmulq_f64(dx0, dx0), vmulq_f64(dy0, dy0));
+                    let d0 = vsqrtq_f64(d2_0);
+
+                    any_sing = vorrq_u64(any_sing, vceqzq_f64(d0));
+
+                    if CHECK_COLLISION {
+                        let rs0 = vld1q_f64(self.radii_sq.as_ptr().add(base));
+                        any_hit = vorrq_u64(any_hit, vcleq_f64(d2_0, rs0));
+                    }
+
+                    let mag0 = vdivq_f64(ms0, vmulq_f64(d0, d0));
+                    let ax0 = vmulq_f64(vdivq_f64(dx0, d0), mag0);
+                    let ay0 = vmulq_f64(vdivq_f64(dy0, d0), mag0);
+
+                    rx = (rx + vgetq_lane_f64::<0>(ax0)) + vgetq_lane_f64::<1>(ax0);
+                    ry = (ry + vgetq_lane_f64::<0>(ay0)) + vgetq_lane_f64::<1>(ay0);
+                }
+                base += 2;
+            }
             if unsafe { vmaxvq_u32(vreinterpretq_u32_u64(any_sing)) } != 0 {
                 for i in 0..base {
                     let dx = self.xs[i] - px;
@@ -221,6 +254,112 @@ impl GravitySoa {
                 }
             }
             base += 4;
+        }
+
+        while base < len {
+            let dx = self.xs[base] - px;
+            let dy = self.ys[base] - py;
+            let d2 = dx * dx + dy * dy;
+            let d = d2.sqrt();
+            if d == 0.0 {
+                return Err(SingularFieldError { planet_index: base });
+            }
+            let mag = self.masses[base] / (d * d);
+            rx += (dx / d) * mag;
+            ry += (dy / d) * mag;
+            if CHECK_COLLISION && collision.is_none() && d2 <= self.radii_sq[base] {
+                collision = Some(base);
+            }
+            base += 1;
+        }
+
+        Ok((Vec2::new(rx, ry), collision))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn acceleration_sample_avx2<const CHECK_COLLISION: bool>(
+        &self,
+        position: Vec2,
+    ) -> Result<(Vec2, Option<usize>), SingularFieldError> {
+        use std::arch::x86_64::{
+            _CMP_EQ_OQ, _CMP_LE_OQ, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd,
+            _mm256_castpd256_pd128, _mm256_cmp_pd, _mm256_div_pd, _mm256_extractf128_pd,
+            _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd, _mm256_set1_pd,
+            _mm256_setzero_pd, _mm256_sqrt_pd, _mm256_sub_pd,
+        };
+        let mut rx = 0.0_f64;
+        let mut ry = 0.0_f64;
+        let mut collision = None;
+        let px = position.x;
+        let py = position.y;
+        let len = self.len;
+        let mut base = 0;
+
+        let (sing_mask, hit_mask) = unsafe {
+            let vpx = _mm256_set1_pd(px);
+            let vpy = _mm256_set1_pd(py);
+            let zero = _mm256_setzero_pd();
+            let mut any_sing = zero;
+            let mut any_hit = zero;
+            while base + 4 <= len {
+                let xs = _mm256_loadu_pd(self.xs.as_ptr().add(base));
+                let ys = _mm256_loadu_pd(self.ys.as_ptr().add(base));
+                let ms = _mm256_loadu_pd(self.masses.as_ptr().add(base));
+
+                let dx = _mm256_sub_pd(xs, vpx);
+                let dy = _mm256_sub_pd(ys, vpy);
+
+                // Exact IEEE-754 arithmetic without FMA contraction:
+                // d2 = dx*dx + dy*dy, d = sqrt(d2), mag = mass / (d*d), a = (dx/d) * mag.
+                let d2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+                let d = _mm256_sqrt_pd(d2);
+
+                any_sing = _mm256_or_pd(any_sing, _mm256_cmp_pd::<_CMP_EQ_OQ>(d, zero));
+
+                if CHECK_COLLISION {
+                    let rs = _mm256_loadu_pd(self.radii_sq.as_ptr().add(base));
+                    any_hit = _mm256_or_pd(any_hit, _mm256_cmp_pd::<_CMP_LE_OQ>(d2, rs));
+                }
+
+                let mag = _mm256_div_pd(ms, _mm256_mul_pd(d, d));
+                let ax = _mm256_mul_pd(_mm256_div_pd(dx, d), mag);
+                let ay = _mm256_mul_pd(_mm256_div_pd(dy, d), mag);
+
+                let ax_lo = _mm256_castpd256_pd128(ax);
+                let ax_hi = _mm256_extractf128_pd::<1>(ax);
+                let ay_lo = _mm256_castpd256_pd128(ay);
+                let ay_hi = _mm256_extractf128_pd::<1>(ay);
+
+                rx = (((rx + _mm_cvtsd_f64(ax_lo)) + _mm_cvtsd_f64(_mm_unpackhi_pd(ax_lo, ax_lo)))
+                    + _mm_cvtsd_f64(ax_hi))
+                    + _mm_cvtsd_f64(_mm_unpackhi_pd(ax_hi, ax_hi));
+                ry = (((ry + _mm_cvtsd_f64(ay_lo)) + _mm_cvtsd_f64(_mm_unpackhi_pd(ay_lo, ay_lo)))
+                    + _mm_cvtsd_f64(ay_hi))
+                    + _mm_cvtsd_f64(_mm_unpackhi_pd(ay_hi, ay_hi));
+                base += 4;
+            }
+            (_mm256_movemask_pd(any_sing), _mm256_movemask_pd(any_hit))
+        };
+
+        if sing_mask != 0 {
+            for i in 0..base {
+                let dx = self.xs[i] - px;
+                let dy = self.ys[i] - py;
+                if (dx * dx + dy * dy).sqrt() == 0.0 {
+                    return Err(SingularFieldError { planet_index: i });
+                }
+            }
+        }
+        if CHECK_COLLISION && hit_mask != 0 {
+            for i in 0..base {
+                let dx = self.xs[i] - px;
+                let dy = self.ys[i] - py;
+                if dx * dx + dy * dy <= self.radii_sq[i] {
+                    collision = Some(i);
+                    break;
+                }
+            }
         }
 
         while base < len {
