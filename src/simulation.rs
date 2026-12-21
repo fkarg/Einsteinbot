@@ -69,10 +69,15 @@ pub struct PredictedTrajectory {
 /// Exact substep positions through the first planet or world exit, or through the first hit
 /// on the players given to `integrate`. The flight cache passes no players, so respawns need no
 /// new integration; prepared routes stop at their victim and are re-tested on later rosters.
+#[derive(PartialEq)]
 pub(crate) struct ProjectilePath {
     positions: Vec<Vec2>,
+    /// Per-tick `[min_x, max_x, min_y, max_y]` bounding box of `positions` chunks of `substeps_per_tick`.
+    tick_bounds: Vec<[f64; 4]>,
     substeps_per_tick: usize,
     terminated: bool,
+    /// First player hit encountered during `integrate` when `stop_at` was non-empty.
+    initial_hit: Option<(u32, usize)>,
 }
 
 #[cfg(test)]
@@ -203,6 +208,98 @@ fn exact_shot<const PAIRED: bool>(
     )
 }
 
+/// Fast 1-division SoA planet field for offline wave ray tracing.
+pub(crate) struct FastPlanetField {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    mass: Vec<f64>,
+    radius_sq: Vec<f64>,
+}
+
+impl FastPlanetField {
+    pub(crate) fn new(map: &PlanetMap) -> Self {
+        let n = map.planets.len();
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut mass = Vec::with_capacity(n);
+        let mut radius_sq = Vec::with_capacity(n);
+        for p in &map.planets {
+            x.push(p.x);
+            y.push(p.y);
+            mass.push(p.mass);
+            radius_sq.push(p.radius * p.radius);
+        }
+        Self {
+            x,
+            y,
+            mass,
+            radius_sq,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample<const CHECK_COLLISION: bool>(
+        &self,
+        correction: Option<&ResidualCorrection>,
+        position: Vec2,
+    ) -> Result<(Vec2, Option<usize>), String> {
+        let n = self.x.len();
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        let mut collision = None;
+        let mut i = 0;
+        while i + 1 < n {
+            let dx0 = self.x[i] - position.x;
+            let dy0 = self.y[i] - position.y;
+            let r2_0 = dx0 * dx0 + dy0 * dy0;
+            let dx1 = self.x[i + 1] - position.x;
+            let dy1 = self.y[i + 1] - position.y;
+            let r2_1 = dx1 * dx1 + dy1 * dy1;
+            let r0 = r2_0.sqrt();
+            let r1 = r2_1.sqrt();
+            if r0 == 0.0 {
+                return Err(format!("field is singular at planet {} center", i));
+            }
+            if r1 == 0.0 {
+                return Err(format!("field is singular at planet {} center", i + 1));
+            }
+            let inv_r3_0 = self.mass[i] / (r2_0 * r0);
+            let inv_r3_1 = self.mass[i + 1] / (r2_1 * r1);
+            ax += dx0 * inv_r3_0 + dx1 * inv_r3_1;
+            ay += dy0 * inv_r3_0 + dy1 * inv_r3_1;
+            if CHECK_COLLISION && collision.is_none() {
+                if r2_0 <= self.radius_sq[i] {
+                    collision = Some(i);
+                } else if r2_1 <= self.radius_sq[i + 1] {
+                    collision = Some(i + 1);
+                }
+            }
+            i += 2;
+        }
+        if i < n {
+            let dx = self.x[i] - position.x;
+            let dy = self.y[i] - position.y;
+            let r2 = dx * dx + dy * dy;
+            let r = r2.sqrt();
+            if r == 0.0 {
+                return Err(format!("field is singular at planet {} center", i));
+            }
+            let inv_r3 = self.mass[i] / (r2 * r);
+            ax += dx * inv_r3;
+            ay += dy * inv_r3;
+            if CHECK_COLLISION && collision.is_none() && r2 <= self.radius_sq[i] {
+                collision = Some(i);
+            }
+        }
+        if let Some(correction) = correction {
+            let residual = correction.at(position);
+            ax += residual.x;
+            ay += residual.y;
+        }
+        Ok((Vec2::new(ax, ay), collision))
+    }
+}
+
 /// Offline proposal simulation. An approximation may supply the planet gravity only
 /// where the lookup guarantees the point is outside every planet disk. Returning
 /// `None` uses the ordinary gravity and collision calculation. Residual correction
@@ -215,6 +312,7 @@ pub fn simulate_wave_ray(
     max_samples: usize,
     mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
 ) -> Result<PredictedTrajectory, String> {
+    let fast = FastPlanetField::new(map);
     simulate_with_field(
         shot,
         world,
@@ -230,12 +328,219 @@ pub fn simulate_wave_ray(
                 }
                 Ok((gravity, None))
             } else if check_collision {
-                field::<true, false>(map, correction, position)
+                fast.sample::<true>(correction, position)
             } else {
-                field::<false, false>(map, correction, position)
+                fast.sample::<false>(correction, position)
             }
         },
     )
+}
+
+/// Batch wave ray simulation reusing a pre-built SoA field, cached launch acceleration,
+/// and caller-owned scratch point buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_wave_ray_batch(
+    fast: &FastPlanetField,
+    correction: Option<&ResidualCorrection>,
+    origin: Vec2,
+    origin_point: Point,
+    origin_acceleration: Vec2,
+    velocity_mag: f64,
+    angle_degrees: f64,
+    world: WorldParameters,
+    max_samples: usize,
+    scratch: &mut Vec<Point>,
+    mut approximate: impl FnMut(Vec2) -> Option<Vec2>,
+) -> Result<Termination, String> {
+    if world.substeps_per_tick == 0 {
+        return Err("substeps per tick must be nonzero".to_owned());
+    }
+    let angle = angle_degrees.to_radians();
+    let mut position = origin;
+    let mut velocity = Vec2::new(velocity_mag * angle.cos(), -velocity_mag * angle.sin());
+    let mut acceleration = origin_acceleration;
+    scratch.clear();
+    scratch.push(origin_point);
+    let max_samples = max_samples.max(1);
+    let dt = 1.0 / world.substeps_per_tick as f64;
+    let half_dt = 0.5 * dt;
+    let half_dt2 = 0.5 * dt * dt;
+
+    while scratch.len() < max_samples {
+        for _ in 0..world.substeps_per_tick {
+            let next_position = Vec2::new(
+                position.x + velocity.x * dt + acceleration.x * half_dt2,
+                position.y + velocity.y * dt + acceleration.y * half_dt2,
+            );
+            let (next_acceleration, collision) =
+                if let Some(mut gravity) = approximate(next_position) {
+                    if let Some(correction) = correction {
+                        let residual = correction.at(next_position);
+                        gravity.x += residual.x;
+                        gravity.y += residual.y;
+                    }
+                    (gravity, None)
+                } else {
+                    fast.sample::<true>(correction, next_position)?
+                };
+            velocity.x += (acceleration.x + next_acceleration.x) * half_dt;
+            velocity.y += (acceleration.y + next_acceleration.y) * half_dt;
+            position = next_position;
+            acceleration = next_acceleration;
+
+            if let Some(planet_index) = collision {
+                scratch.push(to_point(position));
+                return Ok(Termination::PlanetCollision(planet_index));
+            }
+            if outside_world(position, world) {
+                scratch.push(to_point(position));
+                return Ok(Termination::BattlefieldMargin);
+            }
+        }
+        scratch.push(to_point(position));
+    }
+    Ok(Termination::SampleLimit)
+}
+
+/// Zero-allocation, single-pass exact simulation for in-flight kill forecasting.
+/// Matches `predict_kills_with_paths`'s 3-attempt past-hit ignoring semantics exactly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_first_future_hit(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    source: u32,
+    launch: &Point,
+    velocity_mag: f64,
+    angle_degrees: f64,
+    world: WorldParameters,
+    max_samples: usize,
+    players: &[(u32, Vec2)],
+    player_radius: f64,
+    begun_ms: i64,
+    now_ms: i64,
+    ms_per_tick: f64,
+) -> Option<(u32, usize)> {
+    let single = || {
+        simulate_first_future_hit_impl::<false>(
+            map,
+            correction,
+            source,
+            launch,
+            velocity_mag,
+            angle_degrees,
+            world,
+            max_samples,
+            players,
+            player_radius,
+            begun_ms,
+            now_ms,
+            ms_per_tick,
+        )
+    };
+    if map.planets.len() < 12 {
+        return single();
+    }
+    gravity::select(single, || {
+        simulate_first_future_hit_impl::<true>(
+            map,
+            correction,
+            source,
+            launch,
+            velocity_mag,
+            angle_degrees,
+            world,
+            max_samples,
+            players,
+            player_radius,
+            begun_ms,
+            now_ms,
+            ms_per_tick,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_first_future_hit_impl<const PAIRED: bool>(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    source: u32,
+    launch: &Point,
+    velocity_mag: f64,
+    angle_degrees: f64,
+    world: WorldParameters,
+    max_samples: usize,
+    players: &[(u32, Vec2)],
+    player_radius: f64,
+    begun_ms: i64,
+    now_ms: i64,
+    ms_per_tick: f64,
+) -> Option<(u32, usize)> {
+    if world.substeps_per_tick == 0 || players.is_empty() {
+        return None;
+    }
+    // Without the shooter in `players`, `left_source` can never become true.
+    if !players.iter().any(|&(id, _)| id == source) {
+        return None;
+    }
+    let mut position = Vec2::new(f64::from(launch.x), f64::from(launch.y));
+    let angle = angle_degrees.to_radians();
+    let mut velocity = Vec2::new(velocity_mag * angle.cos(), -velocity_mag * angle.sin());
+    let (mut acceleration, _) = field::<false, false>(map, correction, position).ok()?;
+    let max_ticks = max_samples.saturating_sub(1);
+    let mut left_source = false;
+    let radius_sq = player_radius * player_radius;
+    let leave_radius_sq = (player_radius + 1.0) * (player_radius + 1.0);
+    let now_f = now_ms as f64;
+    let begun_f = begun_ms as f64;
+    let mut ignored = [0_u32; 2];
+    let mut ignored_count = 0_usize;
+
+    for tick in 1..=max_ticks {
+        let is_future = begun_f + tick as f64 * ms_per_tick > now_f;
+        for _ in 0..world.substeps_per_tick {
+            #[cfg(test)]
+            TARGETING_SUBSTEPS.with(|count| count.set(count.get() + 1));
+            let collision = step_with_field(
+                &mut position,
+                &mut velocity,
+                &mut acceleration,
+                world.substeps_per_tick,
+                |p| field::<true, PAIRED>(map, correction, p),
+            )
+            .ok()?;
+            if collision.is_some() {
+                return None;
+            }
+            for &(player_id, player_pos) in players {
+                if (ignored_count > 0 && player_id == ignored[0])
+                    || (ignored_count > 1 && player_id == ignored[1])
+                {
+                    continue;
+                }
+                let dx = position.x - player_pos.x;
+                let dy = position.y - player_pos.y;
+                let d2 = dx * dx + dy * dy;
+                if left_source && d2 <= radius_sq {
+                    if is_future {
+                        return Some((player_id, tick));
+                    }
+                    if player_id == source || ignored_count == 2 {
+                        return None;
+                    }
+                    ignored[ignored_count] = player_id;
+                    ignored_count += 1;
+                    continue;
+                }
+                if player_id == source && d2 > leave_radius_sq {
+                    left_source = true;
+                }
+            }
+            if outside_world(position, world) {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn simulate_with_field(
@@ -252,11 +557,12 @@ fn simulate_with_field(
 
     let (mut position, mut velocity) = launch_kinematics(shot)?;
     let (mut acceleration, _) = sample(position, false)?;
-    let mut points = vec![Point {
+    let max_samples = max_samples.max(1);
+    let mut points = Vec::with_capacity(max_samples.min(256));
+    points.push(Point {
         x: position.x as f32,
         y: position.y as f32,
-    }];
-    let max_samples = max_samples.max(1);
+    });
     let mut left_source = false;
 
     while points.len() < max_samples {
@@ -369,25 +675,71 @@ impl ProjectilePath {
         stop_at: &[(u32, Vec2)],
         player_radius: f64,
     ) -> Option<Self> {
+        let single = || {
+            Self::integrate_impl::<false>(
+                map,
+                correction,
+                shot,
+                world,
+                samples,
+                stop_at,
+                player_radius,
+            )
+        };
+        if map.planets.len() < 12 {
+            return single();
+        }
+        gravity::select(single, || {
+            Self::integrate_impl::<true>(
+                map,
+                correction,
+                shot,
+                world,
+                samples,
+                stop_at,
+                player_radius,
+            )
+        })
+    }
+
+    fn integrate_impl<const PAIRED: bool>(
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        shot: &ShotObservation,
+        world: WorldParameters,
+        samples: usize,
+        stop_at: &[(u32, Vec2)],
+        player_radius: f64,
+    ) -> Option<Self> {
         if world.substeps_per_tick == 0 {
             return None;
         }
         let (mut position, mut velocity, mut acceleration) =
             launch_state(map, correction, shot).ok()?;
+        let substeps_per_tick = world.substeps_per_tick;
+        let max_ticks = samples.saturating_sub(1);
+        let max_substeps = max_ticks * substeps_per_tick;
         let mut path = Self {
-            positions: Vec::new(),
-            substeps_per_tick: world.substeps_per_tick,
+            positions: Vec::with_capacity(max_substeps.min(256 * 25)),
+            tick_bounds: Vec::with_capacity(max_ticks.min(256)),
+            substeps_per_tick,
             terminated: false,
+            initial_hit: None,
         };
         let mut left_source = false;
-        for _ in 0..path.substeps(samples) {
-            let planet = integrate_substep::<true>(
-                map,
-                correction,
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut sub_in_tick = 0_usize;
+
+        for substep in 0..max_substeps {
+            let planet = step_with_field(
                 &mut position,
                 &mut velocity,
                 &mut acceleration,
-                world.substeps_per_tick,
+                substeps_per_tick,
+                |p| field::<true, PAIRED>(map, correction, p),
             )
             .ok()?;
             if planet.is_some() {
@@ -396,6 +748,19 @@ impl ProjectilePath {
                 break;
             }
             path.positions.push(position);
+            min_x = min_x.min(position.x);
+            max_x = max_x.max(position.x);
+            min_y = min_y.min(position.y);
+            max_y = max_y.max(position.y);
+            sub_in_tick += 1;
+            if sub_in_tick == substeps_per_tick {
+                path.tick_bounds.push([min_x, max_x, min_y, max_y]);
+                min_x = f64::INFINITY;
+                max_x = f64::NEG_INFINITY;
+                min_y = f64::INFINITY;
+                max_y = f64::NEG_INFINITY;
+                sub_in_tick = 0;
+            }
             let hit = player_collision(
                 position,
                 stop_at,
@@ -403,13 +768,26 @@ impl ProjectilePath {
                 player_radius,
                 &mut left_source,
             );
+            if let Some(victim) = hit {
+                path.initial_hit = Some((victim, substep));
+                path.terminated = true;
+                break;
+            }
             // The exit point itself can still hit a player.
-            if hit.is_some() || outside_world(position, world) {
+            if outside_world(position, world) {
                 path.terminated = true;
                 break;
             }
         }
+        if sub_in_tick > 0 {
+            path.tick_bounds.push([min_x, max_x, min_y, max_y]);
+        }
         Some(path)
+    }
+
+    pub(crate) fn initial_hit(&self) -> Option<(u32, usize)> {
+        let (victim, index) = self.initial_hit?;
+        Some((victim, index / self.substeps_per_tick + 1))
     }
 
     /// The per-tick samples `simulate_corrected_targeting_shot` reports for this path: the
@@ -423,7 +801,8 @@ impl ProjectilePath {
                 self.positions.len() / self.substeps_per_tick
             }
         });
-        let mut points = vec![launch];
+        let mut points = Vec::with_capacity(1 + full_ticks + usize::from(self.terminated));
+        points.push(launch);
         points.extend(
             (1..=full_ticks)
                 .map(|tick| to_point(self.positions[tick * self.substeps_per_tick - 1])),
@@ -453,6 +832,81 @@ impl ProjectilePath {
     ) -> Option<(u32, usize)> {
         let (victim, index) = self.first_hit_substep(source, players, radius, samples)?;
         Some((victim, index / self.substeps_per_tick + 1))
+    }
+
+    /// Single-pass future hit query matching `predict_kills_with_paths` with per-tick AABB skip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn first_future_hit(
+        &self,
+        source: u32,
+        players: &[(u32, Vec2)],
+        radius: f64,
+        samples: usize,
+        begun_ms: i64,
+        now_ms: i64,
+        ms_per_tick: f64,
+    ) -> Option<(u32, usize)> {
+        if players.is_empty() || !players.iter().any(|&(id, _)| id == source) {
+            return None;
+        }
+        let max_substeps = self.substeps(samples).min(self.positions.len());
+        let step = self.substeps_per_tick;
+        let radius_sq = radius * radius;
+        let leave_radius_sq = (radius + 1.0) * (radius + 1.0);
+        let now_f = now_ms as f64;
+        let begun_f = begun_ms as f64;
+        let mut left_source = false;
+        let mut ignored = [0_u32; 2];
+        let mut ignored_count = 0_usize;
+
+        let num_ticks = max_substeps.div_ceil(step);
+        for tick_idx in 0..num_ticks {
+            let start = tick_idx * step;
+            let end = (start + step).min(max_substeps);
+            if left_source {
+                let [min_x, max_x, min_y, max_y] = self.tick_bounds[tick_idx];
+                let any_near = players.iter().any(|&(id, pos)| {
+                    !((ignored_count > 0 && id == ignored[0])
+                        || (ignored_count > 1 && id == ignored[1]))
+                        && pos.x >= min_x - radius
+                        && pos.x <= max_x + radius
+                        && pos.y >= min_y - radius
+                        && pos.y <= max_y + radius
+                });
+                if !any_near {
+                    continue;
+                }
+            }
+            let flight_ticks = tick_idx + 1;
+            let is_future = begun_f + flight_ticks as f64 * ms_per_tick > now_f;
+            for &position in &self.positions[start..end] {
+                for &(player_id, player_pos) in players {
+                    if (ignored_count > 0 && player_id == ignored[0])
+                        || (ignored_count > 1 && player_id == ignored[1])
+                    {
+                        continue;
+                    }
+                    let dx = position.x - player_pos.x;
+                    let dy = position.y - player_pos.y;
+                    let d2 = dx * dx + dy * dy;
+                    if left_source && d2 <= radius_sq {
+                        if is_future {
+                            return Some((player_id, flight_ticks));
+                        }
+                        if player_id == source || ignored_count == 2 {
+                            return None;
+                        }
+                        ignored[ignored_count] = player_id;
+                        ignored_count += 1;
+                        continue;
+                    }
+                    if player_id == source && d2 > leave_radius_sq {
+                        left_source = true;
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Reconstruct the ordinary trajectory through the first hit on this roster.
@@ -487,15 +941,37 @@ impl ProjectilePath {
         radius: f64,
         samples: usize,
     ) -> Option<(u32, usize)> {
+        if players.is_empty() || !players.iter().any(|&(id, _)| id == source) {
+            return None;
+        }
+        let max_substeps = self.substeps(samples).min(self.positions.len());
+        let step = self.substeps_per_tick;
         let mut left_source = false;
-        self.positions
-            .iter()
-            .take(self.substeps(samples))
-            .enumerate()
-            .find_map(|(index, &position)| {
-                let victim = player_collision(position, players, source, radius, &mut left_source)?;
-                Some((victim, index))
-            })
+        let num_ticks = max_substeps.div_ceil(step);
+        for tick_idx in 0..num_ticks {
+            let start = tick_idx * step;
+            let end = (start + step).min(max_substeps);
+            if left_source {
+                let [min_x, max_x, min_y, max_y] = self.tick_bounds[tick_idx];
+                let any_near = players.iter().any(|&(_, pos)| {
+                    pos.x >= min_x - radius
+                        && pos.x <= max_x + radius
+                        && pos.y >= min_y - radius
+                        && pos.y <= max_y + radius
+                });
+                if !any_near {
+                    continue;
+                }
+            }
+            for (offset, &position) in self.positions[start..end].iter().enumerate() {
+                if let Some(victim) =
+                    player_collision(position, players, source, radius, &mut left_source)
+                {
+                    return Some((victim, start + offset));
+                }
+            }
+        }
+        None
     }
 }
 

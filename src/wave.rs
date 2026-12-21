@@ -105,9 +105,9 @@ pub fn prepare_with_backend<F: Fn(Vec2) -> Option<Vec2>>(
         );
         wave.append(rays, Some(&mask));
         // Retain a shortlist at low energy even if faster rays crowd the full-cap list.
-        let controls = [12.0, 24.0, 50.0]
+        let controls = wave
+            .shortlist_tiers(&[12.0, 24.0, 50.0], &players, own)
             .into_iter()
-            .flat_map(|energy| wave.shortlist(energy, &players, own))
             .filter(|&control| checked.insert(control));
         routes.extend(policy.prepare_route_controls(state, controls));
         if end == LIVE_DENSITY.speeds.len() {

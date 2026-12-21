@@ -701,7 +701,7 @@ impl TargetingPolicy {
             roster,
             self.settings.target_radius,
         )?;
-        let (hit, _) = path.first_hit(own, roster, self.settings.target_radius, samples)?;
+        let (hit, _) = path.initial_hit()?;
         if hit != victim {
             return None;
         }

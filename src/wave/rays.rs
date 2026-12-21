@@ -1,8 +1,7 @@
 use crate::map::Vec2;
 use crate::protocol::Point;
-use crate::simulation::{ShotObservation, Termination, WorldParameters, simulate_wave_ray};
+use crate::simulation::{FastPlanetField, Termination, WorldParameters, simulate_wave_ray_batch};
 use crate::strategy::MapBelief;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const CELL: f64 = 48.0;
 pub const ACROSS: f64 = CELL * 1.2;
@@ -59,7 +58,11 @@ pub struct Wave {
     angles: usize,
     origin: Point,
     pub rays: Vec<Ray>,
-    cells: HashMap<(i32, i32), Vec<(usize, usize)>>,
+    min_x: i32,
+    min_y: i32,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<(u16, u16)>>,
     pub segments: usize,
     pub indexed: usize,
     pub unindexed_planet_rays: usize,
@@ -67,23 +70,24 @@ pub struct Wave {
 }
 
 #[derive(Clone, Copy)]
-struct Seed {
-    ray: usize,
-    tick: usize,
+struct Candidate {
+    ray: u16,
+    tick: u16,
     fraction: f64,
     distance: f64,
-    cross: f64,
-    slope: f64,
+    score: f64,
 }
 
 pub fn tile(x: f64) -> i32 {
     (x / CELL).floor() as i32
 }
 
+#[inline]
 fn point(p: &Point) -> Vec2 {
     Vec2::new(p.x.into(), p.y.into())
 }
 
+#[inline]
 fn between(a: &Point, b: &Point, f: f64) -> Vec2 {
     let a = point(a);
     let b = point(b);
@@ -122,7 +126,7 @@ impl Wave {
     }
 
     pub fn trace(
-        own: u32,
+        _own: u32,
         origin: &Point,
         belief: &MapBelief,
         world: WorldParameters,
@@ -134,23 +138,39 @@ impl Wave {
             substeps_per_tick: 2,
             ..world
         };
+        let fast = FastPlanetField::new(&belief.map);
+        let correction = belief.residual_correction.as_ref();
+        let origin_vec = point(origin);
+        let origin_accel = if let Some(mut gravity) = approximate(origin_vec) {
+            if let Some(correction) = correction {
+                let residual = correction.at(origin_vec);
+                gravity.x += residual.x;
+                gravity.y += residual.y;
+            }
+            Ok(gravity)
+        } else {
+            fast.sample::<false>(correction, origin_vec).map(|(a, _)| a)
+        };
+        let mut scratch = Vec::with_capacity(samples.max(1));
         launches(density)
             .map(|(speed, angle)| {
-                let shot = ShotObservation {
-                    player_id: own,
-                    velocity: speed.into(),
-                    angle_degrees: angle,
-                    points: vec![origin.clone()],
-                };
-                let (points, termination) = match simulate_wave_ray(
-                    &belief.map,
-                    belief.residual_correction.as_ref(),
-                    &shot,
-                    world,
-                    samples,
-                    &mut *approximate,
-                ) {
-                    Ok(path) => (path.points, Some(path.termination)),
+                let (points, termination) = match origin_accel {
+                    Ok(accel) => match simulate_wave_ray_batch(
+                        &fast,
+                        correction,
+                        origin_vec,
+                        origin.clone(),
+                        accel,
+                        f64::from(speed),
+                        angle,
+                        world,
+                        samples,
+                        &mut scratch,
+                        &mut *approximate,
+                    ) {
+                        Ok(termination) => (scratch.clone(), Some(termination)),
+                        Err(_) => (Vec::new(), None),
+                    },
                     Err(_) => (Vec::new(), None),
                 };
                 Ray {
@@ -168,7 +188,11 @@ impl Wave {
             angles,
             origin,
             rays: Vec::new(),
-            cells: HashMap::new(),
+            min_x: 0,
+            min_y: 0,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
             segments: 0,
             indexed: 0,
             unindexed_planet_rays: 0,
@@ -182,11 +206,73 @@ impl Wave {
         wave
     }
 
+    #[inline]
+    fn cell_index(&self, x: i32, y: i32) -> Option<usize> {
+        let cx = x.checked_sub(self.min_x)?;
+        let cy = y.checked_sub(self.min_y)?;
+        if cx < 0 || cy < 0 {
+            return None;
+        }
+        let (cx, cy) = (cx as usize, cy as usize);
+        (cx < self.cols && cy < self.rows).then(|| cy * self.cols + cx)
+    }
+
+    fn ensure_bounds(&mut self, min_x: i32, max_x: i32, min_y: i32, max_y: i32) {
+        if self.cols == 0 {
+            let cols = (max_x - min_x + 1) as usize;
+            let rows = (max_y - min_y + 1) as usize;
+            self.min_x = min_x;
+            self.min_y = min_y;
+            self.cols = cols;
+            self.rows = rows;
+            self.cells = vec![Vec::new(); cols * rows];
+            return;
+        }
+        let cur_max_x = self.min_x + self.cols as i32 - 1;
+        let cur_max_y = self.min_y + self.rows as i32 - 1;
+        if min_x >= self.min_x && max_x <= cur_max_x && min_y >= self.min_y && max_y <= cur_max_y {
+            return;
+        }
+        let new_min_x = self.min_x.min(min_x);
+        let new_max_x = cur_max_x.max(max_x);
+        let new_min_y = self.min_y.min(min_y);
+        let new_max_y = cur_max_y.max(max_y);
+        let new_cols = (new_max_x - new_min_x + 1) as usize;
+        let new_rows = (new_max_y - new_min_y + 1) as usize;
+        let mut new_cells = vec![Vec::new(); new_cols * new_rows];
+        let dx = (self.min_x - new_min_x) as usize;
+        let dy = (self.min_y - new_min_y) as usize;
+        for row in 0..self.rows {
+            let src_start = row * self.cols;
+            let dst_start = (row + dy) * new_cols + dx;
+            for col in 0..self.cols {
+                new_cells[dst_start + col] = std::mem::take(&mut self.cells[src_start + col]);
+            }
+        }
+        self.min_x = new_min_x;
+        self.min_y = new_min_y;
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.cells = new_cells;
+    }
+
     /// Append complete speed rows so a published ray always has its neighbors.
     pub fn append(&mut self, mut rays: Vec<Ray>, filter: Option<&super::spawn::SpawnCells>) {
         debug_assert_eq!(rays.len() % self.angles, 0);
+        debug_assert!(self.rays.len() + rays.len() <= u16::MAX as usize);
+        let base_ray = self.rays.len();
         let mut needed = filter.map(|_| vec![0; rays.len()]);
+        if self.cols == 0 {
+            if filter.is_some() {
+                // SpawnCells covers [-2..=40] x [-2..=23] on the default battlefield.
+                self.ensure_bounds(-2, 41, -2, 24);
+            } else {
+                // Pre-size once to the default world + margin tile box.
+                self.ensure_bounds(-12, 51, -12, 34);
+            }
+        }
         for (ray, path) in rays.iter().enumerate() {
+            let ray_id = (base_ray + ray) as u16;
             for (tick, p) in path.points.windows(2).enumerate() {
                 let (a, b) = (point(&p[0]), point(&p[1]));
                 let (x0, x1) = (tile(a.x.min(b.x)), tile(a.x.max(b.x)));
@@ -196,15 +282,20 @@ impl Wave {
                     continue;
                 }
                 let mut retained = false;
+                let tick_u16 = tick as u16;
                 for x in x0..=x1 {
                     for y in y0..=y1 {
                         if filter.is_some_and(|filter| !filter.contains(x, y)) {
                             continue;
                         }
-                        self.cells
-                            .entry((x, y))
-                            .or_default()
-                            .push((self.rays.len() + ray, tick));
+                        let idx = match self.cell_index(x, y) {
+                            Some(idx) => idx,
+                            None => {
+                                self.ensure_bounds(x0, x1, y0, y1);
+                                self.cell_index(x, y).expect("bounds just expanded")
+                            }
+                        };
+                        self.cells[idx].push((ray_id, tick_u16));
                         self.indexed += 1;
                         retained = true;
                     }
@@ -251,34 +342,30 @@ impl Wave {
                 .iter()
                 .map(|ray| ray.points.capacity() * size_of::<Point>())
                 .sum::<usize>()
-            + self.cells.capacity() * size_of::<((i32, i32), Vec<(usize, usize)>)>()
+            + self.cells.capacity() * size_of::<Vec<(u16, u16)>>()
             + self
                 .cells
-                .values()
-                .map(|seeds| seeds.capacity() * size_of::<(usize, usize)>())
+                .iter()
+                .map(|seeds| seeds.capacity() * size_of::<(u16, u16)>())
                 .sum::<usize>()
     }
 
-    fn seed(&self, ray: usize, tick: usize, target: Vec2) -> Option<Seed> {
-        let p = &self.rays[ray].points;
+    /// Lazily compute interpolated wire angle for a shortlisted candidate.
+    fn refined_angle(&self, cand: &Candidate, target: Vec2) -> Option<i32> {
+        let ray_idx = cand.ray as usize;
+        let tick = cand.tick as usize;
+        let fraction = cand.fraction;
+        let ray = &self.rays[ray_idx];
+        let p = &ray.points;
         let (a, b) = (point(&p[tick]), point(&p[tick + 1]));
         let (dx, dy) = (b.x - a.x, b.y - a.y);
-        let len = dx.hypot(dy);
-        if len <= 0.01 {
-            return None;
-        }
-        let fraction =
-            (((target.x - a.x) * dx + (target.y - a.y) * dy) / (len * len)).clamp(0.0, 1.0);
-        let nearest = between(&p[tick], &p[tick + 1], fraction);
-        let distance = (target.x - nearest.x).hypot(target.y - nearest.y);
-        if distance > ACROSS {
-            return None;
-        }
+        let len = (dx * dx + dy * dy).sqrt();
+        let nearest = Vec2::new(a.x + dx * fraction, a.y + dy * fraction);
         let project = |q: Vec2| (dx * (q.y - target.y) - dy * (q.x - target.x)) / len;
         let cross = project(nearest);
         let angles = self.angles;
-        let speed_index = ray / angles;
-        let angle_index = ray % angles;
+        let speed_index = ray_idx / angles;
+        let angle_index = ray_idx % angles;
         let other = |j: usize| {
             let points = &self.rays[speed_index * angles + j].points;
             Some(project(between(
@@ -302,14 +389,16 @@ impl Wave {
                     / 180.0
             }
         };
-        Some(Seed {
-            ray,
-            tick,
-            fraction,
-            distance,
-            cross,
-            slope,
-        })
+        let correction = -cross / slope;
+        let angle = if correction.is_finite() && correction.abs() <= 270.0 / self.angles as f64 {
+            ray.angle + correction
+        } else if cand.distance <= 6.0 {
+            ray.angle
+        } else {
+            return None;
+        };
+        // The wire uses signed millidegrees.
+        Some(((angle * 1000.0).round() as i32 + 180_000).rem_euclid(360_000) - 180_000)
     }
 
     /// Up to eight seeds per opponent, with at most two per speed. Rank
@@ -331,68 +420,156 @@ impl Wave {
         own: u32,
         cell_allowed: impl Fn(i32, i32) -> bool,
     ) -> Vec<(u32, i32, i32)> {
+        self.shortlist_tiers_in(&[energy], players, own, cell_allowed)
+    }
+
+    /// Scan the 5×5 neighborhood once for all energy tiers, returning the exact
+    /// concatenation of `energies.iter().flat_map(|&e| self.shortlist(e, ...))`.
+    pub fn shortlist_tiers(
+        &self,
+        energies: &[f64],
+        players: &[(u32, Vec2)],
+        own: u32,
+    ) -> Vec<(u32, i32, i32)> {
+        self.shortlist_tiers_in(energies, players, own, |_, _| true)
+    }
+
+    fn shortlist_tiers_in(
+        &self,
+        energies: &[f64],
+        players: &[(u32, Vec2)],
+        own: u32,
+        cell_allowed: impl Fn(i32, i32) -> bool,
+    ) -> Vec<(u32, i32, i32)> {
+        let Some(&max_energy) = energies.iter().max_by(|a, b| a.total_cmp(b)) else {
+            return Vec::new();
+        };
         let mut targets: Vec<_> = players.iter().filter(|(id, _)| *id != own).collect();
         let origin = point(&self.origin);
-        let distance = |p: Vec2| (p.x - origin.x).hypot(p.y - origin.y);
-        targets.sort_by(|a, b| distance(a.1).total_cmp(&distance(b.1)));
-        let mut shortlist = Vec::new();
+        let dist_sq_origin = |p: Vec2| {
+            let dx = p.x - origin.x;
+            let dy = p.y - origin.y;
+            dx * dx + dy * dy
+        };
+        targets.sort_by(|a, b| dist_sq_origin(a.1).total_cmp(&dist_sq_origin(b.1)));
+
+        let n_rays = self.rays.len();
+        let mut best_dist_sq = vec![f64::INFINITY; n_rays];
+        let mut best_tick = vec![0_u16; n_rays];
+        let mut best_frac = vec![0.0_f64; n_rays];
+        let mut touched: Vec<u16> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut per_tier: Vec<Vec<(u32, i32, i32)>> = vec![Vec::new(); energies.len()];
+        let across_sq = ACROSS * ACROSS;
+        let min_len_sq = 0.01 * 0.01;
+
         for &(victim, target) in targets.into_iter().take(4) {
             let tx = tile(target.x);
             let ty = tile(target.y);
-            let mut candidates = BTreeMap::<usize, Seed>::new();
+            touched.clear();
             for x in tx - 2..=tx + 2 {
                 for y in ty - 2..=ty + 2 {
                     if !cell_allowed(x, y) {
                         continue;
                     }
-                    for &(ray, tick) in self.cells.get(&(x, y)).into_iter().flatten() {
-                        if f64::from(self.rays[ray].speed) > energy {
+                    let Some(idx) = self.cell_index(x, y) else {
+                        continue;
+                    };
+                    for &(ray_u16, tick_u16) in &self.cells[idx] {
+                        let ray_idx = ray_u16 as usize;
+                        let ray = &self.rays[ray_idx];
+                        if f64::from(ray.speed) > max_energy {
                             continue;
                         }
-                        let Some(seed) = self.seed(ray, tick, target) else {
+                        let tick = tick_u16 as usize;
+                        let p = &ray.points;
+                        let a = point(&p[tick]);
+                        let b = point(&p[tick + 1]);
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let len_sq = dx * dx + dy * dy;
+                        if len_sq <= min_len_sq {
                             continue;
-                        };
-                        let current = candidates.entry(ray).or_insert(seed);
-                        if (seed.distance, seed.tick) < (current.distance, current.tick) {
-                            *current = seed;
+                        }
+                        let fraction = (((target.x - a.x) * dx + (target.y - a.y) * dy) / len_sq)
+                            .clamp(0.0, 1.0);
+                        let nx = a.x + dx * fraction;
+                        let ny = a.y + dy * fraction;
+                        let ddx = target.x - nx;
+                        let ddy = target.y - ny;
+                        let dist_sq = ddx * ddx + ddy * ddy;
+                        if dist_sq > across_sq {
+                            continue;
+                        }
+                        let cur = best_dist_sq[ray_idx];
+                        if cur.is_infinite() {
+                            touched.push(ray_u16);
+                            best_dist_sq[ray_idx] = dist_sq;
+                            best_tick[ray_idx] = tick_u16;
+                            best_frac[ray_idx] = fraction;
+                        } else if (dist_sq, tick_u16) < (cur, best_tick[ray_idx]) {
+                            best_dist_sq[ray_idx] = dist_sq;
+                            best_tick[ray_idx] = tick_u16;
+                            best_frac[ray_idx] = fraction;
                         }
                     }
                 }
             }
-            let mut candidates: Vec<_> = candidates.into_values().collect();
-            let score = |seed: &Seed| seed.distance + 0.4 * (seed.tick as f64 + seed.fraction);
-            candidates.sort_by(|a, b| score(a).total_cmp(&score(b)));
-            let mut counts = BTreeMap::new();
-            let mut seen = BTreeSet::new();
-            for seed in candidates {
-                let ray = &self.rays[seed.ray];
-                let count = counts.entry(ray.speed).or_insert(0);
-                if *count >= 2 {
-                    continue;
-                }
-                let correction = -seed.cross / seed.slope;
-                let angle =
-                    if correction.is_finite() && correction.abs() <= 270.0 / self.angles as f64 {
-                        ray.angle + correction
-                    } else if seed.distance <= 6.0 {
-                        ray.angle
-                    } else {
+            candidates.clear();
+            candidates.reserve(touched.len());
+            for &ray_u16 in &touched {
+                let ray_idx = ray_u16 as usize;
+                let distance = best_dist_sq[ray_idx].sqrt();
+                let tick = best_tick[ray_idx];
+                let fraction = best_frac[ray_idx];
+                best_dist_sq[ray_idx] = f64::INFINITY;
+                candidates.push(Candidate {
+                    ray: ray_u16,
+                    tick,
+                    fraction,
+                    distance,
+                    score: distance + 0.4 * (f64::from(tick) + fraction),
+                });
+            }
+            candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
+
+            for (tier_idx, &energy) in energies.iter().enumerate() {
+                let mut counts = [0_u8; 64];
+                let mut seen = [(0_i32, 0_i32); 8];
+                let mut seen_len = 0_usize;
+                let out = &mut per_tier[tier_idx];
+                for cand in &candidates {
+                    let ray = &self.rays[cand.ray as usize];
+                    if f64::from(ray.speed) > energy {
+                        continue;
+                    }
+                    let speed_slot = ray.speed as usize;
+                    if speed_slot < counts.len() && counts[speed_slot] >= 2 {
+                        continue;
+                    }
+                    let Some(angle) = self.refined_angle(cand, target) else {
                         continue;
                     };
-                // The wire uses signed millidegrees.
-                let angle =
-                    ((angle * 1000.0).round() as i32 + 180_000).rem_euclid(360_000) - 180_000;
-                if !seen.insert((ray.speed, angle)) {
-                    continue;
-                }
-                shortlist.push((victim, ray.speed, angle));
-                *count += 1;
-                if seen.len() == 8 {
-                    break;
+                    let pair = (ray.speed, angle);
+                    if seen[..seen_len].contains(&pair) {
+                        continue;
+                    }
+                    seen[seen_len] = pair;
+                    seen_len += 1;
+                    out.push((victim, ray.speed, angle));
+                    if speed_slot < counts.len() {
+                        counts[speed_slot] += 1;
+                    }
+                    if seen_len == 8 {
+                        break;
+                    }
                 }
             }
         }
-        shortlist
+        if per_tier.len() == 1 {
+            return per_tier.pop().unwrap();
+        }
+        per_tier.into_iter().flatten().collect()
     }
 }
 

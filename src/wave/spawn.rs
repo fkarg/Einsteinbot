@@ -25,12 +25,11 @@ struct Rect {
 }
 
 impl Rect {
-    fn distances(self, p: Vec2) -> (f64, f64) {
+    #[inline]
+    fn near_distance_sq(self, p: Vec2) -> f64 {
         let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
         let dy = (self.min.y - p.y).max(p.y - self.max.y).max(0.0);
-        let far_x = (self.min.x - p.x).abs().max((self.max.x - p.x).abs());
-        let far_y = (self.min.y - p.y).abs().max((self.max.y - p.y).abs());
-        (dx.hypot(dy), far_x.hypot(far_y))
+        dx * dx + dy * dy
     }
 }
 
@@ -41,29 +40,65 @@ impl SpawnCells {
         origin: Vec2,
         opponents: impl Iterator<Item = Vec2>,
     ) -> Self {
-        let planets: Vec<_> = map
-            .planets
-            .iter()
-            .map(|p| (Vec2::new(p.x, p.y), p.radius, p.mass))
-            .collect();
+        let n = map.planets.len();
+        let mut px = Vec::with_capacity(n);
+        let mut py = Vec::with_capacity(n);
+        let mut r2 = Vec::with_capacity(n);
+        let mut mass = Vec::with_capacity(n);
+        let mut clearance = Vec::with_capacity(n);
+        let mut clearance_sq = Vec::with_capacity(n);
+        for p in &map.planets {
+            px.push(p.x);
+            py.push(p.y);
+            r2.push(p.radius * p.radius);
+            mass.push(p.mass);
+            let c = p.radius + PLAYER_SIZE;
+            clearance.push(c);
+            clearance_sq.push(c * c);
+        }
+
         let mut sum = 0.0;
-        let mut count = 0;
-        for i in 0..160 {
-            for j in 0..120 {
-                let x = (f64::from(i) - 20.0) * world.battlefield_width / 120.0;
-                let y = (f64::from(j) - 20.0) * world.battlefield_height / 80.0;
-                let mut potential = 0.0;
-                for &(center, radius, mass) in &planets {
-                    let distance = (x - center.x).hypot(y - center.y);
-                    if distance <= radius {
-                        potential = 0.0;
-                        break;
-                    }
-                    potential += mass / distance;
+        let mut count = 0_u32;
+        if n > 0 {
+            let x_scale = world.battlefield_width / 120.0;
+            let y_scale = world.battlefield_height / 80.0;
+            let ys: [f64; 120] = std::array::from_fn(|j| (j as f64 - 20.0) * y_scale);
+            let mut dx2 = vec![0.0_f64; n];
+            for i in 0..160 {
+                let x = (i as f64 - 20.0) * x_scale;
+                for k in 0..n {
+                    let dx = x - px[k];
+                    dx2[k] = dx * dx;
                 }
-                if potential > 0.1 {
-                    sum += potential;
-                    count += 1;
+                for &y in &ys {
+                    let mut potential = 0.0;
+                    let mut k = 0;
+                    while k + 1 < n {
+                        let dy0 = y - py[k];
+                        let d2_0 = dx2[k] + dy0 * dy0;
+                        let dy1 = y - py[k + 1];
+                        let d2_1 = dx2[k + 1] + dy1 * dy1;
+                        if d2_0 <= r2[k] || d2_1 <= r2[k + 1] {
+                            potential = 0.0;
+                            k = n;
+                            break;
+                        }
+                        potential += mass[k] / d2_0.sqrt() + mass[k + 1] / d2_1.sqrt();
+                        k += 2;
+                    }
+                    if k < n {
+                        let dy = y - py[k];
+                        let d2 = dx2[k] + dy * dy;
+                        if d2 <= r2[k] {
+                            potential = 0.0;
+                        } else {
+                            potential += mass[k] / d2.sqrt();
+                        }
+                    }
+                    if potential > 0.1 {
+                        sum += potential;
+                        count += 1;
+                    }
                 }
             }
         }
@@ -81,50 +116,68 @@ impl SpawnCells {
             rows,
             cells: vec![0; columns * rows],
         };
+        let spawn_spacing_sq = SPAWN_SPACING * SPAWN_SPACING;
+        let upper_limit = min + 40.0 + POTENTIAL_PAD;
+        let lower_limit = min - POTENTIAL_PAD;
+        let mut near_x_sq = vec![0.0_f64; n];
+        let mut far_x_sq = vec![0.0_f64; n];
         for x in FIRST..=last_x {
+            let cell_min_x = f64::from(x) * CELL;
+            let b_min_x = (cell_min_x - ACROSS).max(0.0);
+            let b_max_x = (cell_min_x + CELL + ACROSS).min(world.battlefield_width);
+            let origin_far_x = (b_min_x - origin.x).abs().max((b_max_x - origin.x).abs());
+            let origin_far_x_sq = origin_far_x * origin_far_x;
+            for k in 0..n {
+                let p = px[k];
+                let dx = (b_min_x - p).max(p - b_max_x).max(0.0);
+                let fx = (b_min_x - p).abs().max((b_max_x - p).abs());
+                near_x_sq[k] = dx * dx;
+                far_x_sq[k] = fx * fx;
+            }
             for y in FIRST..=last_y {
-                let cell = cell_bounds(x, y);
-                let bounds = Rect {
-                    min: Vec2::new(
-                        (cell.min.x - ACROSS).max(0.0),
-                        (cell.min.y - ACROSS).max(0.0),
-                    ),
-                    max: Vec2::new(
-                        (cell.max.x + ACROSS).min(world.battlefield_width),
-                        (cell.max.y + ACROSS).min(world.battlefield_height),
-                    ),
-                };
-                if bounds.distances(origin).1 <= SPAWN_SPACING {
+                let cell_min_y = f64::from(y) * CELL;
+                let b_min_y = (cell_min_y - ACROSS).max(0.0);
+                let b_max_y = (cell_min_y + CELL + ACROSS).min(world.battlefield_height);
+                let origin_far_y = (b_min_y - origin.y).abs().max((b_max_y - origin.y).abs());
+                if origin_far_x_sq + origin_far_y * origin_far_y <= spawn_spacing_sq {
                     continue;
                 }
                 let (mut lower, mut upper) = (0.0, 0.0);
                 let mut blocked = false;
-                for &(center, radius, mass) in &planets {
-                    let (near, far) = bounds.distances(center);
-                    let clearance = radius + PLAYER_SIZE;
-                    if far <= clearance {
+                for k in 0..n {
+                    let p = py[k];
+                    let fy = (b_min_y - p).abs().max((b_max_y - p).abs());
+                    let far_sq = far_x_sq[k] + fy * fy;
+                    let c_sq = clearance_sq[k];
+                    if far_sq <= c_sq {
                         blocked = true;
                         break;
                     }
-                    lower += mass / far;
-                    upper += mass / near.max(clearance);
+                    let dy = (b_min_y - p).max(p - b_max_y).max(0.0);
+                    let near_sq = near_x_sq[k] + dy * dy;
+                    let m = mass[k];
+                    lower += m / far_sq.sqrt();
+                    let near = if near_sq <= c_sq {
+                        clearance[k]
+                    } else {
+                        near_sq.sqrt()
+                    };
+                    upper += m / near;
                 }
-                if !blocked
-                    && (count == 0
-                        || (lower <= min + 40.0 + POTENTIAL_PAD && upper >= min - POTENTIAL_PAD))
-                {
+                if !blocked && (count == 0 || (lower <= upper_limit && upper >= lower_limit)) {
                     mask.insert(x, y, SPAWN);
                 }
             }
         }
         // A cell farther away than the refinement cutoff cannot contain
         // a usable seed for this opponent, regardless of the potential band.
+        let across_sq = ACROSS * ACROSS;
         for target in opponents {
             let tx = tile(target.x);
             let ty = tile(target.y);
             for x in tx - 2..=tx + 2 {
                 for y in ty - 2..=ty + 2 {
-                    if cell_bounds(x, y).distances(target).0 <= ACROSS {
+                    if cell_bounds(x, y).near_distance_sq(target) <= across_sq {
                         mask.insert(x, y, KNOWN_TARGET);
                     }
                 }

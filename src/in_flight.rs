@@ -10,8 +10,7 @@ use crate::map::{PlanetMap, Vec2};
 use crate::players::is_debris;
 use crate::protocol::Point;
 use crate::simulation::{
-    ProjectilePath, ShotObservation, Termination, WorldParameters,
-    simulate_corrected_targeting_shot,
+    ProjectilePath, ShotObservation, WorldParameters, simulate_first_future_hit,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -213,69 +212,58 @@ pub(crate) fn predict_kills_with_paths(
     now_ms: i64,
     step_rate: f64,
     world: WorldParameters,
-    horizon_ticks: impl Fn(&InFlightShot) -> usize,
+    horizon_ticks: impl Fn(&InFlightShot) -> usize + Sync,
     player_radius: f64,
     paths: Option<&FlightPaths>,
 ) -> Vec<PredictedKill> {
     let ms_per_tick = 1000.0 / step_rate;
-    shots
-        .iter()
-        .filter_map(|shot| {
-            let launch = shot.launch.clone()?;
-            let begun_ms = shot.begun_ms?;
-            let elapsed_ticks = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
-            let max_samples = (elapsed_ticks + horizon_ticks(shot) + 2).min(2000);
-            let cached = paths
-                .and_then(|paths| paths.get(shot))
-                .filter(|path| path.covers(max_samples));
-            // A collision on the part of the path already flown cannot have happened (the shot
-            // is still in flight): the player arrived there later, e.g. respawned. Drop that
-            // player and simulate again, a few times at most.
-            let mut players = players.to_vec();
-            for _ in 0..3 {
-                let (victim, flight_ticks) = match cached {
-                    Some(path) => {
-                        path.first_hit(shot.player_id, &players, player_radius, max_samples)?
-                    }
-                    None => {
-                        let trajectory = simulate_corrected_targeting_shot(
-                            map,
-                            correction,
-                            &observation(shot, launch.clone()),
-                            world,
-                            max_samples,
-                            &players,
-                            player_radius,
-                        )
-                        .ok()?;
-                        let Termination::PlayerCollision(victim) = trajectory.termination else {
-                            return None;
-                        };
-                        (victim, trajectory.points.len() - 1)
-                    }
-                };
-                let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
-                if impact_ms > now_ms as f64 {
-                    return Some(PredictedKill {
-                        shooter: shot.player_id,
-                        angle_degrees: shot.angle_degrees,
-                        velocity: shot.velocity,
-                        begun_ms,
-                        victim,
-                        impact_ms,
-                        flight_ticks,
-                        probability: kill_probability(flight_ticks),
-                    });
-                }
-                if victim == shot.player_id {
-                    // Without the shooter the simulation never leaves the source.
-                    return None;
-                }
-                players.retain(|(id, _)| *id != victim);
-            }
-            None
+    let predict_one = |shot: &InFlightShot| -> Option<PredictedKill> {
+        let launch = shot.launch.as_ref()?;
+        let begun_ms = shot.begun_ms?;
+        let elapsed_ticks = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
+        let max_samples = (elapsed_ticks + horizon_ticks(shot) + 2).min(2000);
+        let cached = paths
+            .and_then(|paths| paths.get(shot))
+            .filter(|path| path.covers(max_samples));
+        let (victim, flight_ticks) = match cached {
+            Some(path) => path.first_future_hit(
+                shot.player_id,
+                players,
+                player_radius,
+                max_samples,
+                begun_ms,
+                now_ms,
+                ms_per_tick,
+            )?,
+            None => simulate_first_future_hit(
+                map,
+                correction,
+                shot.player_id,
+                launch,
+                shot.velocity,
+                shot.angle_degrees,
+                world,
+                max_samples,
+                players,
+                player_radius,
+                begun_ms,
+                now_ms,
+                ms_per_tick,
+            )?,
+        };
+        let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
+        Some(PredictedKill {
+            shooter: shot.player_id,
+            angle_degrees: shot.angle_degrees,
+            velocity: shot.velocity,
+            begun_ms,
+            victim,
+            impact_ms,
+            flight_ticks,
+            probability: kill_probability(flight_ticks),
         })
-        .collect()
+    };
+    shots.iter().filter_map(predict_one).collect()
 }
 
 /// Chance that `victim` is killed by one of `kills` before `our_impact_ms` (the race rule:
@@ -494,5 +482,285 @@ mod tests {
         assert!(predict(straight_shot(Some(0)), 1_000).is_empty());
         // A shot without a begin time cannot be placed in time.
         assert!(predict(straight_shot(None), 100).is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn microbench_predict_kills_20_shot_debris_burst() {
+        use crate::protocol::Planet;
+        use crate::simulation::{Termination, simulate_corrected_targeting_shot};
+        use std::time::Instant;
+
+        // 20 planets representative of a real battlefield.
+        let planets: Vec<Planet> = (0..20)
+            .map(|i| Planet {
+                x: 150.0 + ((i * 277) % 1600) as f64,
+                y: 120.0 + ((i * 193) % 820) as f64,
+                radius: 22.0 + (i % 5) as f64 * 3.0,
+                mass: 1500.0 + (i % 7) as f64 * 500.0,
+            })
+            .collect();
+        let map = PlanetMap { planets };
+        let world = WorldParameters::default();
+        let players = vec![
+            (1, Vec2::new(200.0, 200.0)),
+            (2, Vec2::new(600.0, 300.0)),
+            (3, Vec2::new(1100.0, 450.0)),
+            (4, Vec2::new(1500.0, 250.0)),
+            (5, Vec2::new(900.0, 800.0)),
+            (6, Vec2::new(400.0, 750.0)),
+        ];
+        // 20 active shots: 4 deliberate + 16 post-kill debris burst (velocity == 3.0) from player 2.
+        let mut shots = Vec::new();
+        for i in 0..4 {
+            shots.push(InFlightShot {
+                player_id: (i % 6 + 1) as u32,
+                launch: Some(Point {
+                    x: players[i % 6].1.x as f32,
+                    y: players[i % 6].1.y as f32,
+                }),
+                velocity: 14.0 + i as f64 * 3.0,
+                angle_degrees: -120.0 + i as f64 * 45.0,
+                begun_ms: Some(1_000 + i as i64 * 120),
+                ordinal: i as u64 + 1,
+            });
+        }
+        for i in 0..16 {
+            shots.push(InFlightShot {
+                player_id: 2,
+                launch: Some(Point { x: 600.0, y: 300.0 }),
+                velocity: 3.0,
+                angle_degrees: -180.0 + i as f64 * 22.5 + 0.125,
+                begun_ms: Some(1_500),
+                ordinal: 10 + i as u64,
+            });
+        }
+        // Also place a respawned player right onto one debris ray's past path to trigger past-hit retry!
+        let mut players = players;
+        let sample_traj = simulate_corrected_targeting_shot(
+            &map,
+            None,
+            &observation(&shots[4], shots[4].launch.clone().unwrap()),
+            world,
+            20,
+            &players,
+            4.0,
+        )
+        .unwrap();
+        if sample_traj.points.len() > 5 {
+            let p = &sample_traj.points[4];
+            players.push((7, Vec2::new(f64::from(p.x), f64::from(p.y))));
+        }
+        let now_ms = 1_800;
+        let step_rate = 30.5;
+        let horizon = 180;
+        let radius = 4.0;
+        let ms_per_tick = 1000.0 / step_rate;
+
+        let legacy = || -> Vec<PredictedKill> {
+            shots
+                .iter()
+                .filter_map(|shot| {
+                    let launch = shot.launch.clone()?;
+                    let begun_ms = shot.begun_ms?;
+                    let elapsed =
+                        ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
+                    let max_samples = (elapsed + horizon + 2).min(2000);
+                    let mut p = players.clone();
+                    for _ in 0..3 {
+                        let traj = simulate_corrected_targeting_shot(
+                            &map,
+                            None,
+                            &observation(shot, launch.clone()),
+                            world,
+                            max_samples,
+                            &p,
+                            radius,
+                        )
+                        .ok()?;
+                        let Termination::PlayerCollision(victim) = traj.termination else {
+                            return None;
+                        };
+                        let flight_ticks = traj.points.len() - 1;
+                        let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
+                        if impact_ms > now_ms as f64 {
+                            return Some(PredictedKill {
+                                shooter: shot.player_id,
+                                angle_degrees: shot.angle_degrees,
+                                velocity: shot.velocity,
+                                begun_ms,
+                                victim,
+                                impact_ms,
+                                flight_ticks,
+                                probability: kill_probability(flight_ticks),
+                            });
+                        }
+                        if victim == shot.player_id {
+                            return None;
+                        }
+                        p.retain(|(id, _)| *id != victim);
+                    }
+                    None
+                })
+                .collect()
+        };
+
+        let new_par = || -> Vec<PredictedKill> {
+            use rayon::prelude::*;
+            shots
+                .par_iter()
+                .filter_map(|shot| {
+                    let launch = shot.launch.as_ref()?;
+                    let begun_ms = shot.begun_ms?;
+                    let elapsed =
+                        ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
+                    let max_samples = (elapsed + horizon + 2).min(2000);
+                    let (victim, flight_ticks) = simulate_first_future_hit(
+                        &map,
+                        None,
+                        shot.player_id,
+                        launch,
+                        shot.velocity,
+                        shot.angle_degrees,
+                        world,
+                        max_samples,
+                        &players,
+                        radius,
+                        begun_ms,
+                        now_ms,
+                        ms_per_tick,
+                    )?;
+                    let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
+                    Some(PredictedKill {
+                        shooter: shot.player_id,
+                        angle_degrees: shot.angle_degrees,
+                        velocity: shot.velocity,
+                        begun_ms,
+                        victim,
+                        impact_ms,
+                        flight_ticks,
+                        probability: kill_probability(flight_ticks),
+                    })
+                })
+                .collect()
+        };
+
+        let mut cached = FlightPaths::default();
+        cached.refresh(&shots, &map, None, now_ms, step_rate, world, horizon, 20);
+        // Also build all-cached paths (simulating 20 deliberate shots in flight) to test AABB scan speed.
+        let mut all_paths = Vec::new();
+        for shot in &shots {
+            if let Some(p) = ProjectilePath::integrate(
+                &map,
+                None,
+                &observation(shot, shot.launch.clone().unwrap()),
+                world,
+                200,
+                &[],
+                0.0,
+            ) {
+                all_paths.push((shot, p));
+            }
+        }
+
+        let r_leg = legacy();
+        let r_seq = predict_kills(
+            &map, None, &shots, &players, now_ms, step_rate, world, horizon, radius,
+        );
+        let r_par = new_par();
+        let r_cac = predict_kills_with_paths(
+            &map,
+            None,
+            &shots,
+            &players,
+            now_ms,
+            step_rate,
+            world,
+            |_| horizon,
+            radius,
+            Some(&cached),
+        );
+        assert_eq!(r_leg, r_seq);
+        assert_eq!(r_leg, r_par);
+        assert_eq!(r_leg, r_cac);
+
+        // Warm up rayon pool and thread-local gravity calibration.
+        for _ in 0..5 {
+            let _ = legacy();
+            let _ = predict_kills(
+                &map, None, &shots, &players, now_ms, step_rate, world, horizon, radius,
+            );
+            let _ = new_par();
+        }
+
+        // Interleave arms per iteration so any host load affects all arms equally.
+        let iters = 100;
+        let (mut leg_ns, mut seq_ns, mut cac_ns, mut par_ns, mut aabb_ns) =
+            (0_u128, 0_u128, 0_u128, 0_u128, 0_u128);
+        for _ in 0..iters {
+            let t = Instant::now();
+            std::hint::black_box(legacy());
+            leg_ns += t.elapsed().as_nanos();
+
+            let t = Instant::now();
+            std::hint::black_box(predict_kills(
+                &map, None, &shots, &players, now_ms, step_rate, world, horizon, radius,
+            ));
+            seq_ns += t.elapsed().as_nanos();
+
+            let t = Instant::now();
+            std::hint::black_box(predict_kills_with_paths(
+                &map,
+                None,
+                &shots,
+                &players,
+                now_ms,
+                step_rate,
+                world,
+                |_| horizon,
+                radius,
+                Some(&cached),
+            ));
+            cac_ns += t.elapsed().as_nanos();
+
+            let t = Instant::now();
+            std::hint::black_box(new_par());
+            par_ns += t.elapsed().as_nanos();
+
+            let t = Instant::now();
+            let mut found = 0_usize;
+            for (shot, path) in &all_paths {
+                if path
+                    .first_future_hit(
+                        shot.player_id,
+                        &players,
+                        radius,
+                        200,
+                        shot.begun_ms.unwrap(),
+                        now_ms,
+                        ms_per_tick,
+                    )
+                    .is_some()
+                {
+                    found += 1;
+                }
+            }
+            std::hint::black_box(found);
+            aabb_ns += t.elapsed().as_nanos();
+        }
+        let leg_us = leg_ns as f64 / (iters as f64 * 1000.0);
+        let seq_us = seq_ns as f64 / (iters as f64 * 1000.0);
+        let cac_us = cac_ns as f64 / (iters as f64 * 1000.0);
+        let par_us = par_ns as f64 / (iters as f64 * 1000.0);
+        let aabb_20_us = aabb_ns as f64 / (iters as f64 * 1000.0);
+
+        eprintln!(
+            "MICROBENCH_20_SHOTS (4 delib + 16 debris, threads={}): legacy={leg_us:.1}us new_seq={seq_us:.1}us ({:.2}x) with_4_cached={cac_us:.1}us ({:.2}x) new_par={par_us:.1}us ({:.2}x) aabb_20_cached={aabb_20_us:.1}us ({:.1}x)",
+            rayon::current_num_threads(),
+            leg_us / seq_us,
+            leg_us / cac_us,
+            leg_us / par_us,
+            leg_us / aabb_20_us,
+        );
     }
 }
