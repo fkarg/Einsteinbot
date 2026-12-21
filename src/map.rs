@@ -47,6 +47,203 @@ pub struct PlanetMap {
     pub planets: Vec<Planet>,
 }
 
+pub(crate) const SOA_MIN_PLANETS: usize = 8;
+const SOA_MAX_PLANETS: usize = 64;
+
+/// Stack-resident 4-wide SoA copy of a `PlanetMap` for bit-exact gravity integration.
+#[repr(align(32))]
+pub(crate) struct GravitySoa {
+    len: usize,
+    xs: [f64; SOA_MAX_PLANETS],
+    ys: [f64; SOA_MAX_PLANETS],
+    masses: [f64; SOA_MAX_PLANETS],
+    radii_sq: [f64; SOA_MAX_PLANETS],
+}
+
+impl GravitySoa {
+    pub(crate) fn from_planets(planets: &[Planet]) -> Option<Self> {
+        let len = planets.len();
+        if len > SOA_MAX_PLANETS {
+            return None;
+        }
+        let mut xs = [0.0; SOA_MAX_PLANETS];
+        let mut ys = [0.0; SOA_MAX_PLANETS];
+        let mut masses = [0.0; SOA_MAX_PLANETS];
+        let mut radii_sq = [0.0; SOA_MAX_PLANETS];
+        for (i, planet) in planets.iter().enumerate() {
+            xs[i] = planet.x;
+            ys[i] = planet.y;
+            masses[i] = planet.mass;
+            radii_sq[i] = planet.radius * planet.radius;
+        }
+        Some(Self {
+            len,
+            xs,
+            ys,
+            masses,
+            radii_sq,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn acceleration_sample<const CHECK_COLLISION: bool>(
+        &self,
+        position: Vec2,
+    ) -> Result<(Vec2, Option<usize>), SingularFieldError> {
+        let mut rx = 0.0_f64;
+        let mut ry = 0.0_f64;
+        let mut collision = None;
+        let px = position.x;
+        let py = position.y;
+        let len = self.len;
+        let mut base = 0;
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vaddq_f64, vceqzq_f64, vcleq_f64, vdivq_f64, vdupq_n_f64, vdupq_n_u64,
+                vgetq_lane_f64, vld1q_f64, vmaxvq_u32, vmulq_f64, vorrq_u64, vreinterpretq_u32_u64,
+                vsqrtq_f64, vsubq_f64,
+            };
+            let vpx = unsafe { vdupq_n_f64(px) };
+            let vpy = unsafe { vdupq_n_f64(py) };
+            let mut any_sing = unsafe { vdupq_n_u64(0) };
+            let mut any_hit = unsafe { vdupq_n_u64(0) };
+            while base + 4 <= len {
+                unsafe {
+                    let xs0 = vld1q_f64(self.xs.as_ptr().add(base));
+                    let xs1 = vld1q_f64(self.xs.as_ptr().add(base + 2));
+                    let ys0 = vld1q_f64(self.ys.as_ptr().add(base));
+                    let ys1 = vld1q_f64(self.ys.as_ptr().add(base + 2));
+                    let ms0 = vld1q_f64(self.masses.as_ptr().add(base));
+                    let ms1 = vld1q_f64(self.masses.as_ptr().add(base + 2));
+
+                    let dx0 = vsubq_f64(xs0, vpx);
+                    let dx1 = vsubq_f64(xs1, vpx);
+                    let dy0 = vsubq_f64(ys0, vpy);
+                    let dy1 = vsubq_f64(ys1, vpy);
+
+                    // Exact IEEE-754 arithmetic without FMA contraction:
+                    // d2 = dx*dx + dy*dy, d = sqrt(d2), mag = mass / (d*d), a = (dx/d) * mag.
+                    let d2_0 = vaddq_f64(vmulq_f64(dx0, dx0), vmulq_f64(dy0, dy0));
+                    let d2_1 = vaddq_f64(vmulq_f64(dx1, dx1), vmulq_f64(dy1, dy1));
+
+                    let d0 = vsqrtq_f64(d2_0);
+                    let d1 = vsqrtq_f64(d2_1);
+
+                    any_sing = vorrq_u64(any_sing, vorrq_u64(vceqzq_f64(d0), vceqzq_f64(d1)));
+
+                    if CHECK_COLLISION {
+                        let rs0 = vld1q_f64(self.radii_sq.as_ptr().add(base));
+                        let rs1 = vld1q_f64(self.radii_sq.as_ptr().add(base + 2));
+                        any_hit = vorrq_u64(
+                            any_hit,
+                            vorrq_u64(vcleq_f64(d2_0, rs0), vcleq_f64(d2_1, rs1)),
+                        );
+                    }
+
+                    let mag0 = vdivq_f64(ms0, vmulq_f64(d0, d0));
+                    let mag1 = vdivq_f64(ms1, vmulq_f64(d1, d1));
+
+                    let ax0 = vmulq_f64(vdivq_f64(dx0, d0), mag0);
+                    let ax1 = vmulq_f64(vdivq_f64(dx1, d1), mag1);
+                    let ay0 = vmulq_f64(vdivq_f64(dy0, d0), mag0);
+                    let ay1 = vmulq_f64(vdivq_f64(dy1, d1), mag1);
+
+                    rx = (((rx + vgetq_lane_f64::<0>(ax0)) + vgetq_lane_f64::<1>(ax0))
+                        + vgetq_lane_f64::<0>(ax1))
+                        + vgetq_lane_f64::<1>(ax1);
+                    ry = (((ry + vgetq_lane_f64::<0>(ay0)) + vgetq_lane_f64::<1>(ay0))
+                        + vgetq_lane_f64::<0>(ay1))
+                        + vgetq_lane_f64::<1>(ay1);
+                }
+                base += 4;
+            }
+            if unsafe { vmaxvq_u32(vreinterpretq_u32_u64(any_sing)) } != 0 {
+                for i in 0..base {
+                    let dx = self.xs[i] - px;
+                    let dy = self.ys[i] - py;
+                    if (dx * dx + dy * dy).sqrt() == 0.0 {
+                        return Err(SingularFieldError { planet_index: i });
+                    }
+                }
+            }
+            if CHECK_COLLISION && unsafe { vmaxvq_u32(vreinterpretq_u32_u64(any_hit)) } != 0 {
+                for i in 0..base {
+                    let dx = self.xs[i] - px;
+                    let dy = self.ys[i] - py;
+                    if dx * dx + dy * dy <= self.radii_sq[i] {
+                        collision = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        while base + 4 <= len {
+            let mut d2 = [0.0_f64; 4];
+            let mut d = [0.0_f64; 4];
+            let mut ax = [0.0_f64; 4];
+            let mut ay = [0.0_f64; 4];
+            let xs = &self.xs[base..base + 4];
+            let ys = &self.ys[base..base + 4];
+            let ms = &self.masses[base..base + 4];
+            for k in 0..4 {
+                let dx = xs[k] - px;
+                let dy = ys[k] - py;
+                d2[k] = dx * dx + dy * dy;
+                d[k] = d2[k].sqrt();
+                let mag = ms[k] / (d[k] * d[k]);
+                ax[k] = (dx / d[k]) * mag;
+                ay[k] = (dy / d[k]) * mag;
+            }
+            if (d[0] == 0.0) | (d[1] == 0.0) | (d[2] == 0.0) | (d[3] == 0.0) {
+                for k in 0..4 {
+                    if d[k] == 0.0 {
+                        return Err(SingularFieldError {
+                            planet_index: base + k,
+                        });
+                    }
+                }
+            }
+            rx = (((rx + ax[0]) + ax[1]) + ax[2]) + ax[3];
+            ry = (((ry + ay[0]) + ay[1]) + ay[2]) + ay[3];
+            if CHECK_COLLISION && collision.is_none() {
+                let rs = &self.radii_sq[base..base + 4];
+                if (d2[0] <= rs[0]) | (d2[1] <= rs[1]) | (d2[2] <= rs[2]) | (d2[3] <= rs[3]) {
+                    for k in 0..4 {
+                        if d2[k] <= rs[k] {
+                            collision = Some(base + k);
+                            break;
+                        }
+                    }
+                }
+            }
+            base += 4;
+        }
+
+        while base < len {
+            let dx = self.xs[base] - px;
+            let dy = self.ys[base] - py;
+            let d2 = dx * dx + dy * dy;
+            let d = d2.sqrt();
+            if d == 0.0 {
+                return Err(SingularFieldError { planet_index: base });
+            }
+            let mag = self.masses[base] / (d * d);
+            rx += (dx / d) * mag;
+            ry += (dy / d) * mag;
+            if CHECK_COLLISION && collision.is_none() && d2 <= self.radii_sq[base] {
+                collision = Some(base);
+            }
+            base += 1;
+        }
+
+        Ok((Vec2::new(rx, ry), collision))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SingularFieldError {
     pub planet_index: usize,
@@ -277,19 +474,122 @@ mod tests {
     fn paired_gravity_matches_server_order_including_contacts_and_singularities() {
         let mut map = PlanetMap { planets: vec![] };
         for n in 0..=32 {
+            let soa = GravitySoa::from_planets(&map.planets).unwrap();
             let bits = |(a, hit): (Vec2, Option<usize>)| (a.x.to_bits(), a.y.to_bits(), hit);
             for p in (0..100)
                 .map(|k| Vec2::new(0.13 * k as f64, 3.9))
                 .chain(map.planets.iter().map(|p| Vec2::new(p.x, p.y)))
             {
+                let expected = map.acceleration_sample::<true>(p).map(bits);
                 assert_eq!(
-                    map.acceleration_sample::<true>(p).map(bits),
-                    map.paired_acceleration_sample::<true>(p).map(bits),
+                    expected,
+                    map.paired_acceleration_sample::<true>(p).map(bits)
+                );
+                assert_eq!(expected, soa.acceleration_sample::<true>(p).map(bits));
+                assert_eq!(
+                    map.acceleration_sample::<false>(p).map(bits),
+                    soa.acceleration_sample::<false>(p).map(bits),
                 );
             }
             map.planets
                 .push(planet((n % 11) as f64, n as f64 * 0.3, 2.0, 1.7 * n as f64));
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gravity_24_planets() {
+        let map = PlanetMap {
+            planets: (0..24)
+                .map(|i| {
+                    planet(
+                        120.0 + (i % 6) as f64 * 260.0,
+                        140.0 + (i / 6) as f64 * 220.0,
+                        25.0 + (i % 5) as f64 * 5.0,
+                        1500.0 + i as f64 * 310.0,
+                    )
+                })
+                .collect(),
+        };
+        let soa = GravitySoa::from_planets(&map.planets).unwrap();
+        let positions: Vec<Vec2> = (0..1024)
+            .map(|k| Vec2::new(50.0 + (k as f64) * 1.7, 50.0 + ((k * 37) % 900) as f64))
+            .collect();
+        let iters = 2000;
+        let run = |name: &str, f: &dyn Fn(Vec2) -> (Vec2, Option<usize>)| {
+            let t0 = std::time::Instant::now();
+            let mut acc = 0.0_f64;
+            for _ in 0..iters {
+                for &p in &positions {
+                    let (a, hit) = f(p);
+                    acc += a.x + a.y + hit.map_or(0.0, |h| h as f64);
+                }
+            }
+            let dt = t0.elapsed();
+            let ns_per_call = dt.as_nanos() as f64 / (iters * positions.len()) as f64;
+            println!("{name}: {ns_per_call:.2} ns/call (total {dt:?}, sink={acc:.6})");
+            ns_per_call
+        };
+        let t_scalar = run("scalar acceleration_sample<true>", &|p| {
+            map.acceleration_sample::<true>(p).unwrap()
+        });
+        let t_paired = run("paired_acceleration_sample<true>", &|p| {
+            map.paired_acceleration_sample::<true>(p).unwrap()
+        });
+        let t_soa = run("soa 4-wide acceleration_sample<true>", &|p| {
+            soa.acceleration_sample::<true>(p).unwrap()
+        });
+        println!(
+            "Independent speedup vs scalar: {:.2}x | vs paired: {:.2}x",
+            t_scalar / t_soa,
+            t_paired / t_soa
+        );
+
+        // Dependent Verlet-like loop (next position depends on previous acceleration).
+        let run_dep = |name: &str, f: &dyn Fn(Vec2) -> (Vec2, Option<usize>)| {
+            let t0 = std::time::Instant::now();
+            let mut p = Vec2::new(100.0, 100.0);
+            let mut v = Vec2::new(8.0, 3.0);
+            let mut hits = 0usize;
+            let steps = 500_000;
+            for _ in 0..steps {
+                let (a, hit) = f(p);
+                v.x += a.x * 0.04;
+                v.y += a.y * 0.04;
+                p.x += v.x * 0.04;
+                p.y += v.y * 0.04;
+                if p.x > 1800.0 || p.x < 0.0 {
+                    p.x = 100.0;
+                    v.x = 8.0;
+                }
+                if p.y > 1000.0 || p.y < 0.0 {
+                    p.y = 100.0;
+                    v.y = 3.0;
+                }
+                if hit.is_some() {
+                    hits += 1;
+                }
+            }
+            let dt = t0.elapsed();
+            let ns_per_call = dt.as_nanos() as f64 / steps as f64;
+            println!(
+                "DEP {name}: {ns_per_call:.2} ns/call (total {dt:?}, p=({:.3},{:.3}) hits={hits})",
+                p.x, p.y
+            );
+            ns_per_call
+        };
+        let d_scalar = run_dep("scalar", &|p| map.acceleration_sample::<true>(p).unwrap());
+        let d_paired = run_dep("paired", &|p| {
+            map.paired_acceleration_sample::<true>(p).unwrap()
+        });
+        let d_soa = run_dep("soa 4-wide", &|p| {
+            soa.acceleration_sample::<true>(p).unwrap()
+        });
+        println!(
+            "Dependent speedup vs scalar: {:.2}x | vs paired: {:.2}x",
+            d_scalar / d_soa,
+            d_paired / d_soa
+        );
     }
 
     fn planet(x: f64, y: f64, radius: f64, mass: f64) -> Planet {

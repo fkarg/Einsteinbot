@@ -48,7 +48,8 @@ pub use fog::{
     timeline as fog_timeline,
 };
 pub use residual::{
-    GATE_ACCELERATION, ResidualCorrection, ResidualGate, ResidualModel, ResidualPosterior,
+    GATE_ACCELERATION, ResidualCorrection, ResidualCursor, ResidualGate, ResidualModel,
+    ResidualPosterior,
 };
 pub use search::{BirthMenu, BirthTrial, BreadthWork, RayWork};
 pub use tuning::{ExtraRemoval, SearchTuning};

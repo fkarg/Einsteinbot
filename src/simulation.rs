@@ -1,6 +1,6 @@
 mod gravity;
-use crate::estimator::ResidualCorrection;
-use crate::map::{PlanetMap, Vec2};
+use crate::estimator::{ResidualCorrection, ResidualCursor};
+use crate::map::{GravitySoa, PlanetMap, SOA_MIN_PLANETS, Vec2};
 use crate::protocol::{Point, ServerEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +154,32 @@ fn simulate_shot_with_players(
     players: &[(u32, Vec2)],
     player_radius: f64,
 ) -> Result<PredictedTrajectory, String> {
+    if map.planets.len() >= SOA_MIN_PLANETS
+        && let Some(soa) = GravitySoa::from_planets(&map.planets)
+    {
+        let mut cursor = correction.map(ResidualCorrection::cursor);
+        return simulate_with_field(
+            shot,
+            world,
+            max_samples,
+            players,
+            player_radius,
+            |position, check_collision| {
+                let (mut a, collision) = if check_collision {
+                    soa.acceleration_sample::<true>(position)
+                } else {
+                    soa.acceleration_sample::<false>(position)
+                }
+                .map_err(|error| error.to_string())?;
+                if let Some(cursor) = cursor.as_mut() {
+                    let c = cursor.at(position);
+                    a.x += c.x;
+                    a.y += c.y;
+                }
+                Ok((a, collision))
+            },
+        );
+    }
     let single = || {
         exact_shot::<false>(
             map,
@@ -165,8 +191,7 @@ fn simulate_shot_with_players(
             player_radius,
         )
     };
-    // Calibrate on substantial fields. Opening shots with few planets are cheap
-    // and can favour a different loop from the mature map.
+    // Calibrate on substantial fields when planet count exceeds inline SoA capacity.
     if map.planets.len() < 12 {
         return single();
     }
@@ -192,6 +217,7 @@ fn exact_shot<const PAIRED: bool>(
     players: &[(u32, Vec2)],
     player_radius: f64,
 ) -> Result<PredictedTrajectory, String> {
+    let mut cursor = correction.map(ResidualCorrection::cursor);
     simulate_with_field(
         shot,
         world,
@@ -200,9 +226,9 @@ fn exact_shot<const PAIRED: bool>(
         player_radius,
         |position, check_collision| {
             if check_collision {
-                field::<true, PAIRED>(map, correction, position)
+                field_with_cursor::<true, PAIRED>(map, cursor.as_mut(), position)
             } else {
-                field::<false, false>(map, correction, position)
+                field_with_cursor::<false, false>(map, cursor.as_mut(), position)
             }
         },
     )
@@ -420,10 +446,11 @@ pub(crate) fn simulate_first_future_hit(
     now_ms: i64,
     ms_per_tick: f64,
 ) -> Option<(u32, usize)> {
-    let single = || {
-        simulate_first_future_hit_impl::<false>(
-            map,
-            correction,
+    if map.planets.len() >= SOA_MIN_PLANETS
+        && let Some(soa) = GravitySoa::from_planets(&map.planets)
+    {
+        let mut cursor = correction.map(ResidualCorrection::cursor);
+        return simulate_first_future_hit_with_field(
             source,
             launch,
             velocity_mag,
@@ -435,15 +462,51 @@ pub(crate) fn simulate_first_future_hit(
             begun_ms,
             now_ms,
             ms_per_tick,
+            |position, check_collision| {
+                let (mut a, collision) = if check_collision {
+                    soa.acceleration_sample::<true>(position)
+                } else {
+                    soa.acceleration_sample::<false>(position)
+                }
+                .map_err(|error| error.to_string())?;
+                if let Some(cursor) = cursor.as_mut() {
+                    let c = cursor.at(position);
+                    a.x += c.x;
+                    a.y += c.y;
+                }
+                Ok((a, collision))
+            },
+        );
+    }
+    let single = || {
+        let mut cursor = correction.map(ResidualCorrection::cursor);
+        simulate_first_future_hit_with_field(
+            source,
+            launch,
+            velocity_mag,
+            angle_degrees,
+            world,
+            max_samples,
+            players,
+            player_radius,
+            begun_ms,
+            now_ms,
+            ms_per_tick,
+            |position, check_collision| {
+                if check_collision {
+                    field_with_cursor::<true, false>(map, cursor.as_mut(), position)
+                } else {
+                    field_with_cursor::<false, false>(map, cursor.as_mut(), position)
+                }
+            },
         )
     };
     if map.planets.len() < 12 {
         return single();
     }
     gravity::select(single, || {
-        simulate_first_future_hit_impl::<true>(
-            map,
-            correction,
+        let mut cursor = correction.map(ResidualCorrection::cursor);
+        simulate_first_future_hit_with_field(
             source,
             launch,
             velocity_mag,
@@ -455,14 +518,19 @@ pub(crate) fn simulate_first_future_hit(
             begun_ms,
             now_ms,
             ms_per_tick,
+            |position, check_collision| {
+                if check_collision {
+                    field_with_cursor::<true, true>(map, cursor.as_mut(), position)
+                } else {
+                    field_with_cursor::<false, false>(map, cursor.as_mut(), position)
+                }
+            },
         )
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn simulate_first_future_hit_impl<const PAIRED: bool>(
-    map: &PlanetMap,
-    correction: Option<&ResidualCorrection>,
+fn simulate_first_future_hit_with_field(
     source: u32,
     launch: &Point,
     velocity_mag: f64,
@@ -474,6 +542,7 @@ fn simulate_first_future_hit_impl<const PAIRED: bool>(
     begun_ms: i64,
     now_ms: i64,
     ms_per_tick: f64,
+    mut sample: impl FnMut(Vec2, bool) -> Result<(Vec2, Option<usize>), String>,
 ) -> Option<(u32, usize)> {
     if world.substeps_per_tick == 0 || players.is_empty() {
         return None;
@@ -485,7 +554,7 @@ fn simulate_first_future_hit_impl<const PAIRED: bool>(
     let mut position = Vec2::new(f64::from(launch.x), f64::from(launch.y));
     let angle = angle_degrees.to_radians();
     let mut velocity = Vec2::new(velocity_mag * angle.cos(), -velocity_mag * angle.sin());
-    let (mut acceleration, _) = field::<false, false>(map, correction, position).ok()?;
+    let (mut acceleration, _) = sample(position, false).ok()?;
     let max_ticks = max_samples.saturating_sub(1);
     let mut left_source = false;
     let radius_sq = player_radius * player_radius;
@@ -505,7 +574,7 @@ fn simulate_first_future_hit_impl<const PAIRED: bool>(
                 &mut velocity,
                 &mut acceleration,
                 world.substeps_per_tick,
-                |p| field::<true, PAIRED>(map, correction, p),
+                |p| sample(p, true),
             )
             .ok()?;
             if collision.is_some() {
@@ -617,16 +686,6 @@ fn simulate_with_field(
     })
 }
 
-fn launch_state(
-    map: &PlanetMap,
-    correction: Option<&ResidualCorrection>,
-    shot: &ShotObservation,
-) -> Result<(Vec2, Vec2, Vec2), String> {
-    let (position, velocity) = launch_kinematics(shot)?;
-    let (acceleration, _) = field::<false, false>(map, correction, position)?;
-    Ok((position, velocity, acceleration))
-}
-
 fn launch_kinematics(shot: &ShotObservation) -> Result<(Vec2, Vec2), String> {
     let start = shot
         .points
@@ -675,47 +734,84 @@ impl ProjectilePath {
         stop_at: &[(u32, Vec2)],
         player_radius: f64,
     ) -> Option<Self> {
-        let single = || {
-            Self::integrate_impl::<false>(
-                map,
-                correction,
+        if map.planets.len() >= SOA_MIN_PLANETS
+            && let Some(soa) = GravitySoa::from_planets(&map.planets)
+        {
+            let mut cursor = correction.map(ResidualCorrection::cursor);
+            return Self::integrate_with_field(
                 shot,
                 world,
                 samples,
                 stop_at,
                 player_radius,
+                |position, check_collision| {
+                    let (mut a, collision) = if check_collision {
+                        soa.acceleration_sample::<true>(position)
+                    } else {
+                        soa.acceleration_sample::<false>(position)
+                    }
+                    .map_err(|error| error.to_string())?;
+                    if let Some(cursor) = cursor.as_mut() {
+                        let c = cursor.at(position);
+                        a.x += c.x;
+                        a.y += c.y;
+                    }
+                    Ok((a, collision))
+                },
+            );
+        }
+        let single = || {
+            let mut cursor = correction.map(ResidualCorrection::cursor);
+            Self::integrate_with_field(
+                shot,
+                world,
+                samples,
+                stop_at,
+                player_radius,
+                |position, check_collision| {
+                    if check_collision {
+                        field_with_cursor::<true, false>(map, cursor.as_mut(), position)
+                    } else {
+                        field_with_cursor::<false, false>(map, cursor.as_mut(), position)
+                    }
+                },
             )
         };
         if map.planets.len() < 12 {
             return single();
         }
         gravity::select(single, || {
-            Self::integrate_impl::<true>(
-                map,
-                correction,
+            let mut cursor = correction.map(ResidualCorrection::cursor);
+            Self::integrate_with_field(
                 shot,
                 world,
                 samples,
                 stop_at,
                 player_radius,
+                |position, check_collision| {
+                    if check_collision {
+                        field_with_cursor::<true, true>(map, cursor.as_mut(), position)
+                    } else {
+                        field_with_cursor::<false, false>(map, cursor.as_mut(), position)
+                    }
+                },
             )
         })
     }
 
-    fn integrate_impl<const PAIRED: bool>(
-        map: &PlanetMap,
-        correction: Option<&ResidualCorrection>,
+    fn integrate_with_field(
         shot: &ShotObservation,
         world: WorldParameters,
         samples: usize,
         stop_at: &[(u32, Vec2)],
         player_radius: f64,
+        mut sample: impl FnMut(Vec2, bool) -> Result<(Vec2, Option<usize>), String>,
     ) -> Option<Self> {
         if world.substeps_per_tick == 0 {
             return None;
         }
-        let (mut position, mut velocity, mut acceleration) =
-            launch_state(map, correction, shot).ok()?;
+        let (mut position, mut velocity) = launch_kinematics(shot).ok()?;
+        let (mut acceleration, _) = sample(position, false).ok()?;
         let substeps_per_tick = world.substeps_per_tick;
         let max_ticks = samples.saturating_sub(1);
         let max_substeps = max_ticks * substeps_per_tick;
@@ -739,7 +835,7 @@ impl ProjectilePath {
                 &mut velocity,
                 &mut acceleration,
                 substeps_per_tick,
-                |p| field::<true, PAIRED>(map, correction, p),
+                |p| sample(p, true),
             )
             .ok()?;
             if planet.is_some() {
@@ -1116,6 +1212,25 @@ fn field<const CHECK_COLLISION: bool, const PAIRED: bool>(
     .map_err(|error| error.to_string())?;
     if let Some(correction) = correction {
         let c = correction.at(position);
+        a.x += c.x;
+        a.y += c.y;
+    }
+    Ok((a, collision))
+}
+
+fn field_with_cursor<const CHECK_COLLISION: bool, const PAIRED: bool>(
+    map: &PlanetMap,
+    cursor: Option<&mut ResidualCursor<'_>>,
+    position: Vec2,
+) -> Result<(Vec2, Option<usize>), String> {
+    let (mut a, collision) = if PAIRED {
+        map.paired_acceleration_sample::<CHECK_COLLISION>(position)
+    } else {
+        map.acceleration_sample::<CHECK_COLLISION>(position)
+    }
+    .map_err(|error| error.to_string())?;
+    if let Some(cursor) = cursor {
+        let c = cursor.at(position);
         a.x += c.x;
         a.y += c.y;
     }

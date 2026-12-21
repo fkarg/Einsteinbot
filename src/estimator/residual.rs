@@ -92,9 +92,10 @@ pub enum ResidualGate {
 #[derive(Clone, Debug)]
 pub struct ResidualCorrection {
     origin: [f64; 2],
-    cell: f64,
+    inv_cell: f64,
+    max_u: f64,
+    max_v: f64,
     nx: usize,
-    ny: usize,
     values: Arc<[[f64; 2]]>,
     short_range: Option<Arc<ResidualCorrection>>,
     /// The process length the field decays at (world units).
@@ -106,7 +107,66 @@ pub struct ResidualCorrection {
     pub model: ResidualModel,
 }
 
+/// 1-cell register cursor for sequential trajectory queries along a `ResidualCorrection`.
+pub struct ResidualCursor<'a> {
+    correction: &'a ResidualCorrection,
+    cell_i: usize,
+    cell_j: usize,
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    d: [f64; 2],
+}
+
+impl ResidualCursor<'_> {
+    #[inline(always)]
+    pub fn at(&mut self, p: Vec2) -> Vec2 {
+        let u = (p.x - self.correction.origin[0]) * self.correction.inv_cell;
+        let v = (p.y - self.correction.origin[1]) * self.correction.inv_cell;
+        if !(u >= 0.0 && v >= 0.0 && u < self.correction.max_u && v < self.correction.max_v) {
+            return Vec2::default();
+        }
+        let i = u as usize;
+        let j = v as usize;
+        if i != self.cell_i || j != self.cell_j {
+            self.cell_i = i;
+            self.cell_j = j;
+            let row0 = j * self.correction.nx + i;
+            let row1 = row0 + self.correction.nx;
+            let vals = &self.correction.values;
+            self.a = vals[row0];
+            self.b = vals[row0 + 1];
+            self.c = vals[row1];
+            self.d = vals[row1 + 1];
+        }
+        let fu = u - i as f64;
+        let fv = v - j as f64;
+        let one_fu = 1.0 - fu;
+        let one_fv = 1.0 - fv;
+        Vec2::new(
+            (self.a[0] * one_fu + self.b[0] * fu) * one_fv
+                + (self.c[0] * one_fu + self.d[0] * fu) * fv,
+            (self.a[1] * one_fu + self.b[1] * fu) * one_fv
+                + (self.c[1] * one_fu + self.d[1] * fu) * fv,
+        )
+    }
+}
+
 impl ResidualCorrection {
+    /// Create a 1-cell register cursor for sequential substep queries.
+    #[inline]
+    pub fn cursor(&self) -> ResidualCursor<'_> {
+        ResidualCursor {
+            correction: self,
+            cell_i: usize::MAX,
+            cell_j: usize::MAX,
+            a: [0.0; 2],
+            b: [0.0; 2],
+            c: [0.0; 2],
+            d: [0.0; 2],
+        }
+    }
+
     /// A second extrapolation of the same evidence, with distance decay capped at 150 units.
     /// The alternative exists only when shortening the length changes the field.
     pub(crate) fn short_range(&self) -> Option<&Self> {
@@ -114,23 +174,27 @@ impl ResidualCorrection {
     }
 
     /// The correction at `p` (zero outside the raster).
+    #[inline]
     pub fn at(&self, p: Vec2) -> Vec2 {
-        let u = (p.x - self.origin[0]) / self.cell;
-        let v = (p.y - self.origin[1]) / self.cell;
-        if !(u >= 0.0 && v >= 0.0) {
+        let u = (p.x - self.origin[0]) * self.inv_cell;
+        let v = (p.y - self.origin[1]) * self.inv_cell;
+        if !(u >= 0.0 && v >= 0.0 && u < self.max_u && v < self.max_v) {
             return Vec2::default();
         }
-        let (i, j) = (u.floor() as usize, v.floor() as usize);
-        if i + 1 >= self.nx || j + 1 >= self.ny {
-            return Vec2::default();
-        }
+        let (i, j) = (u as usize, v as usize);
         let (fu, fv) = (u - i as f64, v - j as f64);
-        let at = |i: usize, j: usize| self.values[j * self.nx + i];
-        let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
-        let mix = |k: usize| {
-            (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv
-        };
-        Vec2::new(mix(0), mix(1))
+        let row0 = j * self.nx + i;
+        let row1 = row0 + self.nx;
+        let a = self.values[row0];
+        let b = self.values[row0 + 1];
+        let c = self.values[row1];
+        let d = self.values[row1 + 1];
+        let one_fu = 1.0 - fu;
+        let one_fv = 1.0 - fv;
+        Vec2::new(
+            (a[0] * one_fu + b[0] * fu) * one_fv + (c[0] * one_fu + d[0] * fu) * fv,
+            (a[1] * one_fu + b[1] * fu) * one_fv + (c[1] * one_fu + d[1] * fu) * fv,
+        )
     }
 }
 
@@ -807,18 +871,23 @@ fn spread(
     }
     let max_magnitude = max_mag2.sqrt();
     let short_max_magnitude = short_max_mag2.sqrt();
+    let inv_cell = 1.0 / cell;
+    let max_u = nx.saturating_sub(1) as f64;
+    let max_v = ny.saturating_sub(1) as f64;
     ResidualCorrection {
         origin,
-        cell,
+        inv_cell,
+        max_u,
+        max_v,
         nx,
-        ny,
         values: values.into(),
         short_range: short_values.map(|values| {
             Arc::new(ResidualCorrection {
                 origin,
-                cell,
+                inv_cell,
+                max_u,
+                max_v,
                 nx,
-                ny,
                 values: values.into(),
                 short_range: None,
                 length: SHORT_RANGE_LENGTH,

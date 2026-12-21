@@ -20,9 +20,10 @@ pub(super) fn centered_angle(
     angle: f64,
     own: u32,
     roster: &[(u32, Vec2)],
-    simulate: impl Fn(f64) -> Option<PredictedTrajectory>,
+    initial_samples: usize,
+    simulate: impl Fn(f64, usize) -> Option<PredictedTrajectory>,
 ) -> Option<(f64, u32)> {
-    let path = simulate(angle)?;
+    let path = simulate(angle, initial_samples)?;
     let (victim, target, (distance, passage, _)) = roster
         .iter()
         .copied()
@@ -42,14 +43,15 @@ pub(super) fn centered_angle(
     let direction = Vec2::new(delta.x / length, delta.y / length);
     let offset = |points: &[Point]| transverse_at_passage(points, target, direction, passage);
     let nominal = offset(&path.points)?;
-    let shifted = offset(&simulate(angle + ANGLE_PROBE)?.points)?;
+    let probe_samples = passage + PASSAGE_TICKS + 2;
+    let shifted = offset(&simulate(angle + ANGLE_PROBE, probe_samples)?.points)?;
     let correction = -nominal * ANGLE_PROBE / (shifted - nominal);
     if !(MIN_ANGLE_CHANGE..=MAX_ANGLE_CHANGE).contains(&correction.abs()) {
         return None;
     }
     // Round before verification so the bytes we send represent the checked trajectory.
     let angle = wire_angle(angle + correction);
-    let refined = simulate(angle)?;
+    let refined = simulate(angle, probe_samples)?;
     (offset(&refined.points)?.abs() <= MAX_CENTER_OFFSET).then_some((angle, victim))
 }
 

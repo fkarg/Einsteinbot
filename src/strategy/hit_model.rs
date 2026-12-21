@@ -15,6 +15,7 @@ use crate::protocol::Point;
 use crate::simulation::{
     ShotObservation, Termination, WorldParameters, simulate_corrected_targeting_shot,
 };
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -259,8 +260,10 @@ impl HitModel {
     }
 
     /// Reorder the first `shortlist` of `hits` (heuristic order) by `-55 ln max(P, floor)` plus
-    /// `cost` (time costs and rewards, lower is better); the rest keep their order. Returns the record and each reordered hit's probability; when a
-    /// shortlisted hit has no features the order is left unchanged and no probabilities return.
+    /// `cost` (time costs and rewards, lower is better); the rest keep their order. Returns the
+    /// record and each reordered hit's probability; when a shortlisted hit has no features the
+    /// order is left unchanged and no probabilities return.
+    #[cfg(test)]
     pub(super) fn rerank(
         &self,
         hits: &mut [ShotChoice],
@@ -290,6 +293,117 @@ impl HitModel {
                 )
             })
             .collect::<Option<Vec<_>>>();
+        self.apply_rerank(hits, count, features, context, cost, started)
+    }
+
+    /// Reorder the first `shortlist` of `hits` reusing each hit's already-simulated trajectory
+    /// points. Skips the redundant `fly(correction)` simulation and optionally parallelizes the
+    /// remaining `fly(None)` checks on the caller's Rayon pool.
+    pub(super) fn rerank_with_points<'a>(
+        &self,
+        hits: &mut [(ShotChoice, &'a [Point])],
+        context: &Context,
+        parallel: bool,
+        cost: impl Fn(&ShotChoice) -> f64,
+    ) -> (Rerank, Vec<f64>) {
+        let started = Instant::now();
+        let count = hits.len().min(self.shortlist);
+        let compute = |(hit, points): &(ShotChoice, &'a [Point])| -> Option<PathFeatures> {
+            let victim = hit.predicted_victim?;
+            let planet_only_hit = if context.correction.is_some() {
+                let observation = ShotObservation {
+                    player_id: context.own,
+                    angle_degrees: hit.angle_degrees,
+                    velocity: f64::from(hit.velocity),
+                    points: vec![context.launch.clone()],
+                };
+                let planet_path = simulate_corrected_targeting_shot(
+                    context.map,
+                    None,
+                    &observation,
+                    context.world,
+                    context.max_samples,
+                    context.roster,
+                    context.target_radius,
+                )
+                .ok()?;
+                planet_path.termination == Termination::PlayerCollision(victim)
+            } else {
+                true
+            };
+            Some(measure(
+                context.map,
+                points,
+                context.covered,
+                context.correction,
+                planet_only_hit,
+            ))
+        };
+        let features = if parallel && context.correction.is_some() && count > 1 {
+            hits[..count]
+                .par_iter()
+                .map(compute)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+        } else {
+            hits[..count]
+                .iter()
+                .map(compute)
+                .collect::<Option<Vec<_>>>()
+        };
+        let mut record = Rerank {
+            shortlist: count,
+            applied: false,
+            feature_us: 0,
+            chosen_probability: None,
+        };
+        let Some(features) = features else {
+            record.feature_us = started.elapsed().as_micros() as u64;
+            return (record, Vec::new());
+        };
+        let mut scored: Vec<(f64, ShotChoice, &'a [Point], f64)> = hits[..count]
+            .iter()
+            .zip(features)
+            .map(|((hit, points), path)| {
+                let probability = self.probability(&Inputs {
+                    flight_ticks: hit.flight_ticks.saturating_sub(1) as f64,
+                    miss_distance: hit.miss_distance,
+                    velocity: f64::from(hit.velocity),
+                    noise_scale: context.noise_scale,
+                    paths_fitted: context.paths_fitted,
+                    path: Some(path),
+                });
+                let score =
+                    cost(hit) - HIT_TICKS_PER_EFOLD * probability.max(self.probability_floor).ln();
+                (score, *hit, *points, probability)
+            })
+            .collect();
+        // Stable: equal scores keep the heuristic order after the cheaper launch.
+        scored.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.velocity.cmp(&right.1.velocity))
+        });
+        let probabilities = scored.iter().map(|(_, _, _, p)| *p).collect();
+        for (slot, (_, hit, points, _)) in hits.iter_mut().zip(scored) {
+            *slot = (hit, points);
+        }
+        record.applied = true;
+        record.feature_us = started.elapsed().as_micros() as u64;
+        (record, probabilities)
+    }
+
+    #[cfg(test)]
+    fn apply_rerank(
+        &self,
+        hits: &mut [ShotChoice],
+        count: usize,
+        features: Option<Vec<PathFeatures>>,
+        context: &Context,
+        cost: impl Fn(&ShotChoice) -> f64,
+        started: Instant,
+    ) -> (Rerank, Vec<f64>) {
         let mut record = Rerank {
             shortlist: count,
             applied: false,

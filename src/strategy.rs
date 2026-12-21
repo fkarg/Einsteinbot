@@ -1562,7 +1562,6 @@ impl TargetingPolicy {
             )
             .ok()
         };
-        let simulate = |velocity, angle| simulate_with(velocity, angle, &players, max_samples);
         let closest_passage = |points: &[Point]| {
             eligible_targets
                 .iter()
@@ -1572,18 +1571,33 @@ impl TargetingPolicy {
                 .min_by(|left, right| left.0.total_cmp(&right.0))
                 .unwrap()
         };
-        let contact_for = |shot: &ShotChoice| {
-            let Some(trajectory) = simulate(shot.velocity, shot.angle_degrees) else {
-                return false;
-            };
-            let (_, passage) = closest_passage(&trajectory.points);
+        let closest_distance = |points: &[Point]| {
+            eligible_targets
+                .iter()
+                .map(|(_, target)| closest_segment_distance_sq(target, points))
+                .min_by(f64::total_cmp)
+                .unwrap()
+                .sqrt()
+        };
+        let contact_for_points = |points: &[Point]| {
+            let (_, passage) = closest_passage(points);
             map.planets
                 .iter()
-                .any(|planet| contact_before_target(planet, &trajectory.points, passage))
+                .any(|planet| contact_before_target(planet, points, passage))
                 || state
                     .map_belief
                     .as_ref()
-                    .is_some_and(|belief| belief.contacts.any_before(&trajectory.points, passage))
+                    .is_some_and(|belief| belief.contacts.any_before(points, passage))
+        };
+        let populate_coverage = |choice: &mut ShotChoice, points: &[Point]| {
+            let cells = path_cells(points);
+            let covered = cells.intersection(&state.covered_cells).count();
+            choice.covered_fraction = if cells.is_empty() {
+                1.0
+            } else {
+                covered as f64 / cells.len() as f64
+            };
+            choice.information_score = (cells.len() - covered) as f64;
         };
         let ms_per_tick = 1000.0 / state.step_rate();
         let round_time_left_ms = decision.round_time_left_ms;
@@ -1630,7 +1644,7 @@ impl TargetingPolicy {
             }
             !geometry || rules.accepts_path(points, &state.player_positions[&victim], &map.planets)
         };
-        let evaluate_with_limit = |velocity: i32, angle: f64, samples| -> Option<ShotChoice> {
+        let evaluate_with_limit = |velocity: i32, angle: f64, samples| -> Option<Evaluated> {
             if rules.fixed_speed && velocity != flex::FIXED_SPEED {
                 return None;
             }
@@ -1641,14 +1655,6 @@ impl TargetingPolicy {
             {
                 return None;
             }
-            let (miss_distance, _) = closest_passage(&trajectory.points);
-            let cells = path_cells(&trajectory.points);
-            let covered = cells.intersection(&state.covered_cells).count();
-            let covered_fraction = if cells.is_empty() {
-                1.0
-            } else {
-                covered as f64 / cells.len() as f64
-            };
             let wait_ticks = state.wait_ticks(velocity);
             let predicted_hit = matches!(
                 trajectory.termination,
@@ -1668,24 +1674,23 @@ impl TargetingPolicy {
                     let dy = f64::from(end.y - previous.y);
                     let length = dx.hypot(dy);
                     if length == 0.0 {
-                        miss_distance
+                        closest_distance(&trajectory.points)
                     } else {
                         let tx = f64::from(target.x - end.x);
                         let ty = f64::from(target.y - end.y);
                         (tx * dy - ty * dx).abs() / length
                     }
                 }
-                _ => miss_distance,
+                _ => closest_distance(&trajectory.points),
             };
-            Some(ShotChoice {
+            let choice = ShotChoice {
                 velocity,
                 angle_degrees: angle,
                 miss_distance,
-                // Expected information, cheaply: the cells of unobserved space the predicted
-                // path crosses (the field there is constrained by no observed path yet).
-                information_score: (cells.len() - covered) as f64,
+                // Populated lazily only for the chosen shot or fallback/probe pools.
+                information_score: 0.0,
                 uncertainty_available: covariance_available,
-                covered_fraction,
+                covered_fraction: 0.0,
                 contact_before_target: false,
                 reason: ShotReason::Approach,
                 predicted_hit,
@@ -1699,6 +1704,10 @@ impl TargetingPolicy {
                 doomed_hits_skipped: 0,
                 victim_energy: None,
                 victim_bounty: None,
+            };
+            Some(Evaluated {
+                choice,
+                points: trajectory.points,
             })
         };
         let evaluate = |velocity, angle| evaluate_with_limit(velocity, angle, max_samples);
@@ -1755,8 +1764,8 @@ impl TargetingPolicy {
                 if !running() {
                     return decision.waiting(WaitReason::Cancelled);
                 }
-                if let Some(candidate) =
-                    evaluate(hint.velocity, hint.angle_degrees).filter(&race_safe)
+                if let Some(candidate) = evaluate(hint.velocity, hint.angle_degrees)
+                    .filter(|evaluated| race_safe(&evaluated.choice))
                 {
                     extra.push(candidate);
                 }
@@ -1766,14 +1775,15 @@ impl TargetingPolicy {
                 .safe_wave_candidates
                 .store(extra.len(), Relaxed);
         }
-        let add_extra = |ordinary: &[ShotChoice]| {
+        let add_extra = |ordinary: &[Evaluated]| {
             let mut pool = ordinary.to_vec();
-            for &candidate in &extra {
+            for candidate in &extra {
                 if !ordinary.iter().any(|shot| {
-                    shot.velocity == candidate.velocity
-                        && angle_key(shot.angle_degrees) == angle_key(candidate.angle_degrees)
+                    shot.choice.velocity == candidate.choice.velocity
+                        && angle_key(shot.choice.angle_degrees)
+                            == angle_key(candidate.choice.angle_degrees)
                 }) {
-                    pool.push(candidate);
+                    pool.push(candidate.clone());
                 }
             }
             pool
@@ -1793,14 +1803,14 @@ impl TargetingPolicy {
                 paths_fitted: belief.paths_fitted?,
             })
         });
-        let rank_hits = |pool: &[ShotChoice], decision: &mut Decision| {
-            let mut hits = pool
+        let rank_hits = |pool: &[Evaluated], decision: &mut Decision| -> Option<Evaluated> {
+            let mut hits: Vec<(ShotChoice, &[Point])> = pool
                 .iter()
-                .filter(|candidate| candidate.predicted_hit)
-                .copied()
-                .collect::<Vec<_>>();
+                .filter(|candidate| candidate.choice.predicted_hit)
+                .map(|candidate| (candidate.choice, candidate.points.as_slice()))
+                .collect();
             if let Some(now_ms) = state.clock_ms {
-                for hit in &mut hits {
+                for (hit, _) in &mut hits {
                     let (victim, impact) = (hit.predicted_victim.unwrap(), impact_ms(hit, now_ms));
                     hit.victim_energy = victim_energy_at(state, &kills, victim, impact);
                     if let Some(forecast) = &mut decision.opponent_forecast
@@ -1810,22 +1820,23 @@ impl TargetingPolicy {
                     }
                 }
             }
-            for hit in &mut hits {
+            for (hit, _) in &mut hits {
                 hit.victim_bounty = state.impact_bounty(
                     hit.predicted_victim.unwrap(),
                     hit,
                     state.clock_ms.unwrap_or_default(),
                 );
             }
-            hits.sort_by(|left, right| compare_hit_quality(left, right, &self.settings));
+            hits.sort_by(|left, right| compare_hit_quality(&left.0, &right.0, &self.settings));
             let mut probabilities = Vec::new();
             if self.ranker == Ranker::Model {
                 let (mut rerank, scored) = match &rerank_context {
-                    Some(context) => {
-                        hit_model::HitModel::frozen().rerank(&mut hits, context, |hit| {
-                            time_and_reward_score(hit, &self.settings)
-                        })
-                    }
+                    Some(context) => hit_model::HitModel::frozen().rerank_with_points(
+                        &mut hits,
+                        context,
+                        self.pool.is_some(),
+                        |hit| time_and_reward_score(hit, &self.settings),
+                    ),
                     None => (hit_model::Rerank::unavailable(), Vec::new()),
                 };
                 rerank.chosen_probability = scored.first().copied();
@@ -1836,7 +1847,7 @@ impl TargetingPolicy {
             decision.hits = hits.len();
             // Race other players for targets that our in-flight shots do not already cover.
             if let (Some(now_ms), false) = (state.clock_ms, hits.is_empty()) {
-                for hit in &mut hits {
+                for (hit, _) in &mut hits {
                     hit.victim_doom = Some(doom_probability(
                         &kills,
                         hit.predicted_victim.unwrap(),
@@ -1845,7 +1856,7 @@ impl TargetingPolicy {
                 }
                 let skipped = hits
                     .iter()
-                    .filter(|hit| hit.victim_doom.unwrap() >= self.settings.doom_threshold)
+                    .filter(|(hit, _)| hit.victim_doom.unwrap() >= self.settings.doom_threshold)
                     .count();
                 decision.top_hits = hits
                     .iter()
@@ -1857,7 +1868,7 @@ impl TargetingPolicy {
                             .chain(std::iter::repeat(None)),
                     )
                     .take(self.recorded_hits)
-                    .map(|(hit, probability)| {
+                    .map(|((hit, _), probability)| {
                         let victim = hit.predicted_victim.unwrap();
                         let impact = impact_ms(hit, now_ms);
                         HitSummary {
@@ -1869,7 +1880,9 @@ impl TargetingPolicy {
                 if let Some(rerank) = &mut decision.rerank {
                     rerank.chosen_probability = hits
                         .iter()
-                        .position(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold)
+                        .position(|(hit, _)| {
+                            hit.victim_doom.unwrap() < self.settings.doom_threshold
+                        })
                         .and_then(|index| probabilities.get(index).copied());
                 }
                 if skipped == hits.len() {
@@ -1882,20 +1895,20 @@ impl TargetingPolicy {
                     decision.wait_reason = Some(WaitReason::AllHitsDoomed);
                     return None;
                 }
-                hits.retain(|hit| hit.victim_doom.unwrap() < self.settings.doom_threshold);
+                hits.retain(|(hit, _)| hit.victim_doom.unwrap() < self.settings.doom_threshold);
                 if let Some(forecast) = &mut decision.opponent_forecast {
                     forecast.doomed_skips += skipped;
                 }
-                for hit in &mut hits {
+                for (hit, _) in &mut hits {
                     hit.doomed_hits_skipped = skipped;
                 }
             }
-            hits.first().copied()
+            hits.first().map(|&(choice, points)| Evaluated {
+                choice,
+                points: points.to_vec(),
+            })
         };
-        let mut angles = (-180..=180).step_by(angle_step).collect::<Vec<_>>();
-        if angles.last() != Some(&180) {
-            angles.push(180);
-        }
+        let angles = (-180..180).step_by(angle_step).collect::<Vec<_>>();
         let coarse: Vec<_> = (min_velocity..=max_velocity)
             .flat_map(|velocity| angles.iter().map(move |&angle| (velocity, angle)))
             .collect();
@@ -1903,7 +1916,8 @@ impl TargetingPolicy {
         // Simulate a refined control with the current roster; keep it only if it still hits
         // `victim` (near the measured tick for a retry) and the victim is not doomed first.
         let check_refined = |velocity, angle, victim, observed_tick: Option<f64>| {
-            let mut refined = evaluate(velocity, angle)?;
+            let mut evaluated = evaluate(velocity, angle)?;
+            let refined = &mut evaluated.choice;
             if !refined.predicted_hit
                 || refined.predicted_victim != Some(victim)
                 || observed_tick
@@ -1912,8 +1926,8 @@ impl TargetingPolicy {
                 return None;
             }
             refined.victim_bounty =
-                state.impact_bounty(victim, &refined, state.clock_ms.unwrap_or_default());
-            if let Some(impact) = state.clock_ms.map(|now| impact_ms(&refined, now)) {
+                state.impact_bounty(victim, refined, state.clock_ms.unwrap_or_default());
+            if let Some(impact) = state.clock_ms.map(|now| impact_ms(refined, now)) {
                 refined.victim_doom = Some(doom_probability(&kills, victim, impact));
                 refined.victim_energy =
                     victim_energy_at(state, &kills, victim, impact - ms_per_tick);
@@ -1925,26 +1939,33 @@ impl TargetingPolicy {
                 return None;
             }
             refined.reason = ShotReason::Hit;
-            refined.contact_before_target = contact_for(&refined);
-            Some(refined)
+            refined.contact_before_target = contact_for_points(&evaluated.points);
+            populate_coverage(refined, &evaluated.points);
+            Some(evaluated)
         };
         // P8: centre the chosen hit on its victim as the fallback refinement does.
-        let centre_hit = |hit: ShotChoice, decision: &mut Decision| {
+        let centre_hit = |evaluated: Evaluated, decision: &mut Decision| -> Evaluated {
+            let hit = evaluated.choice;
             if !self.settings.centre_hits || hit.velocity < fractional::MIN_SPEED {
-                return hit;
+                return evaluated;
             }
             let victim = hit.predicted_victim.unwrap();
             let Some(&target) = eligible_targets.iter().find(|(id, _)| *id == victim) else {
-                return hit;
+                return evaluated;
             };
             let started = std::time::Instant::now();
-            let centred =
-                fractional::centered_angle(hit.angle_degrees, own_id, &[target], |angle| {
+            let centred = fractional::centered_angle(
+                hit.angle_degrees,
+                own_id,
+                &[target],
+                hit.flight_ticks + 2,
+                |angle, samples| {
                     running()
-                        .then(|| simulate_with(hit.velocity, angle, &[], max_samples))
+                        .then(|| simulate_with(hit.velocity, angle, &[], samples))
                         .flatten()
-                })
-                .map(|(angle, _)| angle);
+                },
+            )
+            .map(|(angle, _)| angle);
             let refined = centred
                 .filter(|&angle| running() && !state.is_known_shot(hit.velocity, angle))
                 .and_then(|angle| check_refined(hit.velocity, angle, victim, None));
@@ -1959,17 +1980,21 @@ impl TargetingPolicy {
                 kept: refined.is_some(),
                 elapsed_us: started.elapsed().as_micros() as u64,
             });
-            refined.map_or(hit, |refined| ShotChoice {
-                doomed_hits_skipped: hit.doomed_hits_skipped,
-                ..refined
-            })
+            match refined {
+                Some(mut refined) => {
+                    refined.choice.doomed_hits_skipped = hit.doomed_hits_skipped;
+                    refined
+                }
+                None => evaluated,
+            }
         };
-        let finish_hit = |mut decision: Decision, hit: ShotChoice| {
+        let finish_hit = |mut decision: Decision, mut evaluated: Evaluated| {
+            populate_coverage(&mut evaluated.choice, &evaluated.points);
+            let hit = evaluated.choice;
             if self.settings.experiment_fog_wait
                 && let Some(fog) = state.map_belief.as_ref().and_then(|b| b.fog.as_ref())
-                && let Some(path) = simulate(hit.velocity, hit.angle_degrees)
             {
-                let risk: f64 = path
+                let risk: f64 = evaluated
                     .points
                     .iter()
                     .map(|p| fog.risk_at(Vec2::new(p.x.into(), p.y.into())))
@@ -2007,10 +2032,10 @@ impl TargetingPolicy {
                         return None;
                     }
                     check_refined(hit.velocity, angle, victim, None)
-                        .filter(|refined| refined.flight_ticks <= hit.flight_ticks)
+                        .filter(|refined| refined.choice.flight_ticks <= hit.flight_ticks)
                         .map(|refined| ShotChoice {
                             doomed_hits_skipped: hit.doomed_hits_skipped,
-                            ..refined
+                            ..refined.choice
                         })
                 })
             };
@@ -2029,10 +2054,8 @@ impl TargetingPolicy {
         };
         let screen_after = if self.settings.experiment_widen || self.sparse_screen {
             0
-        } else if self.aim_pressure {
-            16
         } else {
-            96
+            16
         };
         if self.reaim_search != ReaimSearch::Full && !flex_path {
             const MAX_FLIGHT: usize = 45;
@@ -2058,8 +2081,9 @@ impl TargetingPolicy {
                         if !running() || state.is_known_shot(speed, angle) {
                             return None;
                         }
-                        evaluate_with_limit(speed, angle, MAX_FLIGHT).filter(|shot| {
-                            shot.predicted_victim == Some(victim) && shot.flight_ticks <= MAX_FLIGHT
+                        evaluate_with_limit(speed, angle, MAX_FLIGHT).filter(|evaluated| {
+                            evaluated.choice.predicted_victim == Some(victim)
+                                && evaluated.choice.flight_ticks <= MAX_FLIGHT
                         })
                     };
                     let hit = hit_at(bearing).or_else(|| {
@@ -2084,8 +2108,8 @@ impl TargetingPolicy {
                     if !running() {
                         return decision.waiting(WaitReason::Cancelled);
                     }
-                    hit.contact_before_target = contact_for(&hit);
-                    hit.reason = ShotReason::Hit;
+                    hit.choice.contact_before_target = contact_for_points(&hit.points);
+                    hit.choice.reason = ShotReason::Hit;
                     let hit = centre_hit(hit, &mut short);
                     return finish_hit(short, hit);
                 }
@@ -2109,15 +2133,18 @@ impl TargetingPolicy {
                     )
                 })
                 .collect::<Vec<_>>();
-            let screen = screen::Screen {
-                start: Vec2::new(f64::from(start.x), f64::from(start.y)),
-                targets: &targets,
+            let screen = screen::Screen::new(
+                Vec2::new(f64::from(start.x), f64::from(start.y)),
+                &targets,
                 map,
                 correction,
-                world: self.world,
-                target_radius: self.settings.target_radius,
-                horizon: max_samples - 1,
-            };
+                self.world,
+                self.settings.target_radius,
+                max_samples - 1,
+                state.energy_outlook,
+                self.settings.flight_cost_scale,
+                self.settings.velocity_cost_ticks,
+            );
             let thin =
                 !extra.is_empty() && experiment.is_some_and(|experiment| experiment.thin_screen);
             let half;
@@ -2129,9 +2156,7 @@ impl TargetingPolicy {
                 half = coarse
                     .iter()
                     .copied()
-                    .filter(|&(_, angle)| {
-                        angle == 180 || (angle + 180) % (2 * angle_step as i32) == 0
-                    })
+                    .filter(|&(_, angle)| (angle + 180) % (2 * angle_step as i32) == 0)
                     .collect::<Vec<_>>();
                 (half.as_slice(), 2 * angle_step as i32)
             } else {
@@ -2177,7 +2202,7 @@ impl TargetingPolicy {
             } else {
                 ranked.len().min(8)
             };
-            for batch in [&ranked[..first], &ranked[first..]] {
+            for (batch_idx, batch) in [&ranked[..first], &ranked[first..]].into_iter().enumerate() {
                 if batch.is_empty() {
                     continue;
                 }
@@ -2190,18 +2215,34 @@ impl TargetingPolicy {
                 let pool = if extra.is_empty() {
                     checked.as_slice()
                 } else {
-                    if !checked.iter().any(&race_safe) {
+                    let is_last_batch = batch_idx == 1 || ranked[first..].is_empty();
+                    if !is_last_batch
+                        && !checked.iter().any(|evaluated| race_safe(&evaluated.choice))
+                    {
                         continue;
                     }
                     combined = add_extra(&checked);
                     combined.as_slice()
                 };
                 if let Some(mut hit) = rank_hits(pool, &mut shortlisted) {
-                    hit.contact_before_target = contact_for(&hit);
+                    hit.choice.contact_before_target = contact_for_points(&hit.points);
                     if !running() {
                         return decision.waiting(WaitReason::Cancelled);
                     }
-                    hit.reason = ShotReason::Hit;
+                    hit.choice.reason = ShotReason::Hit;
+                    let hit = centre_hit(hit, &mut shortlisted);
+                    return finish_hit(shortlisted, hit);
+                }
+            }
+            if !extra.is_empty() {
+                let mut shortlisted = decision.clone();
+                let combined = add_extra(&checked);
+                if let Some(mut hit) = rank_hits(&combined, &mut shortlisted) {
+                    hit.choice.contact_before_target = contact_for_points(&hit.points);
+                    if !running() {
+                        return decision.waiting(WaitReason::Cancelled);
+                    }
+                    hit.choice.reason = ShotReason::Hit;
                     let hit = centre_hit(hit, &mut shortlisted);
                     return finish_hit(shortlisted, hit);
                 }
@@ -2214,8 +2255,8 @@ impl TargetingPolicy {
         let refinement = refinement_controls(
             candidates.iter().map(|shot| {
                 (
-                    (shot.velocity, shot.angle_degrees as i32),
-                    shot.miss_distance,
+                    (shot.choice.velocity, shot.choice.angle_degrees as i32),
+                    shot.choice.miss_distance,
                 )
             }),
             is_known,
@@ -2235,18 +2276,18 @@ impl TargetingPolicy {
         // Deliberately repeating an already-observed shot supplies no new field information,
         // so rank only candidates with unknown outcomes when any exist. If every legal
         // candidate is known, fall back to the full pool rather than skipping the shot.
-        let mut pool: Vec<ShotChoice> = candidates
-            .iter()
-            .filter(|candidate| !state.is_known_shot(candidate.velocity, candidate.angle_degrees))
-            .copied()
-            .collect();
-        if pool.is_empty() {
-            pool = candidates.clone();
+        let mut pool = candidates;
+        if pool.iter().any(|candidate| {
+            !state.is_known_shot(candidate.choice.velocity, candidate.choice.angle_degrees)
+        }) {
+            pool.retain(|candidate| {
+                !state.is_known_shot(candidate.choice.velocity, candidate.choice.angle_degrees)
+            });
         }
 
         if let Some(mut best_hit) = rank_hits(&pool, &mut decision) {
-            best_hit.contact_before_target = contact_for(&best_hit);
-            best_hit.reason = ShotReason::Hit;
+            best_hit.choice.contact_before_target = contact_for_points(&best_hit.points);
+            best_hit.choice.reason = ShotReason::Hit;
             let best_hit = centre_hit(best_hit, &mut decision);
             return finish_hit(decision, best_hit);
         }
@@ -2258,28 +2299,46 @@ impl TargetingPolicy {
             return decision.waiting(WaitReason::FlexRestriction);
         }
 
+        let need_probes = self.settings.information_threshold.is_finite();
+        let mut coverage_populated = false;
+        let populate_pool_coverage = |pool: &mut [Evaluated]| {
+            if self.pool.is_some() {
+                pool.par_iter_mut().for_each(|evaluated| {
+                    populate_coverage(&mut evaluated.choice, &evaluated.points)
+                });
+            } else {
+                for evaluated in pool {
+                    populate_coverage(&mut evaluated.choice, &evaluated.points);
+                }
+            }
+        };
+
         // Score first and only check the candidates that could win. Reverse the input to
         // preserve max_by's last-wins tie order for information shots.
-        let mut probes: Vec<_> = pool
-            .iter()
-            .rev()
-            .filter(|candidate| {
-                candidate.miss_distance < 1.0e9
-                    && candidate.information_score >= self.settings.information_threshold
-            })
-            .copied()
-            .collect();
-        probes.sort_by(|left, right| {
-            (right.information_score / f64::from(right.velocity))
-                .total_cmp(&(left.information_score / f64::from(left.velocity)))
-        });
-        for mut probe in probes {
-            if !running() {
-                return decision.waiting(WaitReason::Cancelled);
-            }
-            if !contact_for(&probe) {
-                probe.reason = ShotReason::Information;
-                return decision.firing(probe);
+        if need_probes {
+            populate_pool_coverage(&mut pool);
+            coverage_populated = true;
+            let mut probes: Vec<_> = pool
+                .iter()
+                .rev()
+                .filter(|candidate| {
+                    candidate.choice.miss_distance < 1.0e9
+                        && candidate.choice.information_score >= self.settings.information_threshold
+                })
+                .collect();
+            probes.sort_by(|left, right| {
+                (right.choice.information_score / f64::from(right.choice.velocity))
+                    .total_cmp(&(left.choice.information_score / f64::from(left.choice.velocity)))
+            });
+            for probe in probes {
+                if !running() {
+                    return decision.waiting(WaitReason::Cancelled);
+                }
+                if !contact_for_points(&probe.points) {
+                    let mut choice = probe.choice;
+                    choice.reason = ShotReason::Information;
+                    return decision.firing(choice);
+                }
             }
         }
 
@@ -2288,28 +2347,32 @@ impl TargetingPolicy {
         if energy < APPROACH_MIN_ENERGY {
             return decision.waiting(WaitReason::LowEnergy);
         }
+        if !coverage_populated {
+            populate_pool_coverage(&mut pool);
+        }
         pool.sort_by(|left, right| {
-            (left.miss_distance + self.settings.coverage_penalty * left.covered_fraction)
+            (left.choice.miss_distance
+                + self.settings.coverage_penalty * left.choice.covered_fraction)
                 .total_cmp(
-                    &(right.miss_distance
-                        + self.settings.coverage_penalty * right.covered_fraction),
+                    &(right.choice.miss_distance
+                        + self.settings.coverage_penalty * right.choice.covered_fraction),
                 )
-                .then_with(|| left.velocity.cmp(&right.velocity))
+                .then_with(|| left.choice.velocity.cmp(&right.choice.velocity))
         });
         let mut fallback = None;
         for shot in &pool {
             if !running() {
                 return decision.waiting(WaitReason::Cancelled);
             }
-            if !contact_for(shot) {
-                fallback = Some(*shot);
+            if !contact_for_points(&shot.points) {
+                fallback = Some(shot.choice);
                 break;
             }
         }
         let Some(seed) = fallback.or_else(|| {
             pool.first().map(|shot| ShotChoice {
                 contact_before_target: true,
-                ..*shot
+                ..shot.choice
             })
         }) else {
             return decision.waiting(WaitReason::NoCandidate);
@@ -2323,22 +2386,27 @@ impl TargetingPolicy {
             let refined = check_refined(velocity, angle, victim, observed_tick)?;
             decision.hits += 1;
             decision.top_hits.push(hit_summary(
-                &refined,
+                &refined.choice,
                 victim,
                 &self.settings,
                 &kills,
-                state.clock_ms.map(|now| impact_ms(&refined, now)),
+                state.clock_ms.map(|now| impact_ms(&refined.choice, now)),
             ));
             Some(refined)
         };
         if seed.velocity >= fractional::MIN_SPEED
             && seed.miss_distance <= fractional::MAX_APPROACH_DISTANCE
-            && let Some((angle, victim)) =
-                fractional::centered_angle(seed.angle_degrees, own_id, &eligible_targets, |angle| {
+            && let Some((angle, victim)) = fractional::centered_angle(
+                seed.angle_degrees,
+                own_id,
+                &eligible_targets,
+                max_samples,
+                |angle, samples| {
                     running()
-                        .then(|| simulate_with(seed.velocity, angle, &[], max_samples))
+                        .then(|| simulate_with(seed.velocity, angle, &[], samples))
                         .flatten()
-                })
+                },
+            )
             && let Some(refined) = confirm(seed.velocity, angle, victim, None)
         {
             return finish_hit(decision, refined);
@@ -2370,6 +2438,12 @@ impl TargetingPolicy {
         }
         decision.firing(seed)
     }
+}
+
+#[derive(Clone)]
+struct Evaluated {
+    choice: ShotChoice,
+    points: Vec<Point>,
 }
 
 type ShotControl = (i32, i32);
@@ -2416,29 +2490,57 @@ fn closest_path_passage(target: &Vec2, points: &[Point], target_radius: f64) -> 
 }
 
 fn closest_segment_passage(target: &Vec2, points: &[Point]) -> (f64, usize, f64) {
-    points
-        .windows(2)
-        .enumerate()
-        .map(|(index, segment)| {
-            let start = Vec2::new(f64::from(segment[0].x), f64::from(segment[0].y));
-            let delta = Vec2::new(
-                f64::from(segment[1].x) - start.x,
-                f64::from(segment[1].y) - start.y,
-            );
-            let fraction = if delta.norm_squared() == 0.0 {
-                0.0
-            } else {
-                (((target.x - start.x) * delta.x + (target.y - start.y) * delta.y)
-                    / delta.norm_squared())
-                .clamp(0.0, 1.0)
-            };
-            let distance = ((target.x - start.x - fraction * delta.x).powi(2)
-                + (target.y - start.y - fraction * delta.y).powi(2))
-            .sqrt();
-            (distance, index, fraction)
-        })
-        .min_by(|left, right| left.0.total_cmp(&right.0))
-        .unwrap_or((f64::INFINITY, 0, 0.0))
+    let mut best_dist_sq = f64::INFINITY;
+    let mut best_index = 0;
+    let mut best_fraction = 0.0;
+    for (index, segment) in points.windows(2).enumerate() {
+        let sx = f64::from(segment[0].x);
+        let sy = f64::from(segment[0].y);
+        let dx = f64::from(segment[1].x) - sx;
+        let dy = f64::from(segment[1].y) - sy;
+        let len_sq = dx * dx + dy * dy;
+        let ox = target.x - sx;
+        let oy = target.y - sy;
+        let fraction = if len_sq == 0.0 {
+            0.0
+        } else {
+            ((ox * dx + oy * dy) / len_sq).clamp(0.0, 1.0)
+        };
+        let rx = ox - fraction * dx;
+        let ry = oy - fraction * dy;
+        let dist_sq = rx * rx + ry * ry;
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best_index = index;
+            best_fraction = fraction;
+        }
+    }
+    (best_dist_sq.sqrt(), best_index, best_fraction)
+}
+
+fn closest_segment_distance_sq(target: &Vec2, points: &[Point]) -> f64 {
+    let mut best_dist_sq = f64::INFINITY;
+    for segment in points.windows(2) {
+        let sx = f64::from(segment[0].x);
+        let sy = f64::from(segment[0].y);
+        let dx = f64::from(segment[1].x) - sx;
+        let dy = f64::from(segment[1].y) - sy;
+        let len_sq = dx * dx + dy * dy;
+        let ox = target.x - sx;
+        let oy = target.y - sy;
+        let fraction = if len_sq == 0.0 {
+            0.0
+        } else {
+            ((ox * dx + oy * dy) / len_sq).clamp(0.0, 1.0)
+        };
+        let rx = ox - fraction * dx;
+        let ry = oy - fraction * dy;
+        let dist_sq = rx * rx + ry * ry;
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+        }
+    }
+    best_dist_sq
 }
 
 fn first_circle_entry(center: &Vec2, radius: f64, points: &[Point]) -> Option<f64> {
@@ -3500,6 +3602,40 @@ mod tests {
         let with_screen = short_search.decide(&state, 25.0);
         state.map_belief.as_mut().unwrap().paths_fitted = None;
         assert_eq!(with_screen, short_search.decide(&state, 25.0));
+    }
+
+    #[test]
+    fn mature_screen_weighs_wait_ticks_so_affordable_hits_are_not_crowded_out() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 450.0, y: 100.0 });
+        let mut belief = MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 900.0,
+                    y: 650.0,
+                    radius: 30.0,
+                    mass: 2700.0,
+                }],
+            },
+            None,
+        );
+        belief.paths_fitted = Some(96);
+        state.set_map_belief(Some(belief));
+        // Current energy is 8 (wait_ticks == 0 for speed <= 8), while searching up to 30
+        // (speeds 20..=30 have wait_ticks = 180..=330 and would fill the top-8 without wait_ticks).
+        state.set_energy_outlook(Some(EnergyOutlook {
+            energy: 8.0,
+            per_step: 4.0 / 60.0,
+        }));
+        let decision = TargetingPolicy::default().decide(&state, 30.0);
+        let choice = decision.choice.expect("a hit exists");
+        assert_eq!(choice.predicted_victim, Some(2));
+        assert!(
+            choice.velocity <= 12,
+            "screen must include affordable low-wait shots in top-8 shortlist, got {choice:?}"
+        );
     }
 
     #[test]
