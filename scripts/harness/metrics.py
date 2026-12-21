@@ -8,7 +8,10 @@ controller only). Only the played rounds 1..R count; every rate is per minute of
 (the configured round length). Shots still in flight at a round end get no `shot_fin`, so long
 late flights are missing from `flight_ticks`. A game where a player left during play is skipped.
 `kills_per_deliberate_launch` includes all referee-credited kills in its numerator, including
-debris kills. It measures scoring yield per deliberate launch.
+debris kills. It measures scoring yield per deliberate launch; `kills_per_finished_launch` divides
+by deliberate launches that finished before being overwritten or truncated by round end, and
+`eviction_rate` tracks the share of deliberate launches overwritten mid-air in the server's
+per-player circular projectile ring (default 16 slots, 10 overwritten per own death).
 
 Each metric is reported for the whole game and per phase: `--phases 0,20,60` splits every round
 by seconds since its start into 0-20 and 20-60 (keys `kills_per_min@0-20`, ...), and the rounds
@@ -36,10 +39,75 @@ def referee(path):
     return rows
 
 
+DEFAULT_SHOT_SLOTS = 16
+
+
 def is_debris(angle, velocity):
     """The bot's own rule (src/players.rs `is_debris`): a kill launches ten debris shots owned by
     the victim, at the server's debris speed 3 and a random fractional angle."""
     return velocity == 3.0 and angle % 1 != 0
+
+
+def shot_slots(rows, meta):
+    """Per-player projectile ring capacity from referee start fields or server argv (default 16)."""
+    for kind, fields in rows:
+        if kind == "start" and "shots" in fields:
+            return int(fields["shots"])
+    argv = meta.get("server_argv") or []
+    for i, arg in enumerate(argv[:-1]):
+        if arg in ("shots", "--shots", "-s"):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                pass
+    return DEFAULT_SHOT_SLOTS
+
+
+def replay_shot_ring(shot_events, slot_count=DEFAULT_SHOT_SLOTS, round_for=None):
+    """Replay the server's per-player circular shot ring to separate finishes from evictions.
+
+    `shot_events` must be sequence-ordered inbound `(ts, kind, angle, velocity, ticks)` tuples for
+    the focal player, including kill debris. Returns `(begins, fins, evictions)` where:
+    - `begins` holds `(launch_ts, velocity)` for deliberate launches,
+    - `fins` holds `(launch_ts, ticks)` for completed deliberate launches, and
+    - `evictions` holds `(launch_ts, by_debris)` for deliberate launches overwritten mid-air.
+    """
+    begins, fins, evictions = [], [], []
+    active = {}
+    ordinal = 0
+    current_round = None
+    for ts, kind, angle, velocity, ticks in shot_events:
+        debris = is_debris(angle, velocity)
+        if kind == "shot_fin":
+            match = next(
+                (n for n, shot in active.items() if shot[1] == angle and shot[2] == velocity),
+                None,
+            )
+            if match is not None:
+                begin_ts, _, _, was_debris = active.pop(match)
+                if not was_debris:
+                    fins.append((begin_ts, ticks))
+            elif not debris:
+                fins.append((ts - ticks * 1000 / 60, ticks))
+            continue
+
+        if round_for is not None:
+            rnd = round_for(ts)
+            if rnd is None:
+                continue
+            if rnd != current_round:
+                active.clear()
+                ordinal = 0
+                current_round = rnd
+
+        ordinal += 1
+        overwritten = active.pop(ordinal - slot_count, None)
+        if overwritten is not None and not overwritten[3]:
+            evictions.append((overwritten[0], debris))
+        active[ordinal] = (ts, angle, velocity, debris)
+        if not debris:
+            begins.append((ts, velocity))
+    return begins, fins, evictions
 
 
 def budget_metrics(db):
@@ -68,24 +136,27 @@ def budget_metrics(db):
     return commands, deferrals
 
 
-def capture(path):
+def capture(path, slot_count=DEFAULT_SHOT_SLOTS, round_for=None):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     own = {json.loads(e)["event"]["player_id"]
            for (e,) in db.execute("select event_json from events where event_type='own_id'")}
     if len(own) != 1:
         raise ValueError(f"{path}: own ids {own}")
     own = own.pop()
-    begins, fins = [], []
-    for ts, kind, e in db.execute("select timestamp_unix_ms, event_type, event_json from events "
-                                  "where event_type in ('shot_begin', 'shot_fin')"):
+    shot_events = []
+    for ts, kind, e in db.execute(
+        "select timestamp_unix_ms, event_type, event_json from events "
+        "where direction='inbound' and event_type in ('shot_begin', 'shot_fin') "
+        "order by sequence"
+    ):
         ev = json.loads(e)["event"]
-        if ev["player_id"] != own or is_debris(ev["angle"], ev["velocity"]):
+        if ev["player_id"] != own:
             continue
-        if kind == "shot_begin":
-            begins.append((ts, ev["velocity"]))
-        else:
-            ticks = len(ev["points"]) - 1
-            fins.append((ts - ticks * 1000 / 60, ticks))  # the server records one point a step
+        ticks = len(ev["points"]) - 1 if kind == "shot_fin" else None
+        shot_events.append((ts, kind, ev["angle"], ev["velocity"], ticks))
+    begins, fins, evictions = replay_shot_ring(
+        shot_events, slot_count=slot_count, round_for=round_for
+    )
     lateness = []
     has_firing = False
     for ts, data in db.execute("select timestamp_unix_ms, data_json from diagnostics "
@@ -96,7 +167,7 @@ def capture(path):
             lateness.append((ts, rec["lateness_ticks"]))
     commands, deferrals = budget_metrics(db)
     db.close()
-    return own, begins, fins, lateness, has_firing, commands, deferrals
+    return own, begins, fins, evictions, lateness, has_firing, commands, deferrals
 
 
 def game_row(game_dir, bounds):
@@ -113,13 +184,6 @@ def game_row(game_dir, bounds):
     if left:  # a player missing from the paired game changes both layout and opposition
         raise ValueError(f"{game_dir}: left during play: {left}")
     focal = [int(f["slot"]) for k, f in rows if k == "name" and f["name"] == "Einstein"][-1]
-    own, begins, fins, lateness, has_firing, commands, deferrals = capture(game_dir / "einstein.sqlite3")
-    if own != focal:
-        raise ValueError(f"{game_dir}: capture own id {own}, server slot {focal}")
-    # Exposure is the configured round length (game time: the server plays a fixed number of
-    # steps per round); the wall length of each round is kept to show stalls.
-    roundtime = float(next(f["roundtime"] for k, f in rows if k == "start"))
-    wall = [(end[r] - start[r]) / 1000 for r in played]
 
     def place(ts):
         """(round, seconds into it) of a capture time, or None outside play."""
@@ -127,6 +191,18 @@ def game_row(game_dir, bounds):
             if start[r] <= ts <= end[r]:
                 return r, (ts - start[r]) / 1000
         return None
+
+    own, begins, fins, evictions, lateness, has_firing, commands, deferrals = capture(
+        game_dir / "einstein.sqlite3",
+        slot_count=shot_slots(rows, meta),
+        round_for=lambda ts: (p[0] if (p := place(ts)) is not None else None),
+    )
+    if own != focal:
+        raise ValueError(f"{game_dir}: capture own id {own}, server slot {focal}")
+    # Exposure is the configured round length (game time: the server plays a fixed number of
+    # steps per round); the wall length of each round is kept to show stalls.
+    roundtime = float(next(f["roundtime"] for k, f in rows if k == "start"))
+    wall = [(end[r] - start[r]) / 1000 for r in played]
 
     kills, deaths = [], []
     for k, f in rows:
@@ -139,6 +215,7 @@ def game_row(game_dir, bounds):
             deaths.append(at)
     shots = [(place(ts), v) for ts, v in begins]
     flights = [(place(ts), t) for ts, t in fins]
+    evicted = [(place(ts), by_debris) for ts, by_debris in evictions]
     late = [(place(ts), x) for ts, x in lateness]
     sent = [(place(ts), kind, size) for ts, kind, size in commands]
     deferred = [place(ts) for ts in deferrals]
@@ -163,13 +240,18 @@ def game_row(game_dir, bounds):
         k = [p for at, p in kills if inside(at)]
         s = [v for at, v in shots if at and inside(at)]
         fl = [t for at, t in flights if at and inside(at)]
+        ev = [by_debris for at, by_debris in evicted if at and inside(at)]
         lt = [x for at, x in late if at and inside(at)]
         out[f"kills_per_min{suffix}"] = len(k) / minutes
         out[f"points_per_min{suffix}"] = sum(k) / minutes
         out[f"deaths_per_min{suffix}"] = sum(1 for at in deaths if inside(at)) / minutes
         out[f"shots_per_min{suffix}"] = len(s) / minutes
         out[f"kills_per_deliberate_launch{suffix}"] = len(k) / len(s) if s else None
+        out[f"kills_per_finished_launch{suffix}"] = len(k) / len(fl) if fl else None
+        out[f"eviction_rate{suffix}"] = len(ev) / len(s) if s else None
+        out[f"debris_eviction_rate{suffix}"] = sum(ev) / len(s) if s else None
         out[f"energy_per_shot{suffix}"] = st.fmean(s) if s else None
+        out[f"kills_per_100_energy{suffix}"] = 100 * len(k) / sum(s) if sum(s) > 0 else None
         out[f"flight_ticks{suffix}"] = st.fmean(fl) if fl else None
         out[f"late_ticks{suffix}"] = st.fmean(lt) if lt else None
         out[f"late_share{suffix}"] = sum(x >= 1 for x in lt) / len(lt) if lt else None

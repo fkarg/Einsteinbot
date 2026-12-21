@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import paired_compare  # noqa: E402  (scripts/paired_compare.py)
 
 METRICS = ["kills_per_min", "deaths_per_min", "points_per_min", "shots_per_min", "kills_per_deliberate_launch",
-           "energy_per_shot", "flight_ticks", "late_ticks", "late_share", "shot_bytes_per_command",
+           "kills_per_finished_launch", "eviction_rate", "energy_per_shot", "kills_per_100_energy",
+           "flight_ticks", "late_ticks", "late_share", "shot_bytes_per_command",
            "shot_and_poll_bytes_per_min", "hit_deferrals_per_min"]
 
 
