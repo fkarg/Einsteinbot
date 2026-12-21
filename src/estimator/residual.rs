@@ -107,6 +107,24 @@ pub struct ResidualCorrection {
     pub model: ResidualModel,
 }
 
+impl ResidualCorrection {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
+    }
+
+    /// Whether `self` and `other` hold the same correction raster.
+    pub(crate) fn same_field(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+            || (self.rows == other.rows
+                && self.max_magnitude == other.max_magnitude
+                && self.length == other.length
+                && self.origin == other.origin
+                && self.inv_cell == other.inv_cell
+                && self.nx == other.nx
+                && self.values.as_ref() == other.values.as_ref())
+    }
+}
+
 /// 1-cell register cursor for sequential trajectory queries along a `ResidualCorrection`.
 pub struct ResidualCursor<'a> {
     correction: &'a ResidualCorrection,

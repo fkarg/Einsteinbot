@@ -9,8 +9,8 @@ use crate::coverage::path_cells;
 use crate::estimator::{ResidualCorrection, ResidualGate, ResidualModel};
 use crate::flex::{self, FlexRules};
 use crate::in_flight::{
-    DEFAULT_STEP_RATE, FIRE_LATENCY_MS, InFlightShot, PredictedKill, SHOT_SLOTS, doom_probability,
-    predict_kills,
+    DEFAULT_STEP_RATE, FIRE_LATENCY_MS, FlightPaths, InFlightShot, PredictedKill, SHOT_SLOTS,
+    doom_probability, predict_kills, predict_kills_cached,
 };
 use crate::map::{PlanetMap, Vec2};
 use crate::players::{PlayerLedger, SPAWN_ENERGY};
@@ -1243,6 +1243,23 @@ impl TargetingPolicy {
         self.choose_with_check(state, energy, || true)
     }
 
+    pub fn decide_with_flight_paths(
+        &self,
+        state: &BotState,
+        energy: f64,
+        flight_paths: &mut FlightPaths,
+    ) -> Decision {
+        self.choose_with_start(
+            state,
+            energy,
+            None,
+            || true,
+            || {},
+            None,
+            Some(flight_paths),
+        )
+    }
+
     /// Offline targeting experiment. Reuse paths only when the caller can establish that
     /// preparation used the same field, residual correction and simulation settings.
     pub fn decide_with_cached_candidates(
@@ -1260,7 +1277,7 @@ impl TargetingPolicy {
             work: CandidateCounters::default(),
         };
         let decision =
-            self.choose_with_start(state, energy, None, || true, || {}, Some(&experiment));
+            self.choose_with_start(state, energy, None, || true, || {}, Some(&experiment), None);
         (decision, experiment.work.measurement())
     }
 
@@ -1270,9 +1287,10 @@ impl TargetingPolicy {
         energy: f64,
         running: &std::sync::atomic::AtomicBool,
     ) -> Decision {
-        self.decide_on_worker(state, energy, None, running, || {})
+        self.decide_on_worker(state, energy, None, running, || {}, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decide_on_worker_with_cached_candidates(
         &self,
         state: &BotState,
@@ -1281,6 +1299,7 @@ impl TargetingPolicy {
         running: &std::sync::atomic::AtomicBool,
         on_start: impl FnOnce() + Send,
         routes: (&[PreparedRoute], bool),
+        flight_paths: Option<&mut FlightPaths>,
     ) -> (Decision, CandidateSearchWork) {
         let experiment = CandidateExperiment {
             routes: routes.0,
@@ -1295,6 +1314,7 @@ impl TargetingPolicy {
             || running.load(std::sync::atomic::Ordering::Relaxed),
             on_start,
             Some(&experiment),
+            flight_paths,
         );
         (decision, experiment.work.measurement())
     }
@@ -1306,6 +1326,7 @@ impl TargetingPolicy {
         budget: Option<&CommandPlanner>,
         running: &std::sync::atomic::AtomicBool,
         on_start: impl FnOnce() + Send,
+        flight_paths: Option<&mut FlightPaths>,
     ) -> Decision {
         self.choose_with_start(
             state,
@@ -1314,6 +1335,7 @@ impl TargetingPolicy {
             || running.load(std::sync::atomic::Ordering::Relaxed),
             on_start,
             None,
+            flight_paths,
         )
     }
 
@@ -1323,9 +1345,10 @@ impl TargetingPolicy {
         energy: f64,
         running: impl Fn() -> bool + Sync,
     ) -> Decision {
-        self.choose_with_start(state, energy, None, running, || {}, None)
+        self.choose_with_start(state, energy, None, running, || {}, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn choose_with_start(
         &self,
         state: &BotState,
@@ -1334,11 +1357,21 @@ impl TargetingPolicy {
         running: impl Fn() -> bool + Sync,
         on_start: impl FnOnce() + Send,
         experiment: Option<&CandidateExperiment<'_>>,
+        mut flight_paths: Option<&mut FlightPaths>,
     ) -> Decision {
         let choose = || {
             on_start();
-            let search =
-                |step| self.choose_candidates(state, energy, budget, &running, experiment, step);
+            let mut search = |step| {
+                self.choose_candidates(
+                    state,
+                    energy,
+                    budget,
+                    &running,
+                    experiment,
+                    step,
+                    flight_paths.as_deref_mut(),
+                )
+            };
             if !self.settings.experiment_widen {
                 return search(self.settings.angle_step_degrees);
             }
@@ -1373,6 +1406,7 @@ impl TargetingPolicy {
         (energy.floor() as i32).min(if blind_duel { 10 } else { 50 })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn choose_candidates(
         &self,
         state: &BotState,
@@ -1381,6 +1415,7 @@ impl TargetingPolicy {
         running: &(impl Fn() -> bool + Sync),
         experiment: Option<&CandidateExperiment<'_>>,
         step: u16,
+        mut flight_paths: Option<&mut FlightPaths>,
     ) -> Decision {
         use std::sync::atomic::Ordering::Relaxed;
         let mut decision = Decision::default();
@@ -1449,19 +1484,41 @@ impl TargetingPolicy {
             .iter()
             .map(|(&id, position)| (id, Vec2::new(f64::from(position.x), f64::from(position.y))))
             .collect::<Vec<_>>();
+        if let Some(paths) = flight_paths.as_deref_mut()
+            && state.clock_ms.is_some()
+        {
+            paths.prepare_for(map, correction, self.world, &state.in_flight);
+        }
         // Forecast our own projectiles to avoid firing again at a covered target.
         let mut kills = match state.clock_ms {
-            Some(now_ms) if state.has_own_projectile() => predict_kills(
-                map,
-                correction,
-                &state.own_projectiles().cloned().collect::<Vec<_>>(),
-                &players,
-                now_ms,
-                state.step_rate(),
-                self.world,
-                max_samples,
-                self.settings.target_radius,
-            ),
+            Some(now_ms) if state.has_own_projectile() => {
+                let own_shots = state.own_projectiles().cloned().collect::<Vec<_>>();
+                match flight_paths.as_deref_mut() {
+                    Some(paths) => predict_kills_cached(
+                        map,
+                        correction,
+                        &own_shots,
+                        &players,
+                        now_ms,
+                        state.step_rate(),
+                        self.world,
+                        |_| max_samples,
+                        self.settings.target_radius,
+                        paths,
+                    ),
+                    None => predict_kills(
+                        map,
+                        correction,
+                        &own_shots,
+                        &players,
+                        now_ms,
+                        state.step_rate(),
+                        self.world,
+                        max_samples,
+                        self.settings.target_radius,
+                    ),
+                }
+            }
             _ => Vec::new(),
         };
         if (self.settings.opponent_forecast || (geometry && rules.long_goodbye))
@@ -1474,17 +1531,31 @@ impl TargetingPolicy {
                 .filter(|shot| Some(shot.player_id) != state.own_id)
                 .cloned()
                 .collect::<Vec<_>>();
-            let predicted = predict_kills(
-                map,
-                correction,
-                &others,
-                &players,
-                now_ms,
-                state.step_rate(),
-                self.world,
-                max_samples,
-                self.settings.target_radius,
-            );
+            let predicted = match flight_paths.as_deref_mut() {
+                Some(paths) => predict_kills_cached(
+                    map,
+                    correction,
+                    &others,
+                    &players,
+                    now_ms,
+                    state.step_rate(),
+                    self.world,
+                    |_| max_samples,
+                    self.settings.target_radius,
+                    paths,
+                ),
+                None => predict_kills(
+                    map,
+                    correction,
+                    &others,
+                    &players,
+                    now_ms,
+                    state.step_rate(),
+                    self.world,
+                    max_samples,
+                    self.settings.target_radius,
+                ),
+            };
             kills.extend_from_slice(&predicted);
             decision.opponent_forecast = Some(OpponentForecast {
                 shots: others.len(),
@@ -2894,8 +2965,9 @@ mod tests {
         tight.budget().set_step_rate(0.001, now);
         // Seven bytes fit "v NN\n0\n", but cannot carry the original angle.
         assert!(tight.budget().try_spend(505, 0.0, now));
-        let choose =
-            |planner| policy.choose_with_start(&state, 16.0, Some(planner), || true, || {}, None);
+        let choose = |planner| {
+            policy.choose_with_start(&state, 16.0, Some(planner), || true, || {}, None, None)
+        };
         assert_eq!(choose(&full).budget_angles, BudgetAngles::default());
         let decision = choose(&tight);
         assert_eq!(decision.choice, Some(original));
@@ -2944,14 +3016,15 @@ mod tests {
             planner
         };
         let early = with_credit(95);
-        let decision = policy.choose_with_start(&state, 16.0, Some(&early), || true, || {}, None);
+        let decision =
+            policy.choose_with_start(&state, 16.0, Some(&early), || true, || {}, None, None);
         assert_eq!(decision.budget_angles.tenth.unwrap().angle_degrees, 0.2);
         assert!(decision.budget_angles.whole.is_none());
         assert_eq!(decision.choice_for_budget(&early), Some(original));
 
         let moderate = with_credit(47);
         let decision =
-            policy.choose_with_start(&state, 16.0, Some(&moderate), || true, || {}, None);
+            policy.choose_with_start(&state, 16.0, Some(&moderate), || true, || {}, None, None);
         assert_eq!(
             decision.choice_for_budget(&moderate).unwrap().angle_degrees,
             0.2
@@ -4531,6 +4604,109 @@ mod tests {
         assert_eq!(
             decision.choice.unwrap().velocity,
             decision.top_hits[0].velocity
+        );
+    }
+
+    #[test]
+    fn flight_paths_cache_matches_fresh_opponent_forecast_across_decisions_and_belief_changes() {
+        let mut state = BotState::default();
+        state.observe_at(&ServerEvent::OwnId { player_id: 1 }, 1_000);
+        state.observe_at(
+            &ServerEvent::PlayerPosition {
+                player_id: 1,
+                x: 100.0,
+                y: 100.0,
+            },
+            1_000,
+        );
+        state.observe_at(
+            &ServerEvent::PlayerPosition {
+                player_id: 2,
+                x: 300.0,
+                y: 100.0,
+            },
+            1_000,
+        );
+        state.observe_at(
+            &ServerEvent::PlayerPosition {
+                player_id: 3,
+                x: 100.0,
+                y: 260.0,
+            },
+            1_000,
+        );
+        state.observe_at(
+            &ServerEvent::ShotBegin {
+                player_id: 3,
+                angle: 38.6598,
+                velocity: 10.0,
+            },
+            1_000,
+        );
+        // Add a debris burst from player 3 to confirm debris is cached too.
+        state.observe_at(
+            &ServerEvent::ShotBegin {
+                player_id: 3,
+                angle: 0.125,
+                velocity: 3.0,
+            },
+            1_020,
+        );
+        state.set_map_belief(Some(MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 500.0,
+                    y: 400.0,
+                    radius: 25.0,
+                    mass: 2000.0,
+                }],
+            },
+            None,
+        )));
+        let policy = TargetingPolicy::new(TargetingSettings {
+            opponent_forecast: true,
+            ..TargetingSettings::default()
+        });
+        let mut cache = FlightPaths::default();
+        for clock in [1_050, 1_150, 1_250] {
+            state.set_clock_ms(clock);
+            let fresh = policy.decide(&state, 20.0);
+            let cached = policy.decide_with_flight_paths(&state, 20.0, &mut cache);
+            assert_eq!(cached.choice, fresh.choice);
+            assert_eq!(cached.wait_reason, fresh.wait_reason);
+            assert_eq!(cached.own_doom, fresh.own_doom);
+            let cf = cached.opponent_forecast.as_ref().unwrap();
+            let ff = fresh.opponent_forecast.as_ref().unwrap();
+            assert_eq!(cf.shots, ff.shots);
+            assert_eq!(cf.kills, ff.kills);
+            assert_eq!(cf.doomed_skips, ff.doomed_skips);
+            assert_eq!(cf.energy_gains, ff.energy_gains);
+            assert_eq!(cache.len(), 2);
+        }
+
+        // Changing the belief invalidates cached flight paths and still matches fresh exactly.
+        state.set_map_belief(Some(MapBelief::new(
+            PlanetMap {
+                planets: vec![crate::protocol::Planet {
+                    x: 200.0,
+                    y: 180.0,
+                    radius: 22.0,
+                    mass: 3000.0,
+                }],
+            },
+            None,
+        )));
+        state.set_clock_ms(1_300);
+        let fresh = policy.decide(&state, 20.0);
+        let cached = policy.decide_with_flight_paths(&state, 20.0, &mut cache);
+        assert_eq!(cached.choice, fresh.choice);
+        assert_eq!(
+            cached.opponent_forecast.as_ref().unwrap().kills,
+            fresh.opponent_forecast.as_ref().unwrap().kills
+        );
+        assert_eq!(
+            cached.opponent_forecast.as_ref().unwrap().doomed_skips,
+            fresh.opponent_forecast.as_ref().unwrap().doomed_skips
         );
     }
 }

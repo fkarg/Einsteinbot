@@ -29,6 +29,11 @@ impl PreparedRoute {
     fn fractional(&self) -> bool {
         self.hit.angle_degrees.fract() != 0.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn victim(&self) -> u32 {
+        self.victim
+    }
 }
 
 /// Pareto order over energy, time and impact offset. The offset is a geometric

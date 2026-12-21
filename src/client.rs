@@ -70,8 +70,10 @@ pub fn run(config: &AppConfig) -> ClientResult<()> {
     run_with_route_preparation(
         config,
         wave.then(|| {
-            RoutePreparation::new(|settings, state, publish| {
-                crate::wave::prepare_with_samples(
+            let mut wave_cache = crate::wave::WaveCache::default();
+            RoutePreparation::new(move |key, settings, state, publish| {
+                wave_cache.prepare_with_samples(
+                    key,
                     settings,
                     state,
                     crate::wave::LIVE_SAMPLES,
@@ -755,6 +757,8 @@ fn run_session(
                         || own_death;
                     if own_life_ended && let Some(routes) = &mut routes {
                         routes.reset();
+                    } else if roster_changed && let Some(routes) = &mut routes {
+                        routes.roster_changed();
                     }
                     if own_life_ended || own_launch {
                         // Own launches and a new life change our energy and races: a search in
@@ -1533,6 +1537,7 @@ impl TargetWorker {
         let thread = std::thread::Builder::new()
             .name("target-session".into())
             .spawn(move || {
+                let mut local_flights = FlightPaths::default();
                 while let Ok((mut job, running)) = jobs.recv() {
                     let started = Instant::now();
                     let mut queue_delay = Duration::ZERO;
@@ -1612,6 +1617,7 @@ impl TargetWorker {
                                 &running,
                                 on_start,
                                 routes,
+                                Some(&mut local_flights),
                             );
                             cached_candidates = Some(work);
                             outcome
@@ -1622,6 +1628,7 @@ impl TargetWorker {
                                 job.budget_preview.as_ref(),
                                 &running,
                                 on_start,
+                                Some(&mut local_flights),
                             )
                         }
                     };

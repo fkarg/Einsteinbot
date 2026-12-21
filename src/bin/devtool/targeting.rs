@@ -3,7 +3,7 @@
 //! real player collision counts as a hit. Truth never reaches the policy.
 use crate::world::{Decision, World};
 use einsteinbot::estimator::{ResidualModel, residual_correction};
-use einsteinbot::in_flight::FIRE_LATENCY_MS;
+use einsteinbot::in_flight::{FIRE_LATENCY_MS, FlightPaths};
 use einsteinbot::map::{PlanetMap, Vec2};
 use einsteinbot::protocol::{Planet, Point, ServerEvent};
 use einsteinbot::simulation::{
@@ -527,7 +527,7 @@ pub fn replay_capture(
             .as_ref()
             .map(|b| b.belief(&paths_before(decisions[i].seq)))
     });
-    let run = |i: usize| -> Option<Outcome> {
+    let run = |i: usize, flight_paths: &mut FlightPaths| -> Option<Outcome> {
         let Decision {
             ts: dts, bot, data, ..
         } = &decisions[i];
@@ -559,7 +559,7 @@ pub fn replay_capture(
                 data["angle_step_degrees"].as_u64().unwrap_or(10) as u16;
             let policy = TargetingPolicy::new(policy_settings);
             let started = Instant::now();
-            let decision = policy.decide(&st, e);
+            let decision = policy.decide_with_flight_paths(&st, e, flight_paths);
             o.choose_ms += started.elapsed().as_secs_f64() * 1e3;
             o.forecast_us
                 .extend(decision.opponent_forecast.map(|forecast| forecast.micros));
@@ -598,26 +598,197 @@ pub fn replay_capture(
         }
         Some(o)
     };
-    par_map(decisions.len(), threads, run)
+    par_map_with(decisions.len(), threads, FlightPaths::default, run)
         .into_iter()
         .flatten()
         .collect()
 }
 
-/// `f(0..n)` on `threads` scoped threads, in order.
-pub fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// `f(0..n)` on `threads` scoped threads, in order, with per-thread state from `init`.
+fn par_map_with<S, T: Send>(
+    n: usize,
+    threads: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(usize, &mut S) -> T + Sync,
+) -> Vec<T> {
     let threads = threads.clamp(1, n.max(1));
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
     let chunk = n.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (t, slot) in out.chunks_mut(chunk).enumerate() {
+            let init = &init;
             let f = &f;
             s.spawn(move || {
+                let mut state = init();
                 for (k, v) in slot.iter_mut().enumerate() {
-                    *v = Some(f(t * chunk + k));
+                    *v = Some(f(t * chunk + k, &mut state));
                 }
             });
         }
     });
     out.into_iter().map(|v| v.unwrap()).collect()
+}
+
+/// `f(0..n)` on `threads` scoped threads, in order.
+pub fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    par_map_with(n, threads, || (), |i, ()| f(i))
+}
+
+#[test]
+#[ignore]
+fn bench_capture_186_opponent_forecast_interleaved() {
+    use einsteinbot::in_flight::predict_kills;
+
+    let world = crate::world::load(
+        "capture:186",
+        4000,
+        "/Users/felix/Coding/Einsteinbot/einsteinbot.sqlite3",
+    )
+    .unwrap();
+    let (_, fins) = history(&world);
+    let mut states: HashMap<&str, (BotState, usize)> = HashMap::new();
+    let mut at_decision: Vec<(BotState, usize)> = Vec::with_capacity(world.decisions.len());
+    for d in &world.decisions {
+        let (st, cur) = states.entry(&d.bot).or_default();
+        while *cur < world.events.len() && world.events[*cur].seq < d.seq {
+            let e = &world.events[*cur];
+            if e.bot.as_ref().is_none_or(|b| *b == d.bot) {
+                st.observe_at(&e.event, e.ts);
+            }
+            *cur += 1;
+        }
+        at_decision.push((st.clone(), *cur));
+    }
+    let paths_before = |seq: i64| -> Vec<ShotObservation> {
+        fins.iter()
+            .filter(|(s, _, _)| *s < seq)
+            .map(|(_, _, o)| o.clone())
+            .collect()
+    };
+    let beliefs: Vec<Option<MapBelief>> = world
+        .decisions
+        .iter()
+        .map(|d| {
+            (!d.data["map_belief"].is_null())
+                .then(|| BeliefRecord::recorded(&d.data).belief(&paths_before(d.seq)))
+        })
+        .collect();
+
+    let mut fresh_seq_us = Vec::new();
+    let mut cached_seq_us = Vec::new();
+    let mut fresh_burst_us = Vec::new();
+    let mut cached_burst_us = Vec::new();
+    let settings = TargetingSettings::default();
+    let mut same_belief_pairs = 0usize;
+    let mut seq_cache = FlightPaths::default();
+    let max_samples = settings.max_simulation_ticks;
+    for (i, d) in world.decisions.iter().enumerate() {
+        let Some(belief) = &beliefs[i] else { continue };
+        let (st0, _) = &at_decision[i];
+        if st0.own_id().is_none() {
+            continue;
+        }
+        if i > 0
+            && beliefs[i - 1]
+                .as_ref()
+                .is_some_and(|prev| prev.map == belief.map)
+        {
+            same_belief_pairs += 1;
+        }
+        let mut st = st0.clone();
+        st.set_map_belief(Some(belief.clone()));
+        st.set_clock_ms(d.ts);
+        let players = as_vec2(st.player_positions());
+        let all_in_flight: Vec<_> = serde_json::from_value::<
+            Vec<einsteinbot::in_flight::InFlightShot>,
+        >(st.diagnostic_snapshot()["in_flight"].clone())
+        .unwrap();
+        let others: Vec<_> = all_in_flight
+            .iter()
+            .filter(|s| Some(s.player_id) != st.own_id())
+            .cloned()
+            .collect();
+
+        let t = Instant::now();
+        let k_fresh = predict_kills(
+            &belief.map,
+            belief.residual_correction.as_ref(),
+            &others,
+            &players,
+            d.ts,
+            st.step_rate(),
+            WorldParameters::default(),
+            max_samples,
+            settings.target_radius,
+        );
+        fresh_seq_us.push(t.elapsed().as_micros() as u64);
+
+        let t = Instant::now();
+        let k_cached = seq_cache.predict_kills(
+            &belief.map,
+            belief.residual_correction.as_ref(),
+            &all_in_flight,
+            &others,
+            &players,
+            d.ts,
+            st.step_rate(),
+            WorldParameters::default(),
+            max_samples,
+            settings.target_radius,
+        );
+        cached_seq_us.push(t.elapsed().as_micros() as u64);
+        assert_eq!(k_fresh, k_cached);
+
+        // Simulate 4 follow-up decisions (200ms, 400ms, 600ms, 800ms later) on the same belief
+        // (e.g., energy waits, roster re-aims, or between estimator publications).
+        for step in 1..=4_i64 {
+            let now = d.ts + step * 200;
+            let t = Instant::now();
+            let k_f = predict_kills(
+                &belief.map,
+                belief.residual_correction.as_ref(),
+                &others,
+                &players,
+                now,
+                st.step_rate(),
+                WorldParameters::default(),
+                max_samples,
+                settings.target_radius,
+            );
+            fresh_burst_us.push(t.elapsed().as_micros() as u64);
+
+            let t = Instant::now();
+            let k_c = seq_cache.predict_kills(
+                &belief.map,
+                belief.residual_correction.as_ref(),
+                &all_in_flight,
+                &others,
+                &players,
+                now,
+                st.step_rate(),
+                WorldParameters::default(),
+                max_samples,
+                settings.target_radius,
+            );
+            cached_burst_us.push(t.elapsed().as_micros() as u64);
+            assert_eq!(k_f, k_c);
+        }
+    }
+    let stats = |mut v: Vec<u64>| -> (u64, u64, u64, f64) {
+        v.sort_unstable();
+        let n = v.len();
+        let q = |p: f64| v[((n as f64 - 1.0) * p).round() as usize];
+        let sum: u64 = v.iter().sum();
+        (q(0.5), q(0.95), *v.last().unwrap(), sum as f64 / 1000.0)
+    };
+    let (fp50, fp95, fmax, ftot) = stats(fresh_seq_us);
+    let (cp50, cp95, cmax, ctot) = stats(cached_seq_us);
+    let (bfp50, bfp95, bfmax, bftot) = stats(fresh_burst_us);
+    let (bcp50, bcp95, bcmax, bctot) = stats(cached_burst_us);
+    eprintln!(
+        "CAPTURE_186_FORECAST (same_belief_pairs={same_belief_pairs}/290)\n\
+         COLD/SEQ (belief changes): fresh p50={fp50}us p95={fp95}us max={fmax}us tot={ftot:.1}ms | cached p50={cp50}us p95={cp95}us max={cmax}us tot={ctot:.1}ms\n\
+         WARM/BURST (same belief, +200..800ms): fresh p50={bfp50}us p95={bfp95}us max={bfmax}us tot={bftot:.1}ms | cached p50={bcp50}us p95={bcp95}us max={bcmax}us tot={bctot:.1}ms ({:.1}x faster)",
+        bftot / bctot.max(0.001)
+    );
 }

@@ -205,6 +205,25 @@ impl SpawnCells {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         self.index(x, y).is_some_and(|i| self.cells[i] != 0)
     }
+
+    /// Whether every tile within `ACROSS` of each target is present in this mask.
+    pub fn covers_targets(&self, targets: impl IntoIterator<Item = Vec2>) -> bool {
+        let across_sq = ACROSS * ACROSS;
+        for target in targets {
+            let tx = tile(target.x);
+            let ty = tile(target.y);
+            for x in tx - 2..=tx + 2 {
+                for y in ty - 2..=ty + 2 {
+                    if cell_bounds(x, y).near_distance_sq(target) <= across_sq
+                        && !self.contains(x, y)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 fn cell_bounds(x: i32, y: i32) -> Rect {

@@ -69,7 +69,7 @@ pub struct PredictedTrajectory {
 /// Exact substep positions through the first planet or world exit, or through the first hit
 /// on the players given to `integrate`. The flight cache passes no players, so respawns need no
 /// new integration; prepared routes stop at their victim and are re-tested on later rosters.
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProjectilePath {
     positions: Vec<Vec2>,
     /// Per-tick `[min_x, max_x, min_y, max_y]` bounding box of `positions` chunks of `substeps_per_tick`.
@@ -78,6 +78,9 @@ pub(crate) struct ProjectilePath {
     terminated: bool,
     /// First player hit encountered during `integrate` when `stop_at` was non-empty.
     initial_hit: Option<(u32, usize)>,
+    /// Exact `(position, velocity, acceleration)` after the last substep when `!terminated`,
+    /// enabling bit-exact incremental extension as forecast horizons advance.
+    end_state: Option<(Vec2, Vec2, Vec2)>,
 }
 
 #[cfg(test)]
@@ -816,11 +819,12 @@ impl ProjectilePath {
         let max_ticks = samples.saturating_sub(1);
         let max_substeps = max_ticks * substeps_per_tick;
         let mut path = Self {
-            positions: Vec::with_capacity(max_substeps.min(256 * 25)),
-            tick_bounds: Vec::with_capacity(max_ticks.min(256)),
+            positions: Vec::with_capacity(max_substeps.min(64 * 25)),
+            tick_bounds: Vec::with_capacity(max_ticks.min(64)),
             substeps_per_tick,
             terminated: false,
             initial_hit: None,
+            end_state: None,
         };
         let mut left_source = false;
         let mut min_x = f64::INFINITY;
@@ -878,7 +882,126 @@ impl ProjectilePath {
         if sub_in_tick > 0 {
             path.tick_bounds.push([min_x, max_x, min_y, max_y]);
         }
+        if !path.terminated && stop_at.is_empty() {
+            path.end_state = Some((position, velocity, acceleration));
+        }
         Some(path)
+    }
+
+    /// Incrementally extend an unterminated, player-agnostic path to cover `samples` ticks.
+    /// Produces the bit-exact same substeps as integrating to `samples` from scratch.
+    pub(crate) fn extend(
+        &mut self,
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        world: WorldParameters,
+        samples: usize,
+    ) -> bool {
+        if self.covers(samples) {
+            return true;
+        }
+        if self.substeps_per_tick != world.substeps_per_tick {
+            return false;
+        }
+        if map.planets.len() >= SOA_MIN_PLANETS
+            && let Some(soa) = GravitySoa::from_planets(&map.planets)
+        {
+            let mut cursor = correction.map(ResidualCorrection::cursor);
+            return self.extend_with_field(world, samples, |position, check_collision| {
+                let (mut a, collision) = if check_collision {
+                    soa.acceleration_sample::<true>(position)
+                } else {
+                    soa.acceleration_sample::<false>(position)
+                }
+                .map_err(|error| error.to_string())?;
+                if let Some(cursor) = cursor.as_mut() {
+                    let c = cursor.at(position);
+                    a.x += c.x;
+                    a.y += c.y;
+                }
+                Ok((a, collision))
+            });
+        }
+        let mut cursor = correction.map(ResidualCorrection::cursor);
+        self.extend_with_field(world, samples, |position, check_collision| {
+            if check_collision {
+                field_with_cursor::<true, false>(map, cursor.as_mut(), position)
+            } else {
+                field_with_cursor::<false, false>(map, cursor.as_mut(), position)
+            }
+        })
+    }
+
+    fn extend_with_field(
+        &mut self,
+        world: WorldParameters,
+        samples: usize,
+        mut sample: impl FnMut(Vec2, bool) -> Result<(Vec2, Option<usize>), String>,
+    ) -> bool {
+        let Some((mut position, mut velocity, mut acceleration)) = self.end_state.take() else {
+            return false;
+        };
+        let substeps_per_tick = self.substeps_per_tick;
+        let target_substeps = self.substeps(samples);
+        let remaining = target_substeps.saturating_sub(self.positions.len());
+        if remaining == 0 {
+            self.end_state = Some((position, velocity, acceleration));
+            return true;
+        }
+        let start_len = self.positions.len();
+        let start_bounds = self.tick_bounds.len();
+        self.positions.reserve(remaining);
+        self.tick_bounds
+            .reserve(remaining.div_ceil(substeps_per_tick));
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut sub_in_tick = 0_usize;
+
+        for _ in 0..remaining {
+            let Ok(planet) = step_with_field(
+                &mut position,
+                &mut velocity,
+                &mut acceleration,
+                substeps_per_tick,
+                |p| sample(p, true),
+            ) else {
+                // Roll back partial extension on singularity so fallback stays exact.
+                self.positions.truncate(start_len);
+                self.tick_bounds.truncate(start_bounds);
+                return false;
+            };
+            if planet.is_some() {
+                self.terminated = true;
+                break;
+            }
+            self.positions.push(position);
+            min_x = min_x.min(position.x);
+            max_x = max_x.max(position.x);
+            min_y = min_y.min(position.y);
+            max_y = max_y.max(position.y);
+            sub_in_tick += 1;
+            if sub_in_tick == substeps_per_tick {
+                self.tick_bounds.push([min_x, max_x, min_y, max_y]);
+                min_x = f64::INFINITY;
+                max_x = f64::NEG_INFINITY;
+                min_y = f64::INFINITY;
+                max_y = f64::NEG_INFINITY;
+                sub_in_tick = 0;
+            }
+            if outside_world(position, world) {
+                self.terminated = true;
+                break;
+            }
+        }
+        if sub_in_tick > 0 {
+            self.tick_bounds.push([min_x, max_x, min_y, max_y]);
+        }
+        if !self.terminated {
+            self.end_state = Some((position, velocity, acceleration));
+        }
+        true
     }
 
     pub(crate) fn initial_hit(&self) -> Option<(u32, usize)> {

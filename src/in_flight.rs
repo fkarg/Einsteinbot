@@ -8,7 +8,7 @@
 use crate::estimator::ResidualCorrection;
 use crate::map::{PlanetMap, Vec2};
 use crate::players::is_debris;
-use crate::protocol::Point;
+use crate::protocol::{Planet, Point};
 use crate::simulation::{
     ProjectilePath, ShotObservation, WorldParameters, simulate_first_future_hit,
 };
@@ -24,8 +24,8 @@ pub const DEFAULT_STEP_RATE: f64 = 30.5;
 /// reuses the slot of its 16th-last one, which silently drops that shot if still in flight.
 pub const SHOT_SLOTS: u64 = 16;
 // A path stores 25 f64 positions per tick by default. Fall back for very long horizons
-// rather than retaining their entire history on the background worker.
-const MAX_CACHED_SAMPLES: usize = 256;
+// rather than retaining their entire history in the worker cache.
+const MAX_CACHED_SAMPLES: usize = 600;
 /// Delay from a targeting decision to our shot's launch (commands, one server step).
 pub const FIRE_LATENCY_MS: f64 = 60.0;
 
@@ -89,10 +89,7 @@ struct FlightKey {
 }
 
 impl FlightKey {
-    fn of(shot: &InFlightShot) -> Option<Self> {
-        if is_debris(shot.angle_degrees, shot.velocity) {
-            return None;
-        }
+    fn of_any(shot: &InFlightShot) -> Option<Self> {
         let launch = shot.launch.as_ref()?;
         Some(Self {
             launch: [launch.x.to_bits(), launch.y.to_bits()],
@@ -100,17 +97,136 @@ impl FlightKey {
             velocity: shot.velocity.to_bits(),
         })
     }
+
+    fn of_deliberate(shot: &InFlightShot) -> Option<Self> {
+        if is_debris(shot.angle_degrees, shot.velocity) {
+            return None;
+        }
+        Self::of_any(shot)
+    }
 }
 
-/// Exact paths for one physics publication, owned by the background worker.
+#[derive(Clone)]
+struct FlightField {
+    planets: Vec<Planet>,
+    correction: Option<ResidualCorrection>,
+    world: WorldParameters,
+}
+
+impl FlightField {
+    fn matches(
+        &self,
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        world: WorldParameters,
+    ) -> bool {
+        self.world == world
+            && self.planets == map.planets
+            && match (self.correction.as_ref(), correction) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_field(b),
+                _ => false,
+            }
+    }
+}
+
+/// Exact paths for one physics publication, cached across targeting decisions.
 #[derive(Clone, Default)]
 pub struct FlightPaths {
+    field: Option<FlightField>,
     paths: BTreeMap<FlightKey, Arc<ProjectilePath>>,
 }
 
 impl FlightPaths {
+    pub fn clear(&mut self) {
+        self.field = None;
+        self.paths.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
     fn get(&self, shot: &InFlightShot) -> Option<&ProjectilePath> {
-        self.paths.get(&FlightKey::of(shot)?).map(Arc::as_ref)
+        self.paths.get(&FlightKey::of_any(shot)?).map(Arc::as_ref)
+    }
+
+    fn sync_field(
+        &mut self,
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        world: WorldParameters,
+    ) {
+        if let Some(field) = &mut self.field
+            && field.matches(map, correction, world)
+        {
+            if let (Some(stored), Some(incoming)) = (&mut field.correction, correction)
+                && !stored.ptr_eq(incoming)
+            {
+                *stored = incoming.clone();
+            }
+            return;
+        }
+        self.paths.clear();
+        self.field = Some(FlightField {
+            planets: map.planets.clone(),
+            correction: correction.cloned(),
+            world,
+        });
+    }
+
+    /// Synchronize the cache to `(map, correction, world)` and prune shots no longer in flight.
+    pub(crate) fn prepare_for(
+        &mut self,
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        world: WorldParameters,
+        active_shots: &[InFlightShot],
+    ) {
+        self.sync_field(map, correction, world);
+        if self.paths.is_empty() {
+            return;
+        }
+        if active_shots.is_empty() {
+            self.paths.clear();
+            return;
+        }
+        let active: BTreeSet<_> = active_shots.iter().filter_map(FlightKey::of_any).collect();
+        self.paths.retain(|key, _| active.contains(key));
+    }
+
+    /// Predict future kills for `shots`, pruning to `active_shots` and reusing cached paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_kills(
+        &mut self,
+        map: &PlanetMap,
+        correction: Option<&ResidualCorrection>,
+        active_shots: &[InFlightShot],
+        shots: &[InFlightShot],
+        players: &[(u32, Vec2)],
+        now_ms: i64,
+        step_rate: f64,
+        world: WorldParameters,
+        horizon_ticks: usize,
+        player_radius: f64,
+    ) -> Vec<PredictedKill> {
+        self.prepare_for(map, correction, world, active_shots);
+        predict_kills_cached(
+            map,
+            correction,
+            shots,
+            players,
+            now_ms,
+            step_rate,
+            world,
+            |_| horizon_ticks,
+            player_radius,
+            self,
+        )
     }
 
     /// Fill a short batch from the current deliberate launches, favouring the newest.
@@ -126,13 +242,14 @@ impl FlightPaths {
         horizon_ticks: usize,
         max_paths: usize,
     ) {
-        let active: BTreeSet<_> = shots.iter().filter_map(FlightKey::of).collect();
+        self.sync_field(map, correction, world);
+        let active: BTreeSet<_> = shots.iter().filter_map(FlightKey::of_deliberate).collect();
         self.paths.retain(|key, _| active.contains(key));
         let ms_per_tick = 1000.0 / step_rate;
         let mut built = 0;
         for shot in shots.iter().rev() {
             let (Some(key), Some(launch), Some(begun_ms)) =
-                (FlightKey::of(shot), &shot.launch, shot.begun_ms)
+                (FlightKey::of_deliberate(shot), &shot.launch, shot.begun_ms)
             else {
                 continue;
             };
@@ -264,6 +381,102 @@ pub(crate) fn predict_kills_with_paths(
         })
     };
     shots.iter().filter_map(predict_one).collect()
+}
+
+/// Predict future kills while populating and reusing `cache` for both deliberate and debris shots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_kills_cached(
+    map: &PlanetMap,
+    correction: Option<&ResidualCorrection>,
+    shots: &[InFlightShot],
+    players: &[(u32, Vec2)],
+    now_ms: i64,
+    step_rate: f64,
+    world: WorldParameters,
+    horizon_ticks: impl Fn(&InFlightShot) -> usize,
+    player_radius: f64,
+    cache: &mut FlightPaths,
+) -> Vec<PredictedKill> {
+    if shots.is_empty() || players.is_empty() {
+        return Vec::new();
+    }
+    cache.sync_field(map, correction, world);
+    let ms_per_tick = 1000.0 / step_rate;
+    shots
+        .iter()
+        .filter_map(|shot| {
+            let launch = shot.launch.as_ref()?;
+            let begun_ms = shot.begun_ms?;
+            if !players.iter().any(|&(id, _)| id == shot.player_id) {
+                return None;
+            }
+            let elapsed_ticks = ((now_ms - begun_ms).max(0) as f64 / ms_per_tick).floor() as usize;
+            let max_samples = (elapsed_ticks + horizon_ticks(shot) + 2).min(2000);
+            let key = FlightKey::of_any(shot)?;
+            if max_samples <= MAX_CACHED_SAMPLES {
+                match cache.paths.get_mut(&key) {
+                    Some(path) if path.covers(max_samples) => {}
+                    Some(path) => {
+                        let _ = Arc::make_mut(path).extend(map, correction, world, max_samples);
+                    }
+                    None => {
+                        if let Some(path) = ProjectilePath::integrate(
+                            map,
+                            correction,
+                            &observation(shot, launch.clone()),
+                            world,
+                            max_samples,
+                            &[],
+                            0.0,
+                        ) {
+                            cache.paths.insert(key, Arc::new(path));
+                        }
+                    }
+                }
+            }
+            let (victim, flight_ticks) = match cache
+                .paths
+                .get(&key)
+                .filter(|path| path.covers(max_samples))
+            {
+                Some(path) => path.first_future_hit(
+                    shot.player_id,
+                    players,
+                    player_radius,
+                    max_samples,
+                    begun_ms,
+                    now_ms,
+                    ms_per_tick,
+                )?,
+                None => simulate_first_future_hit(
+                    map,
+                    correction,
+                    shot.player_id,
+                    launch,
+                    shot.velocity,
+                    shot.angle_degrees,
+                    world,
+                    max_samples,
+                    players,
+                    player_radius,
+                    begun_ms,
+                    now_ms,
+                    ms_per_tick,
+                )?,
+            };
+            let impact_ms = begun_ms as f64 + flight_ticks as f64 * ms_per_tick;
+            Some(PredictedKill {
+                shooter: shot.player_id,
+                angle_degrees: shot.angle_degrees,
+                velocity: shot.velocity,
+                begun_ms,
+                victim,
+                impact_ms,
+                flight_ticks,
+                probability: kill_probability(flight_ticks),
+            })
+        })
+        .collect()
 }
 
 /// Chance that `victim` is killed by one of `kills` before `our_impact_ms` (the race rule:
@@ -482,6 +695,190 @@ mod tests {
         assert!(predict(straight_shot(Some(0)), 1_000).is_empty());
         // A shot without a begin time cannot be placed in time.
         assert!(predict(straight_shot(None), 100).is_empty());
+    }
+
+    #[test]
+    fn predict_kills_cached_matches_fresh_across_deliberate_debris_and_belief_changes() {
+        let map_a = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 350.0,
+                y: 220.0,
+                radius: 24.0,
+                mass: 1800.0,
+            }],
+        };
+        let map_b = PlanetMap {
+            planets: vec![crate::protocol::Planet {
+                x: 350.0,
+                y: 160.0,
+                radius: 24.0,
+                mass: 2400.0,
+            }],
+        };
+        let world = WorldParameters::default();
+        let shots = vec![
+            InFlightShot {
+                player_id: 1,
+                launch: Some(Point { x: 100.0, y: 100.0 }),
+                velocity: 10.0,
+                angle_degrees: 0.0,
+                begun_ms: Some(1_000),
+                ordinal: 1,
+            },
+            InFlightShot {
+                player_id: 2,
+                launch: Some(Point { x: 500.0, y: 100.0 }),
+                velocity: 3.0,
+                angle_degrees: -179.875,
+                begun_ms: Some(1_050),
+                ordinal: 2,
+            },
+            InFlightShot {
+                player_id: 2,
+                launch: Some(Point { x: 500.0, y: 100.0 }),
+                velocity: 3.0,
+                angle_degrees: 15.125,
+                begun_ms: Some(1_050),
+                ordinal: 3,
+            },
+        ];
+        let mut cache = FlightPaths::default();
+        for (now_ms, players) in [
+            (
+                1_100,
+                vec![
+                    (1, Vec2::new(100.0, 100.0)),
+                    (2, Vec2::new(500.0, 100.0)),
+                    (3, Vec2::new(280.0, 100.0)),
+                ],
+            ),
+            (
+                1_300,
+                vec![
+                    (1, Vec2::new(100.0, 100.0)),
+                    (2, Vec2::new(500.0, 100.0)),
+                    (3, Vec2::new(260.0, 100.0)),
+                ],
+            ),
+            (
+                1_600,
+                vec![
+                    (1, Vec2::new(100.0, 100.0)),
+                    (2, Vec2::new(500.0, 100.0)),
+                    (3, Vec2::new(400.0, 100.0)),
+                ],
+            ),
+        ] {
+            cache.prepare_for(&map_a, None, world, &shots);
+            let cached = predict_kills_cached(
+                &map_a,
+                None,
+                &shots,
+                &players,
+                now_ms,
+                30.5,
+                world,
+                |_| 180,
+                4.0,
+                &mut cache,
+            );
+            let fresh = predict_kills(
+                &map_a, None, &shots, &players, now_ms, 30.5, world, 180, 4.0,
+            );
+            assert_eq!(cached, fresh);
+            assert_eq!(cache.len(), 3, "deliberate and debris shots stay cached");
+        }
+
+        // Pruning drops finished shots cleanly.
+        cache.prepare_for(&map_a, None, world, &shots[..1]);
+        assert_eq!(cache.len(), 1);
+
+        // Changing planets invalidates cached paths cleanly.
+        let players = vec![
+            (1, Vec2::new(100.0, 100.0)),
+            (2, Vec2::new(500.0, 100.0)),
+            (3, Vec2::new(280.0, 100.0)),
+        ];
+        cache.prepare_for(&map_b, None, world, &shots);
+        assert!(cache.is_empty(), "planet map change must invalidate cache");
+        let cached = predict_kills_cached(
+            &map_b,
+            None,
+            &shots,
+            &players,
+            1_100,
+            30.5,
+            world,
+            |_| 180,
+            4.0,
+            &mut cache,
+        );
+        let fresh = predict_kills(&map_b, None, &shots, &players, 1_100, 30.5, world, 180, 4.0);
+        assert_eq!(cached, fresh);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn incremental_path_extension_matches_fresh_integration_across_advancing_horizons() {
+        let map = PlanetMap {
+            planets: (0..10)
+                .map(|i| crate::protocol::Planet {
+                    x: 220.0 + i as f64 * 150.0,
+                    y: 250.0 + (i % 3) as f64 * 220.0,
+                    radius: 22.0,
+                    mass: 1600.0 + i as f64 * 120.0,
+                })
+                .collect(),
+        };
+        let world = WorldParameters::default();
+        let shots = vec![
+            InFlightShot {
+                player_id: 1,
+                launch: Some(Point { x: 100.0, y: 120.0 }),
+                velocity: 6.0,
+                angle_degrees: -15.0,
+                begun_ms: Some(1_000),
+                ordinal: 1,
+            },
+            InFlightShot {
+                player_id: 2,
+                launch: Some(Point { x: 800.0, y: 500.0 }),
+                velocity: 3.0,
+                angle_degrees: 42.125,
+                begun_ms: Some(1_000),
+                ordinal: 2,
+            },
+        ];
+        let players = vec![
+            (1, Vec2::new(100.0, 120.0)),
+            (2, Vec2::new(800.0, 500.0)),
+            (3, Vec2::new(500.0, 300.0)),
+        ];
+        let mut cache = FlightPaths::default();
+        // Repeatedly advance `now_ms` so `max_samples` grows past the initial integration horizon,
+        // exercising `ProjectilePath::extend` on both deliberate and debris shots.
+        for now_ms in [1_100, 1_500, 2_200, 3_500, 5_000] {
+            let cached = cache.predict_kills(
+                &map, None, &shots, &shots, &players, now_ms, 30.5, world, 120, 4.0,
+            );
+            let fresh = predict_kills(&map, None, &shots, &players, now_ms, 30.5, world, 120, 4.0);
+            assert_eq!(cached, fresh, "mismatch after extending at now_ms={now_ms}");
+        }
+        // Verify the stored extended path equals a freshly integrated path of the same length.
+        for shot in &shots {
+            let cached_path = cache.get(shot).expect("shot cached");
+            let fresh_path = ProjectilePath::integrate(
+                &map,
+                None,
+                &observation(shot, shot.launch.clone().unwrap()),
+                world,
+                ((5_000 - 1_000) as f64 / (1000.0 / 30.5)).floor() as usize + 120 + 2,
+                &[],
+                0.0,
+            )
+            .unwrap();
+            assert_eq!(cached_path, &fresh_path);
+        }
     }
 
     #[test]

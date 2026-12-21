@@ -434,11 +434,34 @@ impl Wave {
         self.shortlist_tiers_in(energies, players, own, |_, _| true)
     }
 
+    /// Like `shortlist_tiers`, also including any `priority` opponents (e.g. inferred round
+    /// leaders) that are not among the 4 closest opponents.
+    pub fn shortlist_tiers_with_priority(
+        &self,
+        energies: &[f64],
+        players: &[(u32, Vec2)],
+        own: u32,
+        priority: &[u32],
+    ) -> Vec<(u32, i32, i32)> {
+        self.shortlist_tiers_in_with_priority(energies, players, own, priority, |_, _| true)
+    }
+
     fn shortlist_tiers_in(
         &self,
         energies: &[f64],
         players: &[(u32, Vec2)],
         own: u32,
+        cell_allowed: impl Fn(i32, i32) -> bool,
+    ) -> Vec<(u32, i32, i32)> {
+        self.shortlist_tiers_in_with_priority(energies, players, own, &[], cell_allowed)
+    }
+
+    fn shortlist_tiers_in_with_priority(
+        &self,
+        energies: &[f64],
+        players: &[(u32, Vec2)],
+        own: u32,
+        priority: &[u32],
         cell_allowed: impl Fn(i32, i32) -> bool,
     ) -> Vec<(u32, i32, i32)> {
         let Some(&max_energy) = energies.iter().max_by(|a, b| a.total_cmp(b)) else {
@@ -452,6 +475,14 @@ impl Wave {
             dx * dx + dy * dy
         };
         targets.sort_by(|a, b| dist_sq_origin(a.1).total_cmp(&dist_sq_origin(b.1)));
+        let mut selected: Vec<&(u32, Vec2)> = targets.iter().take(4).copied().collect();
+        if !priority.is_empty() && targets.len() > 4 {
+            for &target in &targets[4..] {
+                if priority.contains(&target.0) {
+                    selected.push(target);
+                }
+            }
+        }
 
         let n_rays = self.rays.len();
         let mut best_dist_sq = vec![f64::INFINITY; n_rays];
@@ -463,7 +494,7 @@ impl Wave {
         let across_sq = ACROSS * ACROSS;
         let min_len_sq = 0.01 * 0.01;
 
-        for &(victim, target) in targets.into_iter().take(4) {
+        for &(victim, target) in selected {
             let tx = tile(target.x);
             let ty = tile(target.y);
             touched.clear();

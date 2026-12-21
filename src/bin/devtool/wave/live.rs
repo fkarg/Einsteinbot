@@ -3,8 +3,10 @@ use super::grid::Grid;
 use einsteinbot::client::RoutePreparation;
 use einsteinbot::map::PlanetMap;
 use einsteinbot::simulation::WorldParameters;
+#[cfg(test)]
+use einsteinbot::wave::prepare_with_backend;
 pub(crate) use einsteinbot::wave::prepare_with_samples;
-use einsteinbot::wave::{LIVE_SAMPLES, prepare_with_backend};
+use einsteinbot::wave::{LIVE_SAMPLES, WaveCache};
 use std::time::Instant;
 
 pub(crate) fn play(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -41,9 +43,11 @@ pub(crate) fn play(mut args: impl Iterator<Item = String>) -> Result<(), String>
             "wave pilot requires ordinary online targeting with residual correction".into(),
         );
     }
-    let producer = RoutePreparation::new(move |settings, state, publish| {
+    let mut wave_cache = WaveCache::default();
+    let producer = RoutePreparation::new(move |key, settings, state, publish| {
         let backend = backend.as_mut();
-        prepare_with_backend(
+        wave_cache.prepare_with_backend(
+            key,
             settings,
             state,
             LIVE_SAMPLES,

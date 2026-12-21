@@ -1,5 +1,6 @@
 use crate::in_flight::FlightPaths;
 use crate::strategy::{BotState, PreparedRoute, TargetingPolicy, TargetingSettings};
+use crate::wave::WaveKey;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,10 +10,11 @@ use std::time::{Duration, Instant};
 const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 
 type Prepare = dyn FnMut(
+        WaveKey,
         TargetingSettings,
         &BotState,
         &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
-    ) -> (Vec<PreparedRoute>, Option<usize>)
+    ) -> (Vec<PreparedRoute>, Option<usize>, bool)
     + Send;
 
 pub struct RoutePreparation {
@@ -22,10 +24,11 @@ pub struct RoutePreparation {
 impl RoutePreparation {
     pub fn new(
         prepare: impl FnMut(
+            WaveKey,
             TargetingSettings,
             &BotState,
             &mut dyn FnMut(Vec<PreparedRoute>, usize) -> bool,
-        ) -> (Vec<PreparedRoute>, Option<usize>)
+        ) -> (Vec<PreparedRoute>, Option<usize>, bool)
         + Send
         + 'static,
     ) -> Self {
@@ -60,6 +63,7 @@ struct FlightWork {
 
 struct Work {
     epoch: u64,
+    life_generation: u64,
     belief_version: Option<u64>,
     state: BotState,
     settings: TargetingSettings,
@@ -137,20 +141,30 @@ impl RoutePool {
                             })
                             .is_ok()
                     };
-                    let (routes, rows) = if let Some(prepare) = &mut prepare {
-                        (prepare.prepare)(work.settings, &work.state, &mut |routes, rows| {
-                            publish(routes, Some(rows), false)
-                        })
+                    let (routes, rows, reused_wave) = if let Some(prepare) = &mut prepare {
+                        (prepare.prepare)(
+                            WaveKey {
+                                epoch: work.epoch,
+                                life_generation: work.life_generation,
+                                belief_version: work.belief_version,
+                            },
+                            work.settings,
+                            &work.state,
+                            &mut |routes, rows| publish(routes, Some(rows), false),
+                        )
                     } else {
                         (
                             TargetingPolicy::new(work.settings).prepare_routes(&work.state),
                             None,
+                            false,
                         )
                     };
                     publish(routes, rows, true);
                     let search_time = started.elapsed();
-                    // Maintain route generation's existing duty budget.
-                    thread::park_timeout(search_time * 9);
+                    if !reused_wave {
+                        // Maintain route generation's existing duty budget for full rebuilds.
+                        thread::park_timeout(search_time * 9);
+                    }
                     slot.store(true, Ordering::Release);
                 }
             })?;
@@ -214,6 +228,8 @@ pub(super) struct RouteSearch<'a> {
     reply: mpsc::Sender<RouteBatch>,
     last_submitted: Option<Instant>,
     pending: bool,
+    roster_dirty: bool,
+    life_generation: u64,
     new_projectile: bool,
     last_flight_submit: Option<Instant>,
     // Routes from the current own life on this map. Opponent moves keep the batch:
@@ -230,6 +246,8 @@ impl<'a> RouteSearch<'a> {
             reply,
             last_submitted: None,
             pending: false,
+            roster_dirty: false,
+            life_generation: 0,
             new_projectile: false,
             last_flight_submit: None,
             batch: None,
@@ -250,16 +268,19 @@ impl<'a> RouteSearch<'a> {
         settings: TargetingSettings,
         snapshot: impl FnOnce() -> Option<(u64, Option<u64>, BotState)>,
     ) {
-        let prepare_routes = self
-            .last_submitted
-            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
+        let prepare_routes = self.roster_dirty
+            || self
+                .last_submitted
+                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL);
         if self.pending || !prepare_routes {
             return;
         }
+        let life_generation = self.life_generation;
         if self.pool.try_submit(|| {
             let (epoch, belief_version, state) = snapshot()?;
             Some(Work {
                 epoch,
+                life_generation,
                 belief_version,
                 state,
                 settings,
@@ -268,6 +289,19 @@ impl<'a> RouteSearch<'a> {
         }) {
             self.last_submitted = Some(Instant::now());
             self.pending = true;
+            self.roster_dirty = false;
+        }
+    }
+
+    /// An opponent moved, spawned, or left while our placement stayed the same.
+    /// Wake the wave worker out of its ray-tracing cooldown so a cached `Wave` can
+    /// immediately shortlist and confirm routes for the new roster.
+    pub fn roster_changed(&mut self) {
+        if self.pool.wave {
+            self.roster_dirty = true;
+            if let Some(worker) = &self.pool.worker {
+                worker.thread().unpark();
+            }
         }
     }
 
@@ -341,6 +375,8 @@ impl<'a> RouteSearch<'a> {
         self.batch = None;
         self.pending = false;
         self.last_submitted = None;
+        self.roster_dirty = false;
+        self.life_generation = self.life_generation.wrapping_add(1);
     }
 }
 
@@ -351,11 +387,12 @@ mod tests {
 
     #[test]
     fn wave_can_start_a_new_life_during_the_refresh_cooldown() {
-        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(|settings, state, _| {
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(|_, settings, state, _| {
             thread::sleep(Duration::from_millis(150));
             (
                 TargetingPolicy::new(settings).prepare_routes(state),
                 Some(4),
+                false,
             )
         })))
         .unwrap();
@@ -391,11 +428,11 @@ mod tests {
     fn partial_routes_are_ready_while_the_producer_is_still_running() {
         let (finish, allow_finish) = mpsc::channel();
         let pool = RoutePool::spawn_with(Some(RoutePreparation::new(
-            move |settings, state, publish| {
+            move |_, settings, state, publish| {
                 let routes = TargetingPolicy::new(settings).prepare_routes(state);
                 assert!(publish(routes.clone(), 4));
                 let _ = allow_finish.recv_timeout(Duration::from_secs(2));
-                (routes, Some(17))
+                (routes, Some(17), false)
             },
         )))
         .unwrap();
@@ -495,5 +532,150 @@ mod tests {
         assert!(search.usable(5).is_some());
         search.reset();
         assert!(search.usable(5).is_none());
+    }
+
+    #[test]
+    fn opponent_respawn_reuses_cached_wave_and_bypasses_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+
+        let full_builds = Arc::new(AtomicUsize::new(0));
+        let builds_counter = Arc::clone(&full_builds);
+        let mut wave_cache = crate::wave::WaveCache::default();
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(
+            move |key, settings, state, publish| {
+                let (routes, rows, reused) = wave_cache.prepare_with_samples(
+                    key,
+                    settings,
+                    state,
+                    crate::wave::LIVE_SAMPLES,
+                    publish,
+                );
+                if !reused {
+                    builds_counter.fetch_add(1, Ordering::Relaxed);
+                    // Simulate a slow full ray-tracing build whose 9x cooldown would exceed 1s.
+                    thread::sleep(Duration::from_millis(120));
+                }
+                (routes, rows, reused)
+            },
+        )))
+        .unwrap();
+        let mut search = RouteSearch::new(&pool);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 200.0, y: 200.0 });
+        state.set_player_position(2, Point { x: 600.0, y: 200.0 });
+
+        search.start(TargetingSettings::default(), || {
+            Some((1, Some(1), state.clone()))
+        });
+        let wait_complete = |search: &mut RouteSearch<'_>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                search.accept_results();
+                if !search.pending() && search.usable(1).is_some() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            panic!("route batch did not complete");
+        };
+        wait_complete(&mut search);
+        assert_eq!(full_builds.load(Ordering::Relaxed), 1);
+
+        // Worker is now parked in its ~1.1s 9x cooldown. Opponent 2 respawns elsewhere.
+        state.set_player_position(2, Point { x: 750.0, y: 450.0 });
+        let respawn_started = Instant::now();
+        search.roster_changed();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while !search.pending() {
+            search.start(TargetingSettings::default(), || {
+                Some((1, Some(1), state.clone()))
+            });
+            assert!(
+                Instant::now() < deadline,
+                "opponent respawn waited for the 9x ray-tracing cooldown"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        wait_complete(&mut search);
+        assert!(
+            respawn_started.elapsed() < Duration::from_millis(400),
+            "cached respawn refresh should finish well before the 9x cooldown"
+        );
+        assert_eq!(
+            full_builds.load(Ordering::Relaxed),
+            1,
+            "opponent respawn must reuse the cached Wave with zero ray retracing"
+        );
+        let batch = search.usable(1).unwrap();
+        let policy = TargetingPolicy::new(TargetingSettings::default())
+            .with_prepared_route_samples(crate::wave::LIVE_SAMPLES);
+        let (verified, _) = policy.verify_routes(&state, 50.0, &batch.routes, true, None);
+        let hit = verified
+            .expect("cached refresh verifies against respawned opponent")
+            .choose(&state, 50.0, 0)
+            .choice
+            .expect("choice hits respawned opponent");
+        assert_eq!(hit.predicted_victim, Some(2));
+    }
+
+    #[test]
+    fn own_placement_or_belief_change_invalidates_cached_wave_in_pool() {
+        use std::sync::atomic::AtomicUsize;
+
+        let full_builds = Arc::new(AtomicUsize::new(0));
+        let builds_counter = Arc::clone(&full_builds);
+        let mut wave_cache = crate::wave::WaveCache::default();
+        let pool = RoutePool::spawn_with(Some(RoutePreparation::new(
+            move |key, settings, state, publish| {
+                let (routes, rows, reused) = wave_cache.prepare_with_samples(
+                    key,
+                    settings,
+                    state,
+                    crate::wave::LIVE_SAMPLES,
+                    publish,
+                );
+                if !reused {
+                    builds_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                (routes, rows, reused)
+            },
+        )))
+        .unwrap();
+        let mut search = RouteSearch::new(&pool);
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 200.0, y: 200.0 });
+        state.set_player_position(2, Point { x: 600.0, y: 200.0 });
+
+        let run_job = |search: &mut RouteSearch<'_>, version: Option<u64>, state: &BotState| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !search.pending() {
+                search.start(TargetingSettings::default(), || {
+                    Some((1, version, state.clone()))
+                });
+                assert!(Instant::now() < deadline, "job did not submit");
+                thread::sleep(Duration::from_millis(1));
+            }
+            while search.pending() {
+                search.accept_results();
+                assert!(Instant::now() < deadline, "job did not complete");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        run_job(&mut search, Some(1), &state);
+        assert_eq!(full_builds.load(Ordering::Relaxed), 1);
+
+        // Own respawn: reset + new origin triggers a rebuild.
+        search.reset();
+        state.set_player_position(1, Point { x: 260.0, y: 240.0 });
+        run_job(&mut search, Some(1), &state);
+        assert_eq!(full_builds.load(Ordering::Relaxed), 2);
+
+        // Belief update (new belief_version) triggers a rebuild.
+        search.roster_changed();
+        run_job(&mut search, Some(2), &state);
+        assert_eq!(full_builds.load(Ordering::Relaxed), 3);
     }
 }
