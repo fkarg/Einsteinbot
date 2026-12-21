@@ -27,7 +27,6 @@ pub(super) struct Screen<'a> {
 pub(super) struct Passage {
     pub miss: f64,
     pub quality: f64,
-    pub seed_score: f64,
 }
 
 impl<'a> Screen<'a> {
@@ -218,7 +217,6 @@ impl<'a> Screen<'a> {
         let mut passage = Passage {
             miss: f64::INFINITY,
             quality: f64::INFINITY,
-            seed_score: f64::INFINITY,
         };
         let Some(start_accel) = self.start_acceleration else {
             return passage;
@@ -293,26 +291,18 @@ impl<'a> Screen<'a> {
             for &(target, bounty_penalty) in self.targets {
                 let (dist_sq, along) = closest_sq(target);
                 let in_radius = dist_sq <= self.target_radius_sq;
-                let seed_base = control_cost
-                    + self.flight_cost_scale * (tick as f64 + dt * along + 1.0)
-                    - bounty_penalty;
-                let base = seed_base + if in_radius { 0.0 } else { 1000.0 };
+                let base = control_cost + self.flight_cost_scale * (tick as f64 + dt * along + 1.0)
+                    - bounty_penalty
+                    + if in_radius { 0.0 } else { 1000.0 };
                 let can_improve_miss = dist_sq < best_miss_sq;
                 let quality_slack = passage.quality - base;
                 let can_improve_quality =
                     quality_slack > 0.0 && dist_sq * miss_weight_sq < quality_slack * quality_slack;
-                let seed_slack = passage.seed_score - seed_base;
-                let can_improve_seed =
-                    seed_slack > 0.0 && dist_sq * miss_weight_sq < seed_slack * seed_slack;
-                if can_improve_miss || can_improve_quality || can_improve_seed {
+                if can_improve_miss || can_improve_quality {
                     let distance = dist_sq.sqrt();
                     if dist_sq < best_miss_sq {
                         best_miss_sq = dist_sq;
                         passage.miss = distance;
-                    }
-                    let seed = seed_base + MISS_DISTANCE_TICKS * distance;
-                    if seed < passage.seed_score {
-                        passage.seed_score = seed;
                     }
                     let quality = base + MISS_DISTANCE_TICKS * distance;
                     if quality < passage.quality {
