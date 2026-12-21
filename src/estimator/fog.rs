@@ -125,6 +125,9 @@ pub struct Fog {
     rows: usize,
     probability: Vec<f64>,
     radius_limit: Vec<f64>,
+    /// Precomputed `probability[k] * E[m^2 | r < radius_limit[k]]`, used directly by `pull_at`
+    /// whenever `d >= 40` (`d^2 >= 1600`).
+    weighted_m2: Vec<f64>,
 }
 
 /// Cheap description of a fog for status and capture diagnostics (`map_belief.fog`).
@@ -142,8 +145,8 @@ pub struct FogSummary {
 impl Fog {
     /// The fog of the map `planets` over `coverage` (already covering the map's paths).
     pub(super) fn build(planets: &[Planet], coverage: &mut Coverage, model: FogModel) -> Self {
-        let (centres, columns) = coverage.centre_distances();
-        let origin = centres.first().map_or([0.0, 0.0], |c| c.0);
+        let (centres, distances, columns) = coverage.centre_grid();
+        let origin = centres.first().copied().unwrap_or([0.0, 0.0]);
         // Zero marks a found planet's exclusion disk. A limit of 20 leaves no
         // radius mass either, but still counts toward the path-only miss fraction.
         let mut radius_limit = vec![40.0_f64; centres.len()];
@@ -175,14 +178,21 @@ impl Fog {
             let (Some(i1), Some(j1)) = (i1, j1) else {
                 continue;
             };
+            let reach2 = reach * reach;
             for j in j0..=j1 {
+                let row_off = j * columns;
+                let dy = y - centres[row_off][1];
+                let dy2 = dy * dy;
+                if dy2 > reach2 {
+                    continue;
+                }
                 for i in i0..=i1 {
-                    let k = j * columns + i;
-                    let u = centres[k].0;
-                    let d = (x - u[0]).hypot(y - u[1]);
-                    if d <= reach {
+                    let k = row_off + i;
+                    let dx = x - centres[k][0];
+                    let d2 = dx * dx + dy2;
+                    if d2 <= reach2 {
                         let limit = if spawn {
-                            (d - super::SPAWN_CLEARANCE).max(20.)
+                            (d2.sqrt() - super::SPAWN_CLEARANCE).max(20.)
                         } else {
                             0.
                         };
@@ -191,10 +201,10 @@ impl Fog {
                 }
             }
         }
-        let mut weight: Vec<f64> = centres
+        let mut weight: Vec<f64> = distances
             .iter()
             .zip(&radius_limit)
-            .map(|(&(_, d), &limit)| {
+            .map(|(&d, &limit)| {
                 if limit != 0. {
                     miss_probability(d)
                 } else {
@@ -217,24 +227,39 @@ impl Fog {
         );
         // Keep the path-calibrated count. Condition only the location
         // distribution on the fraction of the uniform radius prior left.
+        let mut any_positive = false;
         for (w, &limit) in weight.iter_mut().zip(&radius_limit) {
             *w *= radius_fraction(limit);
+            any_positive |= *w > 0.0;
         }
-        if !weight.iter().any(|&w| w > 0.) {
+        if !any_positive {
             // Nowhere a planet could still hide: if the count still needs one (a count-limit
             // floor), it could be at any free centre.
             weight = radius_limit.iter().copied().map(radius_fraction).collect();
         }
         let sum: f64 = weight.iter().sum();
-        let probability: Vec<f64> = weight
-            .iter()
-            .map(|w| if sum > 0.0 { w / sum } else { 0.0 })
-            .collect();
-        let location_bits = probability
-            .iter()
-            .filter(|p| **p > 0.0)
-            .map(|p| -p * p.log2())
-            .sum();
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        const FULL_M2: f64 = (40.0 * 40.0 * 40.0 * 40.0 * 40.0 * 40.0 * 40.0
+            - 20.0 * 20.0 * 20.0 * 20.0 * 20.0 * 20.0 * 20.0)
+            / (7.0 * 100.0 * 20.0);
+        let mut probability = Vec::with_capacity(weight.len());
+        let mut weighted_m2 = Vec::with_capacity(weight.len());
+        let mut location_bits = 0.0;
+        for (&w, &limit) in weight.iter().zip(&radius_limit) {
+            let p = w * inv_sum;
+            probability.push(p);
+            if p > 0.0 {
+                location_bits -= p * p.log2();
+                let m2 = if limit == 40.0 {
+                    FULL_M2
+                } else {
+                    mass_square_below(limit) / radius_fraction(limit)
+                };
+                weighted_m2.push(p * m2);
+            } else {
+                weighted_m2.push(0.0);
+            }
+        }
         Self {
             model,
             posterior,
@@ -245,6 +270,7 @@ impl Fog {
             rows,
             probability,
             radius_limit,
+            weighted_m2,
         }
     }
 
@@ -268,8 +294,9 @@ impl Fog {
         }
     }
 
-    /// Visit the raster nodes within `radius` of `p` with their probability and squared distance.
-    fn around(&self, p: Vec2, radius: f64, mut visit: impl FnMut(f64, f64, f64)) {
+    /// Visit the raster nodes within `radius` of `p` with their index, probability and squared
+    /// distance.
+    fn around_indexed(&self, p: Vec2, radius: f64, mut visit: impl FnMut(usize, f64, f64)) {
         if self.columns == 0 {
             return;
         }
@@ -286,38 +313,56 @@ impl Fog {
         let r2 = radius * radius;
         for j in j0..=j1.min(self.rows.saturating_sub(1)) {
             let dy = self.origin[1] + j as f64 * SPACING - p.y;
+            let dy2 = dy * dy;
+            let row_off = j * self.columns;
             for i in i0..=i1 {
-                let q = self.probability[j * self.columns + i];
+                let k = row_off + i;
+                let q = self.probability[k];
                 if q == 0.0 {
                     continue;
                 }
                 let dx = self.origin[0] + i as f64 * SPACING - p.x;
-                let d2 = dx * dx + dy * dy;
+                let d2 = dx * dx + dy2;
                 if d2 <= r2 {
-                    visit(q, d2, self.radius_limit[j * self.columns + i]);
+                    visit(k, q, d2);
                 }
             }
         }
     }
 
+    /// Visit the raster nodes within `radius` of `p` with their probability and squared distance.
+    #[cfg(test)]
+    fn around(&self, p: Vec2, radius: f64, mut visit: impl FnMut(f64, f64, f64)) {
+        self.around_indexed(p, radius, |k, q, d2| visit(q, d2, self.radius_limit[k]));
+    }
+
     /// Probability that an unseen planet's centre lies within `RISK_RADIUS` of `p`.
     pub fn risk_at(&self, p: Vec2) -> f64 {
         let mut disk = 0.0;
-        self.around(p, RISK_RADIUS, |q, _, _| disk += q);
+        self.around_indexed(p, RISK_RADIUS, |_, q, _| disk += q);
         (1.0 - self.posterior.generating((1.0 - disk).max(0.0))).clamp(0.0, 1.0)
     }
 
     /// Root mean square acceleration of the unseen planets at `p` (acceleration units).
     pub fn pull_at(&self, p: Vec2) -> f64 {
+        let unseen = self.expected_unseen();
+        if self.columns == 0 || unseen == 0.0 {
+            return 0.0;
+        }
         let mut second = 0.0;
-        self.around(p, PULL_RADIUS, |q, d2, limit| {
-            // q already includes the surviving fraction. Use the conditional moment.
-            let m2 = mass_square_below(d2.sqrt().min(limit)) / radius_fraction(limit);
-            if m2 > 0.0 {
-                second += q * m2 / (d2 * d2);
+        self.around_indexed(p, PULL_RADIUS, |k, q, d2| {
+            if d2 >= 1600.0 {
+                second += self.weighted_m2[k] / (d2 * d2);
+            } else if d2 > 400.0 {
+                // q already includes the surviving fraction. Use the conditional moment.
+                let limit = self.radius_limit[k];
+                let m2 = mass_square_below(d2.sqrt().min(limit)) / radius_fraction(limit);
+                if m2 > 0.0 {
+                    second += q * m2 / (d2 * d2);
+                }
             }
         });
-        (self.expected_unseen() * second).sqrt()
+        (unseen * second).sqrt()
     }
 }
 
@@ -551,6 +596,8 @@ mod tests {
         f.probability.fill(0.);
         f.probability[0] = 1.;
         f.radius_limit[0] = 30.;
+        f.weighted_m2.fill(0.);
+        f.weighted_m2[0] = mass_square_below(30.) / radius_fraction(30.);
         let p = Vec2::new(f.origin[0] + 50., f.origin[1]);
         let second = (30_f64.powi(7) - 20_f64.powi(7)) / (7. * 100. * 10.);
         assert!((f.pull_at(p) - second.sqrt() / 50_f64.powi(2)).abs() < 1e-12);
@@ -629,6 +676,60 @@ mod tests {
         assert!(miss_probability(30.0 + 5.0) < 0.02);
         assert!((miss_probability(30.0 + 38.0) - 0.5).abs() < 1e-12);
         assert!(miss_probability(150.0) > 0.99);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fog_build_and_pull() {
+        use std::time::Instant;
+        let paths: Vec<ShotObservation> = (0..8).map(|i| line(100.0 + 110.0 * i as f32)).collect();
+        let planets: Vec<Planet> = (0..12)
+            .map(|i| {
+                planet(
+                    200.0 + 130.0 * i as f64,
+                    300.0 + 40.0 * (i % 5) as f64,
+                    30.0,
+                )
+            })
+            .collect();
+        let mut model = FogModel::DEFAULT;
+        model.spawns = vec![[300.0, 200.0], [1600.0, 800.0]];
+        let mut coverage = Coverage::new(WorldParameters::default());
+        coverage.cover_observations(&paths);
+        // Warmup
+        let fog = Fog::build(&planets, &mut coverage, model.clone());
+        let build_iters = 50;
+        let t0 = Instant::now();
+        for _ in 0..build_iters {
+            // Force full Coverage::distances recomputation like a new path does
+            let mut cov = Coverage::new(WorldParameters::default());
+            cov.cover_observations(&paths);
+            std::hint::black_box(Fog::build(&planets, &mut cov, model.clone()));
+        }
+        let build_fresh_ms = t0.elapsed().as_secs_f64() * 1e3 / build_iters as f64;
+        let t1 = Instant::now();
+        for _ in 0..build_iters {
+            std::hint::black_box(Fog::build(&planets, &mut coverage, model.clone()));
+        }
+        let build_cached_cov_ms = t1.elapsed().as_secs_f64() * 1e3 / build_iters as f64;
+
+        let points: Vec<Vec2> = (0..20)
+            .flat_map(|ix| {
+                (0..10).map(move |iy| Vec2::new(100.0 + ix as f64 * 90.0, 100.0 + iy as f64 * 90.0))
+            })
+            .collect();
+        let pull_iters = 20;
+        let mut sum = 0.0;
+        let t2 = Instant::now();
+        for _ in 0..pull_iters {
+            for &p in &points {
+                sum += fog.pull_at(p);
+            }
+        }
+        let pull_us = t2.elapsed().as_secs_f64() * 1e6 / (pull_iters * points.len()) as f64;
+        eprintln!(
+            "FOG_BENCH build_fresh={build_fresh_ms:.3}ms build_cached_cov={build_cached_cov_ms:.3}ms pull_at={pull_us:.2}us sum={sum:.12}"
+        );
     }
 }
 

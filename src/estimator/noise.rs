@@ -28,6 +28,7 @@ use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Prior (and starting) model-error scalars; `diagnose_matern_model_error` estimated
 /// `scale` 0.056-0.10 and `length` 500-900, and the Campbell prior for 4 unseen planets gives
@@ -145,6 +146,11 @@ impl TickMask {
         self.paths = shots.len();
     }
 
+    /// Number of paths stamped into this mask.
+    pub fn paths(&self) -> usize {
+        self.paths
+    }
+
     #[cfg(test)]
     fn stamp_ticks<'a>(&mut self, ticks: impl Iterator<Item = &'a [f64; 2]>) {
         for t in ticks {
@@ -234,10 +240,13 @@ impl Admissible {
         };
         let (i, j) = (index(p[0], 0, self.nx), index(p[1], 1, self.ny));
         let mut best_sq = f64::INFINITY;
+        let mut last = u32::MAX;
         for jj in j.saturating_sub(1)..(j + 2).min(self.ny) {
+            let row = &self.nearest[jj * self.nx..];
             for ii in i.saturating_sub(1)..(i + 2).min(self.nx) {
-                let nearest = self.nearest[jj * self.nx + ii];
-                if nearest != u32::MAX {
+                let nearest = row[ii];
+                if nearest != u32::MAX && nearest != last {
+                    last = nearest;
                     let q = self.node(nearest);
                     let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
                     best_sq = best_sq.min(dx * dx + dy * dy);
@@ -251,76 +260,183 @@ impl Admissible {
 /// Exact Euclidean nearest-`true` transform of a raster (Felzenszwalb and Huttenlocher's two
 /// passes, with the nearest node tracked): the index of the nearest free node per node.
 pub(super) fn nearest_free(free: &[bool], nx: usize, ny: usize) -> Vec<u32> {
-    const NONE: usize = usize::MAX;
-    // Pass 1, along x: the nearest free column in the same row.
-    let mut column = vec![NONE; nx * ny];
-    // Empty rows (including the world margins) contribute no parabolas.
-    let mut free_rows = Vec::with_capacity(ny);
+    let (free_rows, col_t) = nearest_free_pass1_transposed(free, nx, ny);
+    let mut nearest = vec![u32::MAX; nx * ny];
+    if free_rows.is_empty() {
+        return nearest;
+    }
+    let n_free = free_rows.len();
+    let mut hull_q: Vec<usize> = Vec::with_capacity(n_free);
+    let mut hull_val: Vec<f64> = Vec::with_capacity(n_free);
+    let mut hull_col: Vec<u16> = Vec::with_capacity(n_free);
+    let mut start: Vec<f64> = Vec::with_capacity(n_free + 1);
+    for i in 0..nx {
+        build_envelope(
+            i,
+            &free_rows,
+            &col_t[i * n_free..(i + 1) * n_free],
+            &mut hull_q,
+            &mut hull_val,
+            &mut hull_col,
+            &mut start,
+        );
+        let mut k = 0;
+        let len = hull_q.len();
+        for j in 0..ny {
+            let fj = j as f64;
+            while k + 1 < len && start[k + 1] < fj {
+                k += 1;
+            }
+            nearest[j * nx + i] = (hull_q[k] * nx + hull_col[k] as usize) as u32;
+        }
+    }
+    nearest
+}
+
+/// Exact Euclidean nearest-`true` transform returning `(nearest_i, nearest_j)` coordinates
+/// (`(u16::MAX, u16::MAX)` when none exist) over the sub-rectangle `i0..i1`, `j0..j1` (row-major).
+pub(super) fn nearest_free_rect_xy(
+    free: &[bool],
+    nx: usize,
+    ny: usize,
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+) -> Vec<(u16, u16)> {
+    let w = i1 - i0;
+    let h = j1 - j0;
+    let (free_rows, col_t) = nearest_free_pass1_transposed_range(free, nx, ny, i0, i1);
+    let mut nearest = vec![(u16::MAX, u16::MAX); w * h];
+    if free_rows.is_empty() {
+        return nearest;
+    }
+    let n_free = free_rows.len();
+    let mut hull_q: Vec<usize> = Vec::with_capacity(n_free);
+    let mut hull_val: Vec<f64> = Vec::with_capacity(n_free);
+    let mut hull_col: Vec<u16> = Vec::with_capacity(n_free);
+    let mut start: Vec<f64> = Vec::with_capacity(n_free + 1);
+    for local_i in 0..w {
+        let i = i0 + local_i;
+        build_envelope(
+            i,
+            &free_rows,
+            &col_t[local_i * n_free..(local_i + 1) * n_free],
+            &mut hull_q,
+            &mut hull_val,
+            &mut hull_col,
+            &mut start,
+        );
+        let mut k = 0;
+        let len = hull_q.len();
+        for local_j in 0..h {
+            let fj = (j0 + local_j) as f64;
+            while k + 1 < len && start[k + 1] < fj {
+                k += 1;
+            }
+            nearest[local_j * w + local_i] = (hull_col[k], hull_q[k] as u16);
+        }
+    }
+    nearest
+}
+
+fn nearest_free_pass1_transposed(free: &[bool], nx: usize, ny: usize) -> (Vec<usize>, Vec<u16>) {
+    nearest_free_pass1_transposed_range(free, nx, ny, 0, nx)
+}
+
+fn nearest_free_pass1_transposed_range(
+    free: &[bool],
+    nx: usize,
+    ny: usize,
+    i0: usize,
+    i1: usize,
+) -> (Vec<usize>, Vec<u16>) {
+    debug_assert!(nx < u16::MAX as usize && ny < u16::MAX as usize);
+    const NONE: u16 = u16::MAX;
+    let mut free_rows: Vec<usize> = Vec::with_capacity(ny);
+    let mut column: Vec<u16> = Vec::with_capacity(ny * (i1 - i0));
+    let mut row_buf = vec![NONE; nx];
     for j in 0..ny {
         let cells = &free[j * nx..(j + 1) * nx];
         if !cells.contains(&true) {
             continue;
         }
         free_rows.push(j);
-        let row = &mut column[j * nx..(j + 1) * nx];
         let mut last = NONE;
         for i in 0..nx {
             if cells[i] {
-                last = i;
+                last = i as u16;
             }
-            row[i] = last;
+            row_buf[i] = last;
         }
         let mut next = NONE;
         for i in (0..nx).rev() {
             if cells[i] {
-                next = i;
+                next = i as u16;
             }
-            if next != NONE && (row[i] == NONE || next - i < i - row[i]) {
-                row[i] = next;
+            if next != NONE
+                && (row_buf[i] == NONE || (next as usize) - i < i - (row_buf[i] as usize))
+            {
+                row_buf[i] = next;
+            }
+        }
+        column.extend_from_slice(&row_buf[i0..i1]);
+    }
+    // Transpose (n_free x w) -> (w x n_free) so Pass 2 reads sequentially in L1 cache.
+    let n_free = free_rows.len();
+    let w = i1 - i0;
+    let mut col_t = vec![NONE; w * n_free];
+    for r in 0..n_free {
+        let src = &column[r * w..(r + 1) * w];
+        for c in 0..w {
+            col_t[c * n_free + r] = src[c];
+        }
+    }
+    (free_rows, col_t)
+}
+
+#[inline]
+fn build_envelope(
+    i: usize,
+    free_rows: &[usize],
+    cols: &[u16],
+    hull_q: &mut Vec<usize>,
+    hull_val: &mut Vec<f64>,
+    hull_col: &mut Vec<u16>,
+    start: &mut Vec<f64>,
+) {
+    let fi = i as f64;
+    hull_q.clear();
+    hull_val.clear();
+    hull_col.clear();
+    start.clear();
+    for (&q, &col) in free_rows.iter().zip(cols) {
+        let dx = col as f64 - fi;
+        let vq = dx * dx + (q * q) as f64;
+        loop {
+            let Some(&r) = hull_q.last() else {
+                hull_q.push(q);
+                hull_val.push(vq);
+                hull_col.push(col);
+                start.push(f64::NEG_INFINITY);
+                break;
+            };
+            let vr = *hull_val.last().expect("one per hull entry");
+            let s = (vq - vr) / (2.0 * (q - r) as f64);
+            if s <= *start.last().expect("one per hull entry") {
+                hull_q.pop();
+                hull_val.pop();
+                hull_col.pop();
+                start.pop();
+            } else {
+                hull_q.push(q);
+                hull_val.push(vq);
+                hull_col.push(col);
+                start.push(s);
+                break;
             }
         }
     }
-    // Pass 2, along y: lower envelope of the parabolas (j - q)^2 + g(q)^2.
-    let mut nearest = vec![u32::MAX; nx * ny];
-    let mut hull: Vec<usize> = Vec::with_capacity(ny);
-    let mut start: Vec<f64> = Vec::with_capacity(ny + 1);
-    for i in 0..nx {
-        let g = |q: usize| (column[q * nx + i] as f64 - i as f64).powi(2);
-        hull.clear();
-        start.clear();
-        for &q in &free_rows {
-            let fq = g(q);
-            loop {
-                let Some(&r) = hull.last() else {
-                    hull.push(q);
-                    start.push(f64::NEG_INFINITY);
-                    break;
-                };
-                let fr = g(r);
-                let s = ((fq + (q * q) as f64) - (fr + (r * r) as f64)) / (2.0 * (q - r) as f64);
-                if s <= *start.last().expect("one per hull entry") {
-                    hull.pop();
-                    start.pop();
-                } else {
-                    hull.push(q);
-                    start.push(s);
-                    break;
-                }
-            }
-        }
-        if hull.is_empty() {
-            continue;
-        }
-        let mut k = 0;
-        for j in 0..ny {
-            while k + 1 < hull.len() && start[k + 1] < j as f64 {
-                k += 1;
-            }
-            let q = hull[k];
-            nearest[j * nx + i] = (q * nx + column[q * nx + i]) as u32;
-        }
-    }
-    nearest
 }
 
 /// Prior on the total planet count when it is not known: a discrete Gaussian on
@@ -374,7 +490,7 @@ pub(super) fn unseen(found: usize, total: Option<usize>) -> f64 {
 #[derive(Clone, Debug)]
 pub(super) struct Noise {
     pub model: ModelError,
-    pub admissible: Admissible,
+    pub admissible: Arc<Admissible>,
     /// The known total planet count (`None`: the prior).
     pub total: Option<usize>,
     pub rho0: f64,
@@ -399,8 +515,18 @@ impl Noise {
         mask: &TickMask,
         total: Option<usize>,
     ) -> Self {
-        let admissible = Admissible::new(planets, mask);
-        let unseen = unseen(planets.len(), total);
+        let admissible = Arc::new(Admissible::new(planets, mask));
+        Self::with_admissible(model, admissible, planets.len(), total)
+    }
+
+    /// As `with_mask`, reusing a cached `Admissible` region.
+    pub fn with_admissible(
+        model: ModelError,
+        admissible: Arc<Admissible>,
+        found: usize,
+        total: Option<usize>,
+    ) -> Self {
+        let unseen = unseen(found, total);
         // An empty `U` (every candidate centre excluded) gives `rho0 = 0` and an infinite distance
         // everywhere: no process (sd 0, infinite length), so the gains carry the floor alone.
         let rho0 = (admissible.area / (std::f64::consts::PI * unseen)).sqrt();

@@ -60,10 +60,11 @@ use crate::simulation::{ShotObservation, WorldParameters};
 use crate::strategy::MapBelief;
 use audit::{Audit, Stage};
 use fit::{CONTACT_MATCH, Evidence, Fit, planet_at};
-use noise::{ModelError, Noise, TickMask};
+use noise::{Admissible, ModelError, Noise, TickMask};
 use search::{Search, SearchStep, Slice};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use window::PathData;
@@ -361,6 +362,9 @@ pub struct Estimator {
     /// The ticks of the first paths of `shots` stamped on the candidate-centre raster (extended
     /// path by path; every noise of the epoch starts from it).
     mask: TickMask,
+    /// Two-slot cache of `Admissible` keyed on `(mask.paths(), planet bits)` so slices, polishes
+    /// and publishes reuse the EDT when the tick mask and planet set are unchanged.
+    admissible_cache: [Option<AdmissibleCache>; 2],
     /// Prequential residuals of the latest paths (at most `noise::WINDOW`).
     series: Vec<noise::Series>,
     /// The model-error scalars of the current fits: estimated from `series` without the latest
@@ -402,6 +406,13 @@ pub struct Estimator {
     slice_stops: SliceStops,
     /// The latest full-row refit: cut ones continue, a finished one warm-starts the next.
     polish: Option<Polish>,
+}
+
+/// Cached admissible region for a `(mask.paths(), planets)` key.
+struct AdmissibleCache {
+    paths: usize,
+    planets: Vec<[u64; 3]>,
+    admissible: Arc<Admissible>,
 }
 
 /// What the rows and noise of a full-row refit depend on besides the model-error scalars (which
@@ -502,6 +513,7 @@ impl Default for Estimator {
             shots_by_hash: HashMap::new(),
             impact_contacts: Default::default(),
             mask: TickMask::new(WorldParameters::default()),
+            admissible_cache: [None, None],
             series: Vec::new(),
             model: ModelError::PRIOR,
             search: Search::new(),
@@ -621,8 +633,7 @@ impl Estimator {
             let started = Instant::now();
             let maintained = self.maintained_planets();
             self.mask.cover(&self.shots[..=self.searched]);
-            let mut noise =
-                Noise::with_mask(self.model, &maintained, &self.mask, self.settings.planets);
+            let mut noise = self.noise_for(&maintained);
             let current = self.shots[self.searched]
                 .path
                 .as_ref()
@@ -1135,16 +1146,54 @@ impl Estimator {
         self.search.theta.iter().map(|t| planet_at(*t)).collect()
     }
 
+    /// Cached admissible region for `planets` under the current `self.mask`.
+    fn admissible(&mut self, planets: &[crate::protocol::Planet]) -> Arc<Admissible> {
+        let paths = self.mask.paths();
+        let matches = |entry: &AdmissibleCache| {
+            entry.paths == paths
+                && entry.planets.len() == planets.len()
+                && entry.planets.iter().zip(planets).all(|(a, p)| {
+                    a[0] == p.x.to_bits() && a[1] == p.y.to_bits() && a[2] == p.radius.to_bits()
+                })
+        };
+        if let Some(entry) = &self.admissible_cache[0]
+            && matches(entry)
+        {
+            return Arc::clone(&entry.admissible);
+        }
+        if let Some(entry) = &self.admissible_cache[1]
+            && matches(entry)
+        {
+            let hit = Arc::clone(&entry.admissible);
+            self.admissible_cache.swap(0, 1);
+            return hit;
+        }
+        let admissible = Arc::new(Admissible::new(planets, &self.mask));
+        let key = planets
+            .iter()
+            .map(|p| [p.x.to_bits(), p.y.to_bits(), p.radius.to_bits()])
+            .collect();
+        self.admissible_cache[1] = self.admissible_cache[0].take();
+        self.admissible_cache[0] = Some(AdmissibleCache {
+            paths,
+            planets: key,
+            admissible: Arc::clone(&admissible),
+        });
+        admissible
+    }
+
+    /// Noise for `planets` under the current `self.mask`, reusing cached `Admissible` when valid.
+    fn noise_for(&mut self, planets: &[crate::protocol::Planet]) -> Noise {
+        let admissible = self.admissible(planets);
+        Noise::with_admissible(self.model, admissible, planets.len(), self.settings.planets)
+    }
+
     /// The noise of an operation starting now: the current model-error estimate, shaped by the
     /// maintained map and every path.
     fn noise(&mut self) -> Noise {
         self.mask.cover(&self.shots);
-        Noise::with_mask(
-            self.model,
-            &self.maintained_planets(),
-            &self.mask,
-            self.settings.planets,
-        )
+        let maintained = self.maintained_planets();
+        self.noise_for(&maintained)
     }
 
     /// Forget the map epoch's evidence. Player positions survive: the server announces a
@@ -1225,12 +1274,7 @@ impl Estimator {
         // The correction must match the published map (a birth explains part of the residual).
         let started = Instant::now();
         self.mask.cover(&self.shots);
-        let noise = Noise::with_mask(
-            self.model,
-            &belief.map.planets,
-            &self.mask,
-            self.settings.planets,
-        );
+        let noise = self.noise_for(&belief.map.planets);
         belief.residual_model = Some(ResidualModel::new(self.model, self.settings.planets));
         match residual::build(
             &belief.map.planets,

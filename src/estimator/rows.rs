@@ -73,7 +73,12 @@ impl RowIndex {
                 let shot = &shots[rows[0].shot];
                 let keep: Vec<_> = rows.iter().map(|row| row.row).collect();
                 Shot {
-                    obs: shot.obs.clone(),
+                    obs: crate::simulation::ShotObservation {
+                        player_id: shot.obs.player_id,
+                        angle_degrees: shot.obs.angle_degrees,
+                        velocity: shot.obs.velocity,
+                        points: Vec::new(),
+                    },
                     contact: None,
                     path: shot.path.as_ref().and_then(|path| path.thinned(&keep)),
                 }

@@ -1170,6 +1170,151 @@ impl<'a> Fit<'a> {
         self.residual_norm_squared(theta, 1)
     }
 
+    /// Exact leave-one-out chi-square increases `chi2(theta \ {i}) - chi2(theta)` for every planet
+    /// `i` in `0..theta.len()` in `O(K)` planet-field passes (uses linearity of gravity and
+    /// whitening plus exact updates for interior, contact and overlap penalties). Requires no
+    /// fixed planets. Returns `None` if cancelled or if the full map has a non-finite residual.
+    pub fn leave_one_out_chi2_deltas(&self, theta: &[[f64; 3]]) -> Option<Vec<Option<f64>>> {
+        debug_assert!(self.fixed.is_empty());
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let k = theta.len();
+        if k == 0 {
+            return Some(Vec::new());
+        }
+        let started = Instant::now();
+        let planets: Vec<Planet> = theta.iter().map(|t| planet_at(*t)).collect();
+        let mut deltas = vec![0.0_f64; k];
+        let mut valid = vec![true; k];
+        for shot in self.shots {
+            let Some(path) = &shot.path else { continue };
+            let r = path.row_count();
+            let mut fields: Vec<[Vec<f64>; 2]> = Vec::with_capacity(k);
+            let mut total = [vec![0.0; r], vec![0.0; r]];
+            for p in &planets {
+                let mut f = [vec![0.0; r], vec![0.0; r]];
+                path.add_planet(p.x, p.y, p.mass, &mut f);
+                for axis in 0..2 {
+                    for (t, &v) in total[axis].iter_mut().zip(&f[axis]) {
+                        *t += v;
+                    }
+                }
+                fields.push(f);
+            }
+            let mut res_full = [vec![0.0; r], vec![0.0; r]];
+            for axis in 0..2 {
+                path.residual(axis, &total[axis], &mut res_full[axis]);
+                if !res_full[axis].iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+            }
+            for (i, f) in fields.iter_mut().enumerate() {
+                if !valid[i] {
+                    continue;
+                }
+                for axis in 0..2 {
+                    let wi = &mut f[axis];
+                    path.whiten(axis, wi);
+                    let mut d_axis = 0.0;
+                    for (&rf, &w) in res_full[axis].iter().zip(wi.iter()) {
+                        if !(rf + w).is_finite() {
+                            valid[i] = false;
+                            break;
+                        }
+                        d_axis += w * (2.0 * rf + w);
+                    }
+                    if !valid[i] {
+                        break;
+                    }
+                    deltas[i] += d_axis;
+                }
+                if !valid[i] {
+                    continue;
+                }
+                let th = &theta[i];
+                if path.may_cross_planet(*th) {
+                    let (_, px, py) = path
+                        .ticks
+                        .windows(2)
+                        .map(|w| {
+                            let (a, b) = (w[0], w[1]);
+                            let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                            let t = (((th[0] - a[0]) * ex + (th[1] - a[1]) * ey)
+                                / (ex * ex + ey * ey).max(1e-18))
+                            .clamp(0.0, 1.0);
+                            let (px, py) = (a[0] + t * ex, a[1] + t * ey);
+                            ((th[0] - px).powi(2) + (th[1] - py).powi(2), px, py)
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .expect("paths have ticks");
+                    let distance = (th[0] - px).hypot(th[1] - py);
+                    let value = (th[2] - distance).max(0.0) / PENALTY_SIGMA;
+                    deltas[i] -= value * value;
+                }
+            }
+        }
+        let contacts: &[Contact] = &self.contacts;
+        #[cfg(test)]
+        let contacts = if CONTACTS_OFF.load(Ordering::Relaxed) {
+            &[]
+        } else {
+            contacts
+        };
+        for contact in contacts {
+            let mut best1: Option<(usize, f64)> = None;
+            let mut best2: Option<f64> = None;
+            for (j, th) in theta.iter().enumerate() {
+                let signed = surface_error(th, &contact.point);
+                let abs_s = signed.abs();
+                if best1.is_none_or(|(_, s1)| abs_s.total_cmp(&s1.abs()).is_lt()) {
+                    best2 = best1.map(|(_, s1)| s1);
+                    best1 = Some((j, signed));
+                } else if best2.is_none_or(|s2| abs_s.total_cmp(&s2.abs()).is_lt()) {
+                    best2 = Some(signed);
+                }
+            }
+            if let Some((j1, s1)) = best1 {
+                let r1 = contact_residual(s1, contact.allowance);
+                let r2 = match best2 {
+                    Some(s2) => contact_residual(s2, contact.allowance),
+                    None => unexplained_contact(),
+                };
+                if !r1.is_finite() {
+                    return None;
+                }
+                if !r2.is_finite() {
+                    valid[j1] = false;
+                } else {
+                    deltas[j1] += r2 * r2 - r1 * r1;
+                }
+            }
+        }
+        for a in 0..k {
+            let pa = &theta[a];
+            for b in a + 1..k {
+                let pb = &theta[b];
+                let depth = pa[2] + pb[2] - (pa[0] - pb[0]).hypot(pa[1] - pb[1]);
+                if depth > 0.0 {
+                    let pen = depth / PENALTY_SIGMA;
+                    let pen2 = pen * pen;
+                    deltas[a] -= pen2;
+                    deltas[b] -= pen2;
+                }
+            }
+        }
+        if let Some(stats) = self.stats {
+            stats.add(Part::ResidualEval, started.elapsed());
+        }
+        Some(
+            deltas
+                .into_iter()
+                .zip(valid)
+                .map(|(d, ok)| (ok && d.is_finite()).then_some(d))
+                .collect(),
+        )
+    }
+
     /// Gravity fit alone, with the same rows and whitening as the joint fit.
     pub(super) fn trajectory_chi2(&self, theta: &[[f64; 3]]) -> f64 {
         let start = Instant::now();
@@ -1272,6 +1417,16 @@ impl<'a> Fit<'a> {
     /// bounds its evaluations over every call. A cut one continues exactly where it stopped, so a
     /// refinement cut any number of times on the same rows ends at the point of an uncut one.
     pub fn advance(&self, refinement: &mut Refinement, budget: &Budget) {
+        self.advance_inner(refinement, budget, false);
+    }
+
+    /// As `advance`, but hitting `budget.evaluations` interrupts the solver rather than marking it
+    /// finished, so a multi-slice refinement resumes with its QR factor, scaling and trust region.
+    pub fn advance_slice(&self, refinement: &mut Refinement, budget: &Budget) {
+        self.advance_inner(refinement, budget, true);
+    }
+
+    fn advance_inner(&self, refinement: &mut Refinement, budget: &Budget, slice_bounded: bool) {
         let started = Instant::now();
         let mut problem = Lm {
             fit: self,
@@ -1280,6 +1435,7 @@ impl<'a> Fit<'a> {
             used: refinement.used,
             first: refinement.used,
             cut: false,
+            slice_bounded,
         };
         lm::resume(&mut problem, &mut refinement.lm, LM_PATIENCE);
         refinement.best = problem.best;
@@ -1471,6 +1627,9 @@ struct Lm<'a> {
     /// The last refused evaluation was a cut (time, pre-emption or cancellation), not the end of
     /// the evaluation budget.
     cut: bool,
+    /// When true, reaching `budget.evaluations` counts as an interruption so the refinement can
+    /// resume across slice boundaries.
+    slice_bounded: bool,
 }
 
 impl Lm<'_> {
@@ -1528,7 +1687,9 @@ impl lm::Problem for Lm<'_> {
 
     fn interrupted(&self) -> bool {
         // Cancellation can also come during an evaluation (which then returns `None`).
-        self.cut || self.fit.cancelled.load(Ordering::Relaxed)
+        self.cut
+            || (self.slice_bounded && self.used >= self.budget.evaluations)
+            || self.fit.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -1832,6 +1993,7 @@ mod tests {
                     used: refinement.used,
                     first: refinement.used,
                     cut: false,
+                    slice_bounded: false,
                 },
                 every,
                 calls: 0,
@@ -1907,6 +2069,7 @@ mod tests {
                 used: 0,
                 first: 0,
                 cut: false,
+                slice_bounded: false,
             },
             every: 9,
             calls: 0,

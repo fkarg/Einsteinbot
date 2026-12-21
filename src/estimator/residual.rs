@@ -17,14 +17,13 @@
 //! Gate: when the largest process sd anywhere (`scale * 100 / max(rho0, 20)`) or the largest
 //! correction is below `GATE_ACCELERATION`, nothing is built or applied (`ResidualGate`).
 use super::Shot;
-use super::noise::{ModelError, Noise};
+use super::noise::{ModelError, Noise, nearest_free_rect_xy};
 use super::window::PathData;
 use super::work::par_map;
 use crate::map::Vec2;
 use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
-use nalgebra::{Matrix5, Vector5};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// An acceleration that moves a shot by about one unit over 100 ticks (`a t^2 / 2`), about five
 /// times the f32 rounding floor of a row near coordinate 1000. Below it a correction cannot move
@@ -201,6 +200,13 @@ fn observed_rows(
     variance: bool,
 ) -> Vec<Row> {
     let excess = noise.model.white * noise.model.white;
+    let planet_disks: Vec<(f64, f64, f64)> = planets
+        .iter()
+        .map(|p| {
+            let r = p.radius + CLEARANCE;
+            (p.x, p.y, r * r)
+        })
+        .collect();
     let paths: Vec<&PathData> = shots.iter().filter_map(|shot| shot.path.as_ref()).collect();
     // Paths are smoothed independently, so in parallel; the rows keep the path order.
     par_map(&paths, threads, |path| {
@@ -213,33 +219,27 @@ fn observed_rows(
         let missing: Vec<bool> = centers
             .iter()
             .map(|c| {
-                planets
-                    .iter()
-                    .any(|p| (p.x - c[0]).hypot(p.y - c[1]) <= p.radius + CLEARANCE)
+                planet_disks.iter().any(|&(px, py, r2)| {
+                    let dx = px - c[0];
+                    let dy = py - c[1];
+                    dx * dx + dy * dy <= r2
+                })
             })
             .collect();
         if missing.iter().all(|m| *m) {
             return Vec::new();
         }
         let shape: Vec<(f64, f64)> = centers.iter().map(|c| noise.shape(*c)).collect();
+        let steps = build_steps(&path.floor().arc, &shape);
+        let mut raw = vec![0.0; n];
         let posteriors = [0, 1].map(|axis| {
-            let mut raw = vec![0.0; n];
             path.raw_residual(axis, &prediction[axis], &mut raw);
-            let ticks = path
-                .floor()
-                .ticks
-                .as_ref()
-                .map(|v| v[axis].clone())
-                .unwrap_or_else(|| vec![0.0; n + 2]);
-            let white: Vec<f64> = path.floor().white[axis]
-                .iter()
-                .map(|w| w + excess)
-                .collect();
-            smooth_posterior(
-                &path.floor().arc,
-                &shape,
-                &ticks,
-                &white,
+            let ticks = path.floor().ticks.as_ref().map(|v| v[axis].as_slice());
+            smooth_posterior_with_steps(
+                &steps,
+                ticks,
+                &path.floor().white[axis],
+                excess,
                 &missing,
                 &raw,
                 variance,
@@ -267,11 +267,60 @@ fn observed_rows(
     .collect()
 }
 
-/// Posterior mean of the process `f` at each row of one path axis (Kalman filter and RTS
-/// smoother of the `noise.rs` state-space model). `shape` is the process (sd, length) per row,
-/// `ticks` the rounding variance per tick (rows + 2), `white` the white variance per row; rows
-/// with `missing` are not observed. With `variance` also the posterior variance of `f` at each
-/// row (the smoothed covariance; empty without); the means do not depend on `variance`.
+/// Axis-independent state-space step parameters of one row: the 2x2 transition of `(f, f')`,
+/// its symmetric 2x2 process noise `[q00, q01, q11]` and the stationary variance `[sd^2, (lambda*sd)^2]`.
+#[derive(Clone, Copy)]
+struct Step {
+    tr: [f64; 4],
+    q: [f64; 3],
+    stat: [f64; 2],
+}
+
+fn build_steps(arc: &[f64], shape: &[(f64, f64)]) -> Vec<Step> {
+    let n = arc.len();
+    let root3 = 3f64.sqrt();
+    let mut steps = Vec::with_capacity(n);
+    for t in 0..n {
+        let (sd, length) = shape[t];
+        let lambda = root3 / length;
+        let s0 = sd * sd;
+        let s1 = lambda * lambda * s0;
+        if t == 0 {
+            steps.push(Step {
+                tr: [0.0; 4],
+                q: [0.0; 3],
+                stat: [s0, s1],
+            });
+        } else {
+            let previous = shape[t - 1].0;
+            let ratio = if previous > 0.0 { sd / previous } else { 0.0 };
+            let d = arc[t] - arc[t - 1];
+            let ld = lambda * d;
+            let e = (-ld).exp();
+            let f0 = e * (1.0 + ld);
+            let f1 = e * d;
+            let f2 = -e * lambda * ld;
+            let f3 = e * (1.0 - ld);
+            let q00 = s0 - (f0 * f0 * s0 + f1 * f1 * s1);
+            let q01 = -(f0 * f2 * s0 + f1 * f3 * s1);
+            let q11 = s1 - (f2 * f2 * s0 + f3 * f3 * s1);
+            steps.push(Step {
+                tr: [f0 * ratio, f1 * ratio, f2 * ratio, f3 * ratio],
+                q: [q00, q01, q11],
+                stat: [s0, s1],
+            });
+        }
+    }
+    steps
+}
+
+/// Posterior mean of the process `f` at each row of one path axis (Kalman filter and exact
+/// Bryson-Frazier adjoint smoother of the `noise.rs` state-space model). `shape` is the process
+/// (sd, length) per row, `ticks` the rounding variance per tick (rows + 2), `white` the white
+/// variance per row; rows with `missing` are not observed. With `variance` also the posterior
+/// variance of `f` at each row (the smoothed covariance; empty without); the means are bit for
+/// bit identical with or without `variance`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn smooth_posterior(
     arc: &[f64],
     shape: &[(f64, f64)],
@@ -281,100 +330,218 @@ fn smooth_posterior(
     y: &[f64],
     variance: bool,
 ) -> (Vec<f64>, Vec<f64>) {
-    let n = arc.len();
-    let h = Vector5::new(1.0, 0.0, 1.0, -2.0, 1.0);
-    let mut transitions = Vec::with_capacity(n);
-    let mut predicted: Vec<(Vector5<f64>, Matrix5<f64>)> = Vec::with_capacity(n);
-    let mut filtered: Vec<(Vector5<f64>, Matrix5<f64>)> = Vec::with_capacity(n);
+    let steps = build_steps(arc, shape);
+    smooth_posterior_with_steps(&steps, Some(ticks), white, 0.0, missing, y, variance)
+}
+
+fn smooth_posterior_with_steps(
+    steps: &[Step],
+    ticks: Option<&[f64]>,
+    white: &[f64],
+    excess: f64,
+    missing: &[bool],
+    y: &[f64],
+    variance: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    const H: [f64; 5] = [1.0, 0.0, 1.0, -2.0, 1.0];
+    let n = steps.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let tick = |t: usize| ticks.map_or(0.0, |v| v[t]);
+    let mut m_pred0 = Vec::with_capacity(n);
+    let mut p_pred0 = Vec::with_capacity(n);
+    let mut gains = Vec::with_capacity(n);
+    let mut innov_over_s = Vec::with_capacity(n);
+    let mut inv_s_vec = if variance {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+
+    let mut m = [0.0; 5];
+    let mut p = [[0.0; 5]; 5];
     for t in 0..n {
-        let (sd, length) = shape[t];
-        let lambda = 3f64.sqrt() / length;
-        let stationary = [sd * sd, lambda * lambda * sd * sd];
-        let (mut m, mut p) = if t == 0 {
-            transitions.push(Matrix5::zeros());
-            let p = Matrix5::from_diagonal(&Vector5::new(
-                stationary[0],
-                stationary[1],
-                ticks[0],
-                ticks[1],
-                ticks[2],
-            ));
-            (Vector5::zeros(), p)
+        let step = steps[t];
+        if t == 0 {
+            p[0][0] = step.stat[0];
+            p[1][1] = step.stat[1];
+            p[2][2] = tick(0);
+            p[3][3] = tick(1);
+            p[4][4] = tick(2);
         } else {
-            let previous = shape[t - 1].0;
-            let ratio = if previous > 0.0 { sd / previous } else { 0.0 };
-            let d = arc[t] - arc[t - 1];
-            let e = (-lambda * d).exp();
-            let f = [
-                e * (1.0 + lambda * d),
-                e * d,
-                -e * lambda * lambda * d,
-                e * (1.0 - lambda * d),
+            let tr = step.tr;
+            m = [
+                tr[0] * m[0] + tr[1] * m[1],
+                tr[2] * m[0] + tr[3] * m[1],
+                m[3],
+                m[4],
+                0.0,
             ];
-            let mut a = Matrix5::zeros();
-            a[(0, 0)] = f[0] * ratio;
-            a[(0, 1)] = f[1] * ratio;
-            a[(1, 0)] = f[2] * ratio;
-            a[(1, 1)] = f[3] * ratio;
-            a[(2, 3)] = 1.0;
-            a[(3, 4)] = 1.0;
-            let mut q = Matrix5::zeros();
-            q[(0, 0)] = stationary[0] - (f[0] * f[0] * stationary[0] + f[1] * f[1] * stationary[1]);
-            q[(0, 1)] = -(f[0] * f[2] * stationary[0] + f[1] * f[3] * stationary[1]);
-            q[(1, 0)] = q[(0, 1)];
-            q[(1, 1)] = stationary[1] - (f[2] * f[2] * stationary[0] + f[3] * f[3] * stationary[1]);
-            q[(4, 4)] = ticks[t + 2];
-            let (mf, pf) = &filtered[t - 1];
-            let m = a * mf;
-            let p = a * pf * a.transpose() + q;
-            transitions.push(a);
-            (m, p)
-        };
-        predicted.push((m, p));
+            let mut next = [[0.0; 5]; 5];
+            for i in 0..2 {
+                let (a0, a1) = (tr[2 * i], tr[2 * i + 1]);
+                for k in 0..2 {
+                    let (b0, b1) = (tr[2 * k], tr[2 * k + 1]);
+                    next[i][k] =
+                        a0 * (b0 * p[0][0] + b1 * p[0][1]) + a1 * (b0 * p[1][0] + b1 * p[1][1]);
+                }
+                for j in 0..2 {
+                    let v = a0 * p[0][3 + j] + a1 * p[1][3 + j];
+                    next[i][2 + j] = v;
+                    next[2 + j][i] = v;
+                }
+            }
+            for i in 0..2 {
+                for j in 0..2 {
+                    next[2 + i][2 + j] = p[3 + i][3 + j];
+                }
+            }
+            next[0][0] += step.q[0];
+            next[0][1] += step.q[1];
+            next[1][0] += step.q[1];
+            next[1][1] += step.q[2];
+            next[4][4] += tick(t + 2);
+            p = next;
+        }
+        m_pred0.push(m[0]);
+        p_pred0.push(p[0]);
         if !missing[t] {
-            let ph = p * h;
-            let s = h.dot(&ph) + white[t];
-            let gain = ph / s;
-            m += gain * (y[t] - h.dot(&m));
-            p -= gain * ph.transpose();
-            p = (p + p.transpose()) * 0.5;
+            let ph = [
+                p[0][0] + p[0][2] - 2.0 * p[0][3] + p[0][4],
+                p[1][0] + p[1][2] - 2.0 * p[1][3] + p[1][4],
+                p[2][0] + p[2][2] - 2.0 * p[2][3] + p[2][4],
+                p[3][0] + p[3][2] - 2.0 * p[3][3] + p[3][4],
+                p[4][0] + p[4][2] - 2.0 * p[4][3] + p[4][4],
+            ];
+            let s = ph[0] + ph[2] - 2.0 * ph[3] + ph[4] + white[t] + excess;
+            let inv_s = 1.0 / s;
+            let gain = ph.map(|v| v * inv_s);
+            let innov = y[t] - (m[0] + m[2] - 2.0 * m[3] + m[4]);
+            for i in 0..5 {
+                m[i] += gain[i] * innov;
+            }
+            for i in 0..5 {
+                let gi = gain[i];
+                for j in i..5 {
+                    let v = p[i][j] - gi * ph[j];
+                    p[i][j] = v;
+                    p[j][i] = v;
+                }
+            }
+            gains.push(gain);
+            innov_over_s.push(innov * inv_s);
+            if variance {
+                inv_s_vec.push(inv_s);
+            }
+        } else {
+            gains.push([0.0; 5]);
+            innov_over_s.push(0.0);
+            if variance {
+                inv_s_vec.push(0.0);
+            }
         }
-        filtered.push((m, p));
     }
-    let mut smoothed = vec![Vector5::zeros(); n];
-    smoothed[n - 1] = filtered[n - 1].0;
-    // Smoothed covariance of the next row (only with `variance`).
-    let mut next_covariance = filtered[n - 1].1;
-    let mut variances = Vec::new();
-    if variance {
-        variances = vec![0.0; n];
-        variances[n - 1] = next_covariance[(0, 0)];
-    }
-    for t in (0..n - 1).rev() {
-        let (mf, pf) = &filtered[t];
-        let (mp, pp) = &predicted[t + 1];
-        let a = &transitions[t + 1];
-        // C = P_f A' P_p^-1, by solving P_p C' = A P_f (P_p symmetric).
-        let rhs = a * pf;
-        let gain_t = pp
-            .clone()
-            .cholesky()
-            .map(|c| c.solve(&rhs))
-            .or_else(|| pp.clone().pseudo_inverse(1e-300).ok().map(|inv| inv * rhs));
-        smoothed[t] = match gain_t {
-            Some(ct) => mf + ct.transpose() * (smoothed[t + 1] - mp),
-            None => *mf,
+
+    // Backward Bryson-Frazier adjoint pass:
+    // u_t = A_{t+1}^T r_t, r_{t-1} = u_t + H * (innov_t / S_t - K_t^T u_t),
+    // smoothed mean f_t = m_pred[t][0] + p_pred[t][0] . r_{t-1}.
+    let mut mean = vec![0.0; n];
+    let mut variances = if variance { vec![0.0; n] } else { Vec::new() };
+    let mut r = [0.0; 5];
+    let mut n_mat = [[0.0; 5]; 5];
+    for t in (0..n).rev() {
+        let u = if t + 1 < n {
+            let tr = steps[t + 1].tr;
+            [
+                tr[0] * r[0] + tr[2] * r[1],
+                tr[1] * r[0] + tr[3] * r[1],
+                0.0,
+                r[2],
+                r[3],
+            ]
+        } else {
+            [0.0; 5]
         };
+        if !missing[t] {
+            let g = gains[t];
+            let ku = g[0] * u[0] + g[1] * u[1] + g[2] * u[2] + g[3] * u[3] + g[4] * u[4];
+            let alpha = innov_over_s[t] - ku;
+            r = [
+                u[0] + alpha,
+                u[1],
+                u[2] + alpha,
+                u[3] - 2.0 * alpha,
+                u[4] + alpha,
+            ];
+        } else {
+            r = u;
+        }
+        let p0 = p_pred0[t];
+        mean[t] =
+            m_pred0[t] + p0[0] * r[0] + p0[1] * r[1] + p0[2] * r[2] + p0[3] * r[3] + p0[4] * r[4];
+
         if variance {
-            // P_s = P_f + C (P_s,next - P_p) C'.
-            next_covariance = match gain_t {
-                Some(ct) => pf + ct.transpose() * (next_covariance - pp) * ct,
-                None => *pf,
+            let m_mat = if t + 1 < n {
+                let tr = steps[t + 1].tr;
+                let mut m_mat = [[0.0; 5]; 5];
+                // Top-left 2x2: T^T N_{0:2, 0:2} T
+                for i in 0..2 {
+                    let (a0, a1) = (tr[i], tr[2 + i]);
+                    for k in 0..2 {
+                        let (b0, b1) = (tr[k], tr[2 + k]);
+                        m_mat[i][k] = a0 * (b0 * n_mat[0][0] + b1 * n_mat[0][1])
+                            + a1 * (b0 * n_mat[1][0] + b1 * n_mat[1][1]);
+                    }
+                    // Cross terms with cols 3, 4 (which map from rows 2, 3 of N)
+                    for j in 0..2 {
+                        let v = a0 * n_mat[0][2 + j] + a1 * n_mat[1][2 + j];
+                        m_mat[i][3 + j] = v;
+                        m_mat[3 + j][i] = v;
+                    }
+                }
+                for i in 0..2 {
+                    for j in 0..2 {
+                        m_mat[3 + i][3 + j] = n_mat[2 + i][2 + j];
+                    }
+                }
+                m_mat
+            } else {
+                [[0.0; 5]; 5]
             };
-            variances[t] = next_covariance[(0, 0)].max(0.0);
+            if !missing[t] {
+                let g = gains[t];
+                let v: [f64; 5] = std::array::from_fn(|i| {
+                    m_mat[i][0] * g[0]
+                        + m_mat[i][1] * g[1]
+                        + m_mat[i][2] * g[2]
+                        + m_mat[i][3] * g[3]
+                        + m_mat[i][4] * g[4]
+                });
+                let beta = g[0] * v[0] + g[1] * v[1] + g[2] * v[2] + g[3] * v[3] + g[4] * v[4];
+                let h_scale = inv_s_vec[t] + beta;
+                for i in 0..5 {
+                    for j in 0..5 {
+                        n_mat[i][j] =
+                            m_mat[i][j] - H[i] * v[j] - v[i] * H[j] + h_scale * H[i] * H[j];
+                    }
+                }
+            } else {
+                n_mat = m_mat;
+            }
+            let mut reduction = 0.0;
+            for i in 0..5 {
+                let row_dot = n_mat[i][0] * p0[0]
+                    + n_mat[i][1] * p0[1]
+                    + n_mat[i][2] * p0[2]
+                    + n_mat[i][3] * p0[3]
+                    + n_mat[i][4] * p0[4];
+                reduction += p0[i] * row_dot;
+            }
+            variances[t] = (p0[0] - reduction).max(0.0);
         }
     }
-    (smoothed.iter().map(|m| m[0]).collect(), variances)
+    (mean, variances)
 }
 
 /// The posterior sd of the model-error process off the observed paths (P5b, offline): the prior
@@ -468,22 +635,41 @@ pub(super) fn posterior(
             observed[k] = true;
         }
     }
-    blur(&mut grid, nx, ny, 1.0);
-    let nearest = nearest_seed(&observed, nx, ny);
-    let root3 = 3f64.sqrt();
-    let relative = (0..nx * ny)
-        .map(|k| {
-            let Some(seed) = nearest[k] else {
-                return [1.0; 2];
-            };
-            let (i, j, si, sj) = (k % nx, k / nx, seed % nx, seed / nx);
-            let d = cell * (i as f64 - si as f64).hypot(j as f64 - sj as f64);
-            let z = root3 * d / length;
-            let rho = (1.0 + z) * (-z).exp();
-            let [w, ux, uy] = grid[seed];
-            [ux / w, uy / w].map(|u| 1.0 - rho * rho * (1.0 - u.clamp(0.0, 1.0)))
-        })
-        .collect();
+    blur_observed(&mut grid, &observed, nx, ny, 1.0);
+    for (g, &obs) in grid.iter_mut().zip(&observed) {
+        if obs {
+            let inv = 1.0 / g[0];
+            g[1] = (g[1] * inv).clamp(0.0, 1.0);
+            g[2] = (g[2] * inv).clamp(0.0, 1.0);
+        }
+    }
+    let nearest = nearest_free_rect_xy(&observed, nx, ny, 0, nx, 0, ny);
+    let scale = 3f64.sqrt() * cell / length;
+    let mut decay_cache = [f64::NAN; 2048];
+    decay_cache[0] = 1.0;
+    let mut relative = vec![[1.0; 2]; nx * ny];
+    for j in 0..ny {
+        let row_off = j * nx;
+        for i in 0..nx {
+            let k = row_off + i;
+            let (si, sj) = nearest[k];
+            if si == u16::MAX {
+                continue;
+            }
+            let seed = sj as usize * nx + si as usize;
+            let [_, ux, uy] = grid[seed];
+            if seed == k {
+                relative[k] = [ux, uy];
+            } else {
+                let di = i as isize - si as isize;
+                let dj = j as isize - sj as isize;
+                let d2 = (di * di + dj * dj) as usize;
+                let rho = cached_matern(d2, scale, &mut decay_cache);
+                let rho2 = rho * rho;
+                relative[k] = [1.0 - rho2 * (1.0 - ux), 1.0 - rho2 * (1.0 - uy)];
+            }
+        }
+    }
     ResidualPosterior {
         origin,
         cell,
@@ -534,55 +720,93 @@ fn spread(
             observed[k] = true;
         }
     }
-    blur(&mut grid, nx, ny, 1.0);
-    let nearest = nearest_seed(&observed, nx, ny);
-    let mut values = vec![[0.0; 2]; nx * ny];
-    let mut short_values = (length > SHORT_RANGE_LENGTH).then(|| vec![[0.0; 2]; nx * ny]);
-    let mut max_magnitude: f64 = 0.0;
-    let mut short_max_magnitude: f64 = 0.0;
-    let root3 = 3f64.sqrt();
-    // Only planets whose padded disks reach this scanline can mask a cell.
-    // Keep the original distance test at the boundary.
-    let mut masked = vec![false; nx];
-    for j in 0..ny {
-        masked.fill(false);
-        let y = origin[1] + j as f64 * cell;
-        for p in planets {
-            let dy = p.y - y;
-            let radius = p.radius + cell;
-            if dy.abs() > radius {
+    blur_observed(&mut grid, &observed, nx, ny, 1.0);
+    for (g, &obs) in grid.iter_mut().zip(&observed) {
+        if obs {
+            let inv = 1.0 / g[0];
+            g[1] *= inv;
+            g[2] *= inv;
+        }
+    }
+    let nearest = nearest_free_rect_xy(&observed, nx, ny, 0, nx, 0, ny);
+    let mut masked = vec![false; nx * ny];
+    for p in planets {
+        let radius = p.radius + cell;
+        let r2 = radius * radius;
+        let i0 = ((p.x - radius - origin[0]) / cell).floor().max(0.0) as usize;
+        let i1 = (((p.x + radius - origin[0]) / cell).ceil().max(0.0) as usize).min(nx - 1);
+        let j0 = ((p.y - radius - origin[1]) / cell).floor().max(0.0) as usize;
+        let j1 = (((p.y + radius - origin[1]) / cell).ceil().max(0.0) as usize).min(ny - 1);
+        for j in j0..=j1 {
+            let dy = p.y - (origin[1] + j as f64 * cell);
+            let dy2 = dy * dy;
+            if dy2 > r2 {
                 continue;
             }
-            for (i, blocked) in masked.iter_mut().enumerate() {
+            let row = &mut masked[j * nx..];
+            for i in i0..=i1 {
                 let dx = p.x - (origin[0] + i as f64 * cell);
-                if dx.abs() <= radius && dx.hypot(dy) <= radius {
-                    *blocked = true;
+                if dx * dx + dy2 <= r2 {
+                    row[i] = true;
                 }
             }
         }
-        for (i, &blocked) in masked.iter().enumerate() {
-            if blocked {
+    }
+    let mut values = vec![[0.0; 2]; nx * ny];
+    let mut short_values = (length > SHORT_RANGE_LENGTH).then(|| vec![[0.0; 2]; nx * ny]);
+    let mut max_mag2: f64 = 0.0;
+    let mut short_max_mag2: f64 = 0.0;
+    let scale = 3f64.sqrt() * cell / length;
+    let short_scale = 3f64.sqrt() * cell / SHORT_RANGE_LENGTH;
+    let mut decay_cache = [f64::NAN; 2048];
+    decay_cache[0] = 1.0;
+    let short_lut = short_range_lut();
+    for j in 0..ny {
+        let row_off = j * nx;
+        for i in 0..nx {
+            let k = row_off + i;
+            if masked[k] {
                 continue;
             }
-            let k = j * nx + i;
-            let Some(seed) = nearest[k] else { continue };
-            let (si, sj) = (seed % nx, seed / nx);
-            let d = cell * (i as f64 - si as f64).hypot(j as f64 - sj as f64);
-            let z = root3 * d / length;
-            let decay = (1.0 + z) * (-z).exp();
-            let [w, sx, sy] = grid[seed];
-            let v = [sx / w * decay, sy / w * decay];
-            max_magnitude = max_magnitude.max(v[0].hypot(v[1]));
-            values[k] = v;
-            if let Some(short_values) = &mut short_values {
-                let z = root3 * d / SHORT_RANGE_LENGTH;
-                let decay = (1.0 + z) * (-z).exp();
-                let v = [sx / w * decay, sy / w * decay];
-                short_max_magnitude = short_max_magnitude.max(v[0].hypot(v[1]));
-                short_values[k] = v;
+            let (si, sj) = nearest[k];
+            if si == u16::MAX {
+                continue;
+            }
+            let seed = sj as usize * nx + si as usize;
+            let [_, sx, sy] = grid[seed];
+            if seed == k {
+                let v = [sx, sy];
+                let m2 = sx * sx + sy * sy;
+                max_mag2 = max_mag2.max(m2);
+                values[k] = v;
+                if let Some(short_values) = &mut short_values {
+                    short_max_mag2 = short_max_mag2.max(m2);
+                    short_values[k] = v;
+                }
+            } else {
+                let di = i as isize - si as isize;
+                let dj = j as isize - sj as isize;
+                let d2 = (di * di + dj * dj) as usize;
+                let decay = cached_matern(d2, scale, &mut decay_cache);
+                let v = [sx * decay, sy * decay];
+                max_mag2 = max_mag2.max(v[0] * v[0] + v[1] * v[1]);
+                values[k] = v;
+                if let Some(short_values) = &mut short_values {
+                    let decay = if let Some(&v) = short_lut.get(d2) {
+                        v
+                    } else {
+                        let z = short_scale * (d2 as f64).sqrt();
+                        (1.0 + z) * (-z).exp()
+                    };
+                    let v = [sx * decay, sy * decay];
+                    short_max_mag2 = short_max_mag2.max(v[0] * v[0] + v[1] * v[1]);
+                    short_values[k] = v;
+                }
             }
         }
     }
+    let max_magnitude = max_mag2.sqrt();
+    let short_max_magnitude = short_max_mag2.sqrt();
     ResidualCorrection {
         origin,
         cell,
@@ -610,91 +834,97 @@ fn spread(
     }
 }
 
-/// Separable Gaussian blur (sd `sigma` cells, truncated at 3 sd) of every channel.
-fn blur(grid: &mut [[f64; 3]], nx: usize, ny: usize, sigma: f64) {
+#[inline]
+fn cached_matern(d2: usize, scale: f64, cache: &mut [f64; 2048]) -> f64 {
+    if let Some(slot) = cache.get_mut(d2) {
+        if slot.is_nan() {
+            let z = scale * (d2 as f64).sqrt();
+            *slot = (1.0 + z) * (-z).exp();
+        }
+        *slot
+    } else {
+        let z = scale * (d2 as f64).sqrt();
+        (1.0 + z) * (-z).exp()
+    }
+}
+
+fn short_range_lut() -> &'static [f64] {
+    static LUT: OnceLock<Vec<f64>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let scale = 3f64.sqrt() * CELL / SHORT_RANGE_LENGTH;
+        (0..4096)
+            .map(|d2| {
+                let z = scale * (d2 as f64).sqrt();
+                (1.0 + z) * (-z).exp()
+            })
+            .collect()
+    })
+}
+
+/// Separable Gaussian blur (sd `sigma` cells, truncated at 3 sd) evaluated on the `observed`
+/// cells only (every other cell is never read after `nearest_free`).
+fn blur_observed(grid: &mut [[f64; 3]], observed: &[bool], nx: usize, ny: usize, sigma: f64) {
     let radius = (3.0 * sigma).ceil() as isize;
     let weights: Vec<f64> = (-radius..=radius)
         .map(|k| (-0.5 * (k as f64 / sigma).powi(2)).exp())
         .collect();
-    let mut out = vec![[0.0; 3]; grid.len()];
-    for pass in 0..2 {
-        let (outer, inner) = if pass == 0 { (ny, nx) } else { (nx, ny) };
-        let at = |o: usize, i: usize| if pass == 0 { o * nx + i } else { i * nx + o };
-        for o in 0..outer {
-            for i in 0..inner {
-                let mut acc = [0.0; 3];
-                for (w, k) in weights.iter().zip(-radius..=radius) {
-                    let src = i as isize + k;
-                    if src < 0 || src >= inner as isize {
-                        continue;
-                    }
-                    let v = grid[at(o, src as usize)];
-                    for c in 0..3 {
-                        acc[c] += w * v[c];
-                    }
-                }
-                out[at(o, i)] = acc;
-            }
-        }
-        grid.copy_from_slice(&out);
-    }
-}
-
-/// The nearest `seed` cell of every cell (two raster passes propagating the neighbours' nearest
-/// seeds, compared by Euclidean distance: exact up to rare raster ties); `None` without seeds.
-fn nearest_seed(seed: &[bool], nx: usize, ny: usize) -> Vec<Option<usize>> {
-    let mut nearest: Vec<Option<usize>> = (0..seed.len()).map(|k| seed[k].then_some(k)).collect();
-    let distance2 = |k: usize, s: usize| {
-        let (di, dj) = (
-            (k % nx) as f64 - (s % nx) as f64,
-            (k / nx) as f64 - (s / nx) as f64,
-        );
-        di * di + dj * dj
-    };
-    let visit = |k: usize, neighbours: &[Option<usize>], nearest: &mut Vec<Option<usize>>| {
-        for n in neighbours.iter().flatten() {
-            if let Some(s) = nearest[*n] {
-                if nearest[k].is_none_or(|t| distance2(k, s) < distance2(k, t)) {
-                    nearest[k] = Some(s);
-                }
-            }
-        }
-    };
+    // Only rows that are observed or within `radius` of an observed row need the horizontal pass.
+    let mut row_has_obs = vec![false; ny];
+    let mut row_needed = vec![false; ny];
+    let mut obs_cells: Vec<(usize, usize)> = Vec::new();
     for j in 0..ny {
-        for i in 0..nx {
-            let k = j * nx + i;
-            let up = j.checked_sub(1).map(|u| u * nx + i);
-            let neighbours = [
-                i.checked_sub(1).map(|l| j * nx + l),
-                up,
-                up.and_then(|u| (i > 0).then(|| u - 1)),
-                up.and_then(|u| (i + 1 < nx).then_some(u + 1)),
-            ];
-            visit(k, &neighbours, &mut nearest);
+        let obs_row = &observed[j * nx..(j + 1) * nx];
+        let mut any = false;
+        for (i, &o) in obs_row.iter().enumerate() {
+            if o {
+                obs_cells.push((i, j));
+                any = true;
+            }
         }
-        for i in (0..nx).rev() {
-            let k = j * nx + i;
-            visit(k, &[(i + 1 < nx).then_some(k + 1)], &mut nearest);
-        }
-    }
-    for j in (0..ny).rev() {
-        for i in (0..nx).rev() {
-            let k = j * nx + i;
-            let down = (j + 1 < ny).then(|| (j + 1) * nx + i);
-            let neighbours = [
-                (i + 1 < nx).then_some(k + 1),
-                down,
-                down.and_then(|d| (i + 1 < nx).then_some(d + 1)),
-                down.and_then(|d| (i > 0).then(|| d - 1)),
-            ];
-            visit(k, &neighbours, &mut nearest);
-        }
-        for i in 0..nx {
-            let k = j * nx + i;
-            visit(k, &[i.checked_sub(1).map(|l| j * nx + l)], &mut nearest);
+        if any {
+            row_has_obs[j] = true;
+            let lo = (j as isize - radius).max(0) as usize;
+            let hi = (j as isize + radius).min(ny as isize - 1) as usize;
+            row_needed[lo..=hi].fill(true);
         }
     }
-    nearest
+    let mut horiz = vec![[0.0; 3]; grid.len()];
+    for j in 0..ny {
+        if !row_needed[j] || !row_has_obs[j] {
+            continue;
+        }
+        let src_row = &grid[j * nx..(j + 1) * nx];
+        let dst_row = &mut horiz[j * nx..(j + 1) * nx];
+        for i in 0..nx {
+            let v = src_row[i];
+            if v[0] == 0.0 {
+                continue;
+            }
+            let lo = (i as isize - radius).max(0) as usize;
+            let hi = (i as isize + radius).min(nx as isize - 1) as usize;
+            let w_off = (lo as isize - (i as isize - radius)) as usize;
+            for (idx, dst_i) in (lo..=hi).enumerate() {
+                let w = weights[w_off + idx];
+                dst_row[dst_i][0] += w * v[0];
+                dst_row[dst_i][1] += w * v[1];
+                dst_row[dst_i][2] += w * v[2];
+            }
+        }
+    }
+    for (i, j) in obs_cells {
+        let mut acc = [0.0; 3];
+        let lo = (j as isize - radius).max(0) as usize;
+        let hi = (j as isize + radius).min(ny as isize - 1) as usize;
+        let w_off = (lo as isize - (j as isize - radius)) as usize;
+        for (idx, src_j) in (lo..=hi).enumerate() {
+            let w = weights[w_off + idx];
+            let v = horiz[src_j * nx + i];
+            acc[0] += w * v[0];
+            acc[1] += w * v[1];
+            acc[2] += w * v[2];
+        }
+        grid[j * nx + i] = acc;
+    }
 }
 
 #[cfg(test)]

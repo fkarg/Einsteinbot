@@ -10,7 +10,9 @@
 //! nearest observed tick, extended path by path like `noise::TickMask`.
 use super::Shot;
 use super::fog::FogModel;
+#[cfg(test)]
 use super::noise::nearest_free;
+use super::noise::nearest_free_rect_xy;
 use crate::protocol::Planet;
 use crate::simulation::{ShotObservation, WorldParameters};
 
@@ -31,10 +33,17 @@ pub(super) struct Coverage {
     occupied: Vec<bool>,
     /// Paths stamped (the first ones of the slice given to `cover`).
     paths: usize,
-    /// Per node, the distance to the nearest occupied node (`None`: stale after a `cover`).
-    distance: Option<Vec<f64>>,
-    /// Indices of the nodes that are candidate centres (inside the battlefield by `MIN_RADIUS`).
-    centres: Vec<usize>,
+    /// Per candidate centre, the distance to the nearest occupied node (`None`: stale after a
+    /// `cover`).
+    centre_distance: Option<Vec<f64>>,
+    /// Raster `(i, j)` coordinates of each candidate centre.
+    centre_ij: Vec<(u16, u16)>,
+    /// World positions of each candidate centre.
+    centre_pos: Vec<[f64; 2]>,
+    /// Bounding rectangle `[i0, i1) x [j0, j1)` of candidate centres.
+    centre_rect: [usize; 4],
+    /// Columns in the candidate-centre rectangle.
+    columns: usize,
 }
 
 impl Coverage {
@@ -44,24 +53,40 @@ impl Coverage {
             count(world.battlefield_width),
             count(world.battlefield_height),
         );
-        let mut centres = Vec::new();
+        let mut centre_ij = Vec::new();
+        let mut centre_pos = Vec::new();
+        let (mut i0, mut i1, mut j0, mut j1) = (nx, 0, ny, 0);
         for j in 0..ny {
             for i in 0..nx {
-                let [x, y] = node(i, j);
-                if (MIN_RADIUS..=world.battlefield_width - MIN_RADIUS).contains(&x)
-                    && (MIN_RADIUS..=world.battlefield_height - MIN_RADIUS).contains(&y)
+                let pos = node(i, j);
+                if (MIN_RADIUS..=world.battlefield_width - MIN_RADIUS).contains(&pos[0])
+                    && (MIN_RADIUS..=world.battlefield_height - MIN_RADIUS).contains(&pos[1])
                 {
-                    centres.push(j * nx + i);
+                    centre_ij.push((i as u16, j as u16));
+                    centre_pos.push(pos);
+                    i0 = i0.min(i);
+                    i1 = i1.max(i + 1);
+                    j0 = j0.min(j);
+                    j1 = j1.max(j + 1);
                 }
             }
         }
+        let columns = i1.saturating_sub(i0);
+        let centre_rect = if centre_ij.is_empty() {
+            [0, 0, 0, 0]
+        } else {
+            [i0, i1, j0, j1]
+        };
         Self {
             nx,
             ny,
             occupied: vec![false; nx * ny],
             paths: 0,
-            distance: None,
-            centres,
+            centre_distance: None,
+            centre_ij,
+            centre_pos,
+            centre_rect,
+            columns,
         }
     }
 
@@ -79,8 +104,11 @@ impl Coverage {
                 let i = ((t[0] + PAD) / SPACING).round();
                 let j = ((t[1] + PAD) / SPACING).round();
                 if (0.0..self.nx as f64).contains(&i) && (0.0..self.ny as f64).contains(&j) {
-                    self.occupied[j as usize * self.nx + i as usize] = true;
-                    self.distance = None;
+                    let k = j as usize * self.nx + i as usize;
+                    if !self.occupied[k] {
+                        self.occupied[k] = true;
+                        self.centre_distance = None;
+                    }
                 }
             }
         }
@@ -119,44 +147,53 @@ impl Coverage {
             let k = j as usize * self.nx + i as usize;
             if !self.occupied[k] {
                 self.occupied[k] = true;
-                self.distance = None;
+                self.centre_distance = None;
             }
         }
     }
 
+    /// Borrowed candidate-centre positions and distances to the nearest observed tick, with the
+    /// rectangle's columns (row-major).
+    pub fn centre_grid(&mut self) -> (&[[f64; 2]], &[f64], usize) {
+        self.ensure_centre_distances();
+        (
+            &self.centre_pos,
+            self.centre_distance.as_deref().expect("computed"),
+            self.columns,
+        )
+    }
+
     /// Every candidate centre (row-major over a rectangle of the raster) with its distance to the
     /// nearest observed tick, and the rectangle's columns.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn centre_distances(&mut self) -> (Vec<([f64; 2], f64)>, usize) {
-        let nx = self.nx;
-        let centres = std::mem::take(&mut self.centres);
-        let distance = self.distances();
-        let out: Vec<_> = centres
-            .iter()
-            .map(|&k| (node(k % nx, k / nx), distance[k]))
-            .collect();
-        let first_row = centres.first().map_or(0, |k| k / nx);
-        let columns = centres.iter().take_while(|k| *k / nx == first_row).count();
-        self.centres = centres;
+        let (pos, dists, columns) = self.centre_grid();
+        let out = pos.iter().copied().zip(dists.iter().copied()).collect();
         (out, columns)
     }
 
-    fn distances(&mut self) -> &[f64] {
-        let (nx, ny) = (self.nx, self.ny);
-        let occupied = &self.occupied;
-        self.distance.get_or_insert_with(|| {
-            nearest_free(occupied, nx, ny)
-                .iter()
-                .enumerate()
-                .map(|(k, &n)| {
-                    if n == u32::MAX {
-                        f64::INFINITY
-                    } else {
-                        let (a, b) = (node(k % nx, k / nx), node(n as usize % nx, n as usize / nx));
-                        (a[0] - b[0]).hypot(a[1] - b[1])
-                    }
-                })
-                .collect()
-        })
+    fn ensure_centre_distances(&mut self) {
+        if self.centre_distance.is_some() {
+            return;
+        }
+        let [i0, i1, j0, j1] = self.centre_rect;
+        let nearest = nearest_free_rect_xy(&self.occupied, self.nx, self.ny, i0, i1, j0, j1);
+        debug_assert_eq!(nearest.len(), self.centre_ij.len());
+        let dists = self
+            .centre_ij
+            .iter()
+            .zip(&nearest)
+            .map(|(&(ci, cj), &(ni, nj))| {
+                if ni == u16::MAX {
+                    f64::INFINITY
+                } else {
+                    let di = ci as f64 - ni as f64;
+                    let dj = cj as f64 - nj as f64;
+                    (di * di + dj * dj).sqrt() * SPACING
+                }
+            })
+            .collect();
+        self.centre_distance = Some(dists);
     }
 
     /// Distance from `p` to the nearest observed tick (raster resolution).
@@ -165,28 +202,44 @@ impl Coverage {
         let (nx, ny) = (self.nx, self.ny);
         let i = ((p[0] + PAD) / SPACING).round().clamp(0.0, (nx - 1) as f64) as usize;
         let j = ((p[1] + PAD) / SPACING).round().clamp(0.0, (ny - 1) as f64) as usize;
-        self.distances()[j * nx + i]
+        let nearest = nearest_free(&self.occupied, nx, ny);
+        let n = nearest[j * nx + i];
+        if n == u32::MAX {
+            f64::INFINITY
+        } else {
+            let n = n as usize;
+            let nj = n / nx;
+            let ni = n - nj * nx;
+            let di = i as f64 - ni as f64;
+            let dj = j as f64 - nj as f64;
+            (di * di + dj * dj).sqrt() * SPACING
+        }
     }
 
     /// Fraction of the candidate centres that are farther than `reach` from every observed tick
     /// and do not overlap a planet of `planets`.
     pub fn hidden_fraction(&mut self, planets: &[Planet], reach: f64) -> f64 {
-        let nx = self.nx;
-        let centres = std::mem::take(&mut self.centres);
-        let distance = self.distances();
-        let hidden = centres
+        let disks: Vec<(f64, f64, f64)> = planets
             .iter()
-            .filter(|&&k| {
-                let [x, y] = node(k % nx, k / nx);
-                distance[k] > reach
-                    && planets
-                        .iter()
-                        .all(|p| (p.x - x).hypot(p.y - y) > p.radius + MIN_RADIUS)
+            .map(|p| {
+                let r = p.radius + MIN_RADIUS;
+                (p.x, p.y, r * r)
+            })
+            .collect();
+        let (pos, dists, _) = self.centre_grid();
+        let hidden = pos
+            .iter()
+            .zip(dists)
+            .filter(|&(&[x, y], &d)| {
+                d > reach
+                    && disks.iter().all(|&(px, py, r2)| {
+                        let dx = px - x;
+                        let dy = py - y;
+                        dx * dx + dy * dy > r2
+                    })
             })
             .count();
-        let fraction = hidden as f64 / centres.len() as f64;
-        self.centres = centres;
-        fraction
+        hidden as f64 / pos.len() as f64
     }
 }
 

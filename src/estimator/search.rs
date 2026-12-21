@@ -20,15 +20,16 @@ mod rays;
 use super::Shot;
 use super::contacts::Contact;
 use super::fit::{
-    Budget, CONTACT_MATCH, Evidence, Fit, any_overlap, overlapping, planet_at, theta_of,
+    Budget, CONTACT_MATCH, Evidence, Fit, Refinement, any_overlap, overlapping, planet_at, theta_of,
 };
-use super::noise::{Noise, apply};
+use super::noise::{Admissible, Noise, apply};
 use super::rows::RowIndex;
 use super::tuning::{ExtraRemoval, SearchTuning};
 use super::work::{Part, PartCeilings, Stats, par_map};
 use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Windows less significant than this (whitened magnitude; about 1.25 on average for a correct
@@ -208,7 +209,12 @@ fn contact_seed(shot: &Shot, theta: &[[f64; 3]], slice: &Slice) -> Option<[f64; 
     let rows = path.row_count();
     let tail: Vec<_> = (rows.saturating_sub(4)..rows).collect();
     let mut terminal = [Shot {
-        obs: shot.obs.clone(),
+        obs: crate::simulation::ShotObservation {
+            player_id: shot.obs.player_id,
+            angle_degrees: shot.obs.angle_degrees,
+            velocity: shot.obs.velocity,
+            points: Vec::new(),
+        },
         contact: None,
         path: path.thinned(&tail),
     }];
@@ -331,7 +337,7 @@ fn births(
 /// Joint refits of `parent` without each of its weakest planets, best evidence first.
 fn deaths(joint: &Fit, parent: &Mode, run: &Run) -> Vec<Mode> {
     let theta: Vec<[f64; 3]> = parent.planets.iter().map(theta_of).collect();
-    let Some(full) = joint.chi2(&theta) else {
+    let Some(deltas) = joint.leave_one_out_chi2_deltas(&theta) else {
         return Vec::new();
     };
     let without = |i: usize| {
@@ -339,8 +345,10 @@ fn deaths(joint: &Fit, parent: &Mode, run: &Run) -> Vec<Mode> {
         rest.remove(i);
         rest
     };
-    let mut weakest: Vec<(usize, f64)> = (0..theta.len())
-        .filter_map(|i| Some((i, joint.chi2(&without(i))? - full)))
+    let mut weakest: Vec<(usize, f64)> = deltas
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, delta)| Some((i, delta?)))
         .collect();
     weakest.sort_by(|a, b| a.1.total_cmp(&b.1));
     weakest.truncate(DEATH_TRIALS);
@@ -444,6 +452,43 @@ struct Candidate {
     chi2: Option<f64>,
 }
 
+struct NoiseKey {
+    admissible: Arc<Admissible>,
+    model_bits: [u64; 3],
+    rho0_bits: u64,
+}
+
+impl NoiseKey {
+    fn of(noise: &Noise) -> Self {
+        Self {
+            admissible: Arc::clone(&noise.admissible),
+            model_bits: [noise.model.scale, noise.model.length, noise.model.white]
+                .map(f64::to_bits),
+            rho0_bits: noise.rho0.to_bits(),
+        }
+    }
+
+    fn matches(&self, noise: &Noise) -> bool {
+        Arc::ptr_eq(&self.admissible, &noise.admissible)
+            && self.rho0_bits == noise.rho0.to_bits()
+            && self.model_bits
+                == [noise.model.scale, noise.model.length, noise.model.white].map(f64::to_bits)
+    }
+}
+
+struct ThinCache {
+    paths: usize,
+    row_cap: usize,
+    noise: NoiseKey,
+    shots: Arc<Vec<Shot>>,
+}
+
+struct PartialRefinement {
+    refinement: Refinement,
+    paths: usize,
+    noise: NoiseKey,
+}
+
 struct Partial {
     /// The map plus the candidate planet (last), or the map minus a weak planet (deaths), refit
     /// jointly.
@@ -451,6 +496,8 @@ struct Partial {
     source: Source,
     done: bool,
     rounds: usize,
+    /// Persistent LM state across slice boundaries and pre-emptions.
+    refinement: Option<PartialRefinement>,
 }
 
 fn birth_features(candidate: &Candidate, theta: &[[f64; 3]], best: f64, rank: usize) -> [f64; 5] {
@@ -558,6 +605,8 @@ pub(super) struct Search {
     /// Every path so far (full rows, floor noise).
     paths: Vec<Shot>,
     rows: RowIndex,
+    /// Cached thinned+whitened shots reused across slices when paths and noise are unchanged.
+    thin_cache: Option<ThinCache>,
     /// All surface likelihood terms in arrival order, independent of which rows are selected.
     contacts: Vec<Contact>,
     /// The latest unmatched contact awaiting a turn in an ordinary seeding round.
@@ -603,10 +652,30 @@ impl Search {
         (!self.partials.is_empty()).then(|| self.partials.iter().filter(|p| p.done).count())
     }
 
-    /// The selected paths' thinned rows under `noise`.
-    fn thin(&self, noise: &Noise, row_cap: usize) -> Vec<Shot> {
+    /// The selected paths' thinned rows under `noise` (cached across unchanged slices).
+    fn thin(&mut self, noise: &Noise, row_cap: usize) -> Arc<Vec<Shot>> {
+        let paths = self.paths.len();
+        if let Some(cache) = &mut self.thin_cache
+            && cache.paths == paths
+            && cache.row_cap == row_cap
+        {
+            if cache.noise.matches(noise) {
+                return Arc::clone(&cache.shots);
+            }
+            let shots = Arc::make_mut(&mut cache.shots);
+            apply(shots, noise);
+            cache.noise = NoiseKey::of(noise);
+            return Arc::clone(&cache.shots);
+        }
         let mut shots = self.rows.compact(&self.paths, row_cap);
         apply(&mut shots, noise);
+        let shots = Arc::new(shots);
+        self.thin_cache = Some(ThinCache {
+            paths,
+            row_cap,
+            noise: NoiseKey::of(noise),
+            shots: Arc::clone(&shots),
+        });
         shots
     }
 
@@ -691,7 +760,7 @@ impl Search {
 
     /// Test a contradicted planet on the same thinned rows, noise and contacts.
     /// Give the parent the same chance to move before dropping a planet.
-    pub(super) fn try_removal(&self, index: usize, slice: &Slice) -> Option<Vec<[f64; 3]>> {
+    pub(super) fn try_removal(&mut self, index: usize, slice: &Slice) -> Option<Vec<[f64; 3]>> {
         let shots = self.thin(slice.noise, slice.tuning.row_cap);
         let joint = Fit::new(
             &shots,
@@ -782,13 +851,12 @@ impl Search {
                 .with_stats(stats);
             let mut left = slice.evaluations - (stats.evaluations() - first);
             if self.deaths_due && self.partials.is_empty() {
-                let chi2 = joint.chi2(&self.theta);
-                let mut weakest: Vec<(usize, f64)> = (0..self.theta.len())
-                    .filter_map(|i| {
-                        let mut rest = self.theta.clone();
-                        rest.remove(i);
-                        Some((i, joint.chi2(&rest)? - chi2?))
-                    })
+                let mut weakest: Vec<(usize, f64)> = joint
+                    .leave_one_out_chi2_deltas(&self.theta)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(i, delta)| Some((i, delta?)))
                     .collect();
                 weakest.sort_by(|a, b| a.1.total_cmp(&b.1));
                 self.partials = weakest
@@ -802,6 +870,7 @@ impl Search {
                             source: Source::Ordinary,
                             done: false,
                             rounds: 0,
+                            refinement: None,
                         }
                     })
                     .collect();
@@ -999,6 +1068,7 @@ impl Search {
                             source: c.source,
                             done: false,
                             rounds: 0,
+                            refinement: None,
                         }
                     })
                     .collect();
@@ -1114,36 +1184,61 @@ impl Search {
                     Part::BirthJoint
                 };
                 let each = (left / todo.len() as u64).max(30);
-                let budget = Budget {
-                    evaluations: each,
-                    deadline: Some(slice.deadline),
-                    threads: (slice.threads / todo.len()).max(1),
-                };
+                let paths_len = self.paths.len();
+                let threads_each = (slice.threads / todo.len()).max(1);
+                let work: Vec<(usize, Vec<[f64; 3]>, Mutex<Option<PartialRefinement>>)> = todo
+                    .iter()
+                    .map(|&i| {
+                        let p = &mut self.partials[i];
+                        (i, p.theta.clone(), Mutex::new(p.refinement.take()))
+                    })
+                    .collect();
                 let fits = stats.time(part, || {
-                    par_map(&todo, slice.threads, |&i| {
+                    par_map(&work, slice.threads, |(i, theta, state)| {
                         let counter = Stats::default();
-                        let out = Fit::new(&shots, world, cancelled, false, vec![])
+                        let fit = Fit::new(&shots, world, cancelled, false, vec![])
                             .with_contacts(&self.contacts)
                             .with_cut(slice.deadline, slice.preempt)
-                            .with_stats(&counter)
-                            .refine_once(&self.partials[i].theta, &budget);
-                        (out, counter)
+                            .with_stats(&counter);
+                        let mut pr = match state.lock().unwrap().take() {
+                            Some(mut existing) => {
+                                if existing.paths != paths_len
+                                    || !existing.noise.matches(slice.noise)
+                                {
+                                    let order: Vec<usize> = (0..theta.len()).collect();
+                                    existing.refinement.rows_changed(&fit, theta, &order);
+                                    existing.refinement.used = 0;
+                                    existing.paths = paths_len;
+                                    existing.noise = NoiseKey::of(slice.noise);
+                                }
+                                existing
+                            }
+                            None => PartialRefinement {
+                                refinement: Refinement::new(&fit, theta),
+                                paths: paths_len,
+                                noise: NoiseKey::of(slice.noise),
+                            },
+                        };
+                        let budget = Budget {
+                            evaluations: pr.refinement.used.saturating_add(each),
+                            deadline: Some(slice.deadline),
+                            threads: threads_each,
+                        };
+                        fit.advance_slice(&mut pr.refinement, &budget);
+                        let next_theta = pr.refinement.theta(&fit, theta);
+                        let finished = pr.refinement.finished();
+                        (*i, next_theta, pr, finished, counter)
                     })
                 });
                 // A pre-empted round is not counted: at 9 paths per second every arrival would
                 // otherwise use up one of `MAX_ROUNDS` and settle refits far from converged.
                 let preempted = slice.preempt.load(Ordering::Relaxed);
-                for (&i, (out, counter)) in todo.iter().zip(fits) {
+                for (i, next_theta, pr, finished, counter) in fits {
                     let p = &mut self.partials[i];
                     p.rounds += usize::from(!preempted);
-                    // A refit cut by the slice deadline or a pre-emption has not settled: it
-                    // resumes in the next slice. One that converged before the cut has.
-                    let cut = out.as_ref().map_or(slice.cut(), |fit| fit.cut);
-                    if let Some(fit) = out {
-                        p.theta = fit.theta;
-                    }
-                    p.done = (counter.evaluations() < each && !cut)
-                        || p.rounds >= slice.tuning.max_rounds;
+                    p.theta = next_theta;
+                    p.done = finished || (!preempted && p.rounds >= slice.tuning.max_rounds);
+                    p.refinement = Some(pr);
                     stats.absorb(&counter);
                 }
                 continue;
@@ -1532,12 +1627,14 @@ mod tests {
                 source: Source::Ordinary,
                 done: true,
                 rounds: 1,
+                refinement: None,
             },
             Partial {
                 theta: vec![parent, [500.0, 500.0, 30.0]],
                 source: Source::Ordinary,
                 done: false,
                 rounds: 0,
+                refinement: None,
             },
         ];
         assert_eq!(search.step(&slice), SearchStep::YieldedBirth);
@@ -1615,12 +1712,14 @@ mod tests {
                 source: Source::Ordinary,
                 done: true,
                 rounds: 1,
+                refinement: None,
             },
             Partial {
                 theta: vec![parent, [500., 500., 30.]],
                 source: Source::Ordinary,
                 done: true,
                 rounds: 1,
+                refinement: None,
             },
         ];
         search.first_only = true;
@@ -1653,12 +1752,14 @@ mod tests {
                     source: Source::Ordinary,
                     done: true,
                     rounds: 1,
+                    refinement: None,
                 },
                 Partial {
                     theta: vec![[1800.0, 1000.0, 30.0]],
                     source: Source::Ordinary,
                     done: paths > 12,
                     rounds: 0,
+                    refinement: None,
                 },
             ];
             assert_eq!(search.step(&slice), expected);
