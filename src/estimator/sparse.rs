@@ -240,6 +240,7 @@ fn admissible_discovery(rows: &[Row], q: &[Planet]) -> bool {
         })
 }
 
+#[cfg(test)]
 fn admissible_full(clearance: &[ShotTicks], q: &[Planet], margin: f64) -> bool {
     no_overlap_exact(q) && q.iter().all(|s| planet_clears_ticks(clearance, s, margin))
 }
@@ -832,20 +833,20 @@ fn eval_cost_without_planet(soa: &RowsSoA, cur_error: &[f64], s: &Planet) -> f64
     cost
 }
 
-fn prune_post(
+/// Drop only planets deeply contradicted by surviving observed ticks (`margin = 10.0`),
+/// avoiding deleting slightly displaced real planets near grazing shots or quiet remote planets.
+fn prune_contradicted(
     soa: &RowsSoA,
     clearance: &[ShotTicks],
     mut p: Vec<Planet>,
     mut cur_error: DVector<f64>,
-    mut cur_cost: f64,
     steps: usize,
 ) -> Vec<Planet> {
-    // Pass 1: drop any planet violating full-tick clearance (strict 5.0 margin) and re-adjust.
     loop {
         let bad: Vec<usize> = p
             .iter()
             .enumerate()
-            .filter(|(_, s)| !planet_clears_ticks(clearance, s, 5.0))
+            .filter(|(_, s)| !planet_clears_ticks(clearance, s, 10.0))
             .map(|(i, _)| i)
             .collect();
         if bad.is_empty() {
@@ -863,61 +864,13 @@ fn prune_post(
         if p.is_empty() {
             return p;
         }
-        let (q, next_err, next_cost) = adjust_soa(soa, p.clone(), steps);
+        let (q, next_err, _) = adjust_soa(soa, p.clone(), steps);
         if no_overlap_exact(&q) {
             p = q;
             cur_error = next_err;
-            cur_cost = next_cost;
         } else {
-            cur_cost = eval_error_soa(soa, &p, cur_error.as_mut_slice());
+            let _ = eval_error_soa(soa, &p, cur_error.as_mut_slice());
         }
-    }
-
-    // Pass 2: leave-one-out cost prune (< 2% cost increase -> drop and re-adjust).
-    loop {
-        if p.is_empty() {
-            break;
-        }
-        let mut best: Option<(usize, f64)> = None;
-        for (i, s) in p.iter().enumerate() {
-            let c = eval_cost_without_planet(soa, cur_error.as_slice(), s);
-            if best.is_none_or(|(_, bc)| c < bc) {
-                best = Some((i, c));
-            }
-        }
-        let Some((idx, raw_cost)) = best else {
-            break;
-        };
-        if raw_cost < cur_cost * 1.02 {
-            let mut trial = p.clone();
-            trial.remove(idx);
-            if trial.is_empty() {
-                p = trial;
-                break;
-            }
-            let (q, next_err, next_cost) = adjust_soa(soa, trial.clone(), steps);
-            if admissible_full(clearance, &q, 5.0) {
-                p = q;
-                cur_error = next_err;
-                cur_cost = next_cost;
-            } else {
-                p = trial;
-                cur_cost = eval_error_soa(soa, &p, cur_error.as_mut_slice());
-            }
-            continue;
-        }
-        if p.len() > 1 {
-            let mut trial = p.clone();
-            trial.remove(idx);
-            let (q, next_err, next_cost) = adjust_soa(soa, trial, steps);
-            if next_cost < cur_cost * 1.02 && admissible_full(clearance, &q, 5.0) {
-                p = q;
-                cur_error = next_err;
-                cur_cost = next_cost;
-                continue;
-            }
-        }
-        break;
     }
     p
 }
@@ -941,7 +894,11 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
         Mode::ReducedUnprojected => (false, 160, 12),
         Mode::SingleStep => (true, 300, 1),
     };
-    let rows = rows_stratified(shots, cap);
+    let rows = if shots.len() <= 64 {
+        rows_stratified(shots, cap)
+    } else {
+        rows_uniform(shots, cap)
+    };
     let mut p = Vec::new();
     if rows.is_empty() {
         return p;
@@ -977,20 +934,15 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
     }
 
     if matches!(mode, Mode::Refined) {
-        // Refine on denser uniform rows BEFORE post-discovery full-tick clearance pruning so
-        // slightly displaced planets can recenter onto their true disks instead of being dropped.
         let dense = rows_uniform(shots, 1200);
         let dense_soa = RowsSoA::from_rows(&dense);
-        let (refined, ref_err, ref_cost) = adjust_soa(&dense_soa, p.clone(), 24);
-        if no_overlap_exact(&refined) {
-            let pruned = prune_post(&dense_soa, &clearance, refined, ref_err, ref_cost, 16);
-            if !pruned.is_empty() && admissible_full(&clearance, &pruned, 5.0) {
-                return pruned;
-            }
+        let (refined, ref_err, _) = adjust_soa(&dense_soa, p.clone(), 24);
+        if admissible_discovery(&dense, &refined) {
+            return prune_contradicted(&dense_soa, &clearance, refined, ref_err, 16);
         }
     }
 
-    prune_post(&soa, &clearance, p, cur_error, cur_cost, steps)
+    prune_contradicted(&soa, &clearance, p, cur_error, steps)
 }
 
 #[cfg(test)]
