@@ -25,10 +25,10 @@ and how we check the difference. For the broader story, start with
 | Pick a problem | Inside the implementation |
 | --- | --- |
 | [Fire on the right step](#fire-on-the-right-step) | Clock drift, early commands, socket wakeups and shorter angles |
-| [Search before we can shoot](#search-before-we-can-shoot) | Partial results, cache lifetimes, two ways to correct an angle |
-| [Make a flight cheaper](#make-a-flight-cheaper) | Approximate physics, shared distances and a CPU race |
-| [Keep up with incoming shots](#keep-up-with-incoming-shots) | Interruptible fits, spatial indexes and a shortcut involving parabolas |
-| [Fit more map with less arithmetic](#fit-more-map-with-less-arithmetic) | Three-point integration, a sparse search, eight sums and a rounding trap |
+| [Search before we can shoot](#search-before-we-can-shoot) | Quadratic Taylor cells, flat tile grids, single-pass forecasts and trajectory reuse |
+| [Make a flight cheaper](#make-a-flight-cheaper) | Three-stage RKN4, four-wide bit-exact gravity and a one-cell register cursor |
+| [Keep up with incoming shots](#keep-up-with-incoming-shots) | Interruptible fits, matrix-free smoothing, cached distance transforms and precomputed fog |
+| [Fit more map with less arithmetic](#fit-more-map-with-less-arithmetic) | Fused Jacobians, two-state filters, cheap death screening and a de-subsidized sparse bridge |
 
 The measurements below come from different builds and workloads. Each
 answers a local question. Adding the savings together would count some
@@ -118,6 +118,45 @@ from 35.1 to 45.1 kills/min in eight paired six-player games at energy
 rate 8. At rate 4 the smaller sample gain was [less conclusive](benchmarks.md#live-targeting).
 That tests the feature as a whole, including the cost of the worker.
 
+**Replace four corners with one Taylor patch.** The background wave traces
+thousands of approximate rays on a 30-unit grid. Previously each tile stored
+gravity at its four corners and blended them linearly, which forced the ray
+tracer to evaluate any moderately nearby planet directly at every step.
+
+A smooth inverse-square field curves gently across a 30-unit box once a planet
+is at least 90 units away. The [quadtree](../src/wave/quadtree.rs) now stores
+one **72-byte quadratic Taylor expansion** (value, Jacobian and symmetric
+Hessian — nine `f64` numbers) at each cell centre, folding both far multipole
+clusters and smooth individual planets (`d >= 90`) into those nine numbers and
+lowering the direct-planet guard to 2.0. That cut near-field direct planet
+evaluations **13.5×** while being *more* accurate than bilinear interpolation:
+on 40 decisions from capture 186, cached routes actually **rose** from 1,756
+to 1,771 while wave build time fell 1.64× (33.6 to 20.5 ms).
+
+**Drop `hypot` and hash maps from the wave.** Two small structural leaks
+accounted for much of the remaining wave overhead:
+
+- *Spawn filtering* ([`spawn.rs`](../src/wave/spawn.rs)) checked distances to
+  every planet across a 160×120 grid with `libm::hypot`. Comparing squared
+  distances first and unrolling two `sqrt`s at a time cut setup **2.52×**
+  (1,084 to 430 µs).
+- *Tile indexing* ([`rays.rs`](../src/wave/rays.rs)) stored ray crossings in a
+  `HashMap` of `usize` pairs. Replacing it with a flat 2D grid of `(u16, u16)`
+  ray/tick indices, a single-scan three-tier shortlist and lazy slope math cut
+  retained wave memory **2.23×** (4,649 to 2,089 KB) and total wave build
+  **1.79×** (414.7 to 231.8 ms across 20 live-density cases, gaining +7 oracle
+  hits).
+
+**Forecast flying shots in one pass.** Before firing, the bot simulates every
+shot already in the air to see whether a target is about to die anyway. Earlier
+code could restart a projectile's simulation up to three times as it stepped
+past elapsed ticks and checked roster collisions. A zero-allocation single-pass
+[`simulate_first_future_hit`](../src/simulation.rs) and per-tick bounding boxes
+on `ProjectilePath` in [`in_flight.rs`](../src/in_flight.rs) check each
+in-flight shot once and cull substeps whose box cannot reach a player. Across
+290 decisions on capture 186, every choice and hit stayed 100% identical while
+worst-case forecast latency dropped **3.51×** (15.1 to 4.3 ms).
+
 **Use a miss as a measuring instrument.** Suppose a real shot passed
 six units above a player. Our map got the bend wrong, yet it
 might still predict how much a small turn changes the crossing.
@@ -140,24 +179,40 @@ This retry is a fallback when the ordinary search and its attempt to
 refine a close approach fail. The rounded shot still has to predict a hit
 near the measured encounter.
 
-A [grazing predicted hit](../src/strategy/fractional.rs) gets a different
-treatment. Here both the miss distance and the response come from the
-simulation. One 0.15° probe estimates a turn towards the centre. If the
-rounded correction fails verification, we can still fire the original.
+**Don't re-fly a hit you already simulated.** A [grazing predicted hit](../src/strategy/fractional.rs)
+gets one 0.15° probe to estimate a turn toward the target's centre; if the
+rounded correction fails verification, we still fire the original. Previously
+both the probe and the check simulated all 180 ticks even for a 25-tick shot.
+`centered_angle` now stops right past the crossing window (`flight_ticks + 2`
+for the nominal pass and `passage + 9` samples for the shifted probe and check).
+
+Likewise, the [hit reranker](../src/strategy/hit_model.rs) used to re-simulate
+each of the top eight hits *twice* — once with the residual correction and once
+with planets alone — and contact diagnostics simulated the winner yet again.
+Keeping the exact trajectories produced during search inside [`strategy.rs`](../src/strategy.rs)
+eliminates those eight redundant corrected flights (and runs the remaining
+planet-only checks in parallel) as well as the extra contact simulation.
 
 ## Make a flight cheaper
 
-**Use two integrators.** A slight error can be harmless when sorting
-thousands of angles and fatal when deciding whether one just clears a
-planet. Ordinary targeting can use a [Runge–Kutta approximation](../src/strategy/screen.rs)
-to put promising routes first. A [server-style simulation](../src/simulation.rs)
-then takes 25 substeps per tick to check hits on the estimated map.
+**Use a three-stage integrator made for gravity.** A slight error can be
+harmless when sorting thousands of angles and fatal when deciding whether one
+just clears a planet. Ordinary targeting uses a fast approximate integrator to
+put promising routes first, then runs the [server-style 25-substep Verlet simulator](../src/simulation.rs)
+to verify hits on the estimated map.
 
-The shortcut needs a nonempty map and normally 96 fitted paths. On 173
-mature decisions the slow end of the search (95th percentile) went from
-[445 to 75 ms](benchmarks.md#candidate-search-and-verification). A bad
-ordering can still hide a better shot. Exact verification only checks
-what we get around to trying.
+Standard 4th-order Runge–Kutta (RK4) evaluates forces **four** times per step
+because general differential equations depend on velocity as well as position.
+Gravity depends **only on position** ($x'' = a(x)$). A **3-stage 4th-order
+Runge–Kutta–Nyström (RKN4)** step in [`screen.rs`](../src/strategy/screen.rs)
+reaches the same 4th-order accuracy with **25% fewer force calls**, reusing the
+cached launch acceleration on tick 0, 4-wide single-division gravity and
+squared-distance target filters. Screening also accounts for recharge
+`wait_ticks` and now turns on after just **16 fitted paths** instead of 96.
+Combined with trajectory reuse, opening decisions (16–95 paths) sped up
+**7.7–8.2×** at median (34.6 to 4.3 ms) and **11.7×** at p95 (75.5 to 6.4 ms)
+with identical oracle hits. A bad ordering can still hide a better shot, because
+exact verification only checks what rises to the top.
 
 **Share a distance.** For each planet, the squared distance to its centre
 tells us whether we hit the disk. We also need that distance to compute
@@ -165,22 +220,38 @@ gravity. Fusing those loops saved a second walk over the planets. Across
 [324 replay decisions](experiment-guide.md#speeding-up-the-inner-loops)
 the choices stayed the same and the 95th percentile fell from 270 to 247 ms.
 
-**Let the CPU choose its loop.** Preparing two planets' contributions
-together gives the processor more independent work. The bot still adds
-them in server order. Some CPUs benefit more than others, so each worker
-runs a [small experiment](../src/simulation/gravity.rs) on real trajectories.
+**Compute four planets at once, sum them one by one.** Floating-point addition
+is not associative: reordering `a + b + c + d` can flip the last bit, and a
+single bit near a planet grazing edge can change whether a verified shot hits.
+For maps with 8 to 64 planets, [`GravitySoa`](../src/map.rs) copies planet
+coordinates, masses and squared radii into four aligned stack arrays (`xs`,
+`ys`, `masses`, `radii_sq`). On each substep the CPU computes four planets'
+distances, collision flags (branchless NEON masks on Apple Silicon / `aarch64`,
+portable 4-wide loop elsewhere) and force vectors in parallel, then adds those
+four forces into `(rx, ry)` strictly in server order `0, 1, 2, 3, …`:
 
-- Below 12 planets use the original loop. Otherwise time both versions
-  on the first eligible flight and every 128th thereafter, alternating
-  which runs first. Return the original result while measuring.
-- Any difference in trajectory ends the trial in favour of the original.
-  The paired loop needs a win of over 3% on at least 12 of 16 comparisons.
-- Keep the decision across maps for the life of the thread. Choose the
-  loop once per flight, outside the substeps.
+```text
+parallel lanes (no reordering risk):   [p0, p1]  and  [p2, p3]  →  dx, dy, d², √d², a0..a3
+strict server-order sum (bit-exact):   (((rx + a0) + a1) + a2) + a3
+```
 
-The [replay comparison](experiment-guide.md#where-faster-computation-helped)
-preserved all 1,251 menus and choices. It included another change to the
-map calculation, so it cannot isolate the CPU savings from this trick.
+Because each individual operation matches IEEE-754 without FMA contraction and
+the accumulation order never changes, every trajectory is **bit-for-bit
+identical** to the scalar server loop across 0–64 planets while running
+**1.49× faster** than scalar (and **1.27× faster** than the earlier paired
+loop) on 24 planets. Maps outside `GravitySoa`'s range still fall back to the
+per-worker [paired calibration loop](../src/simulation/gravity.rs).
+
+**Keep the residual tile in registers.** A projectile moves less than a unit
+per substep, while the residual correction lives on a 15-unit grid. That means
+roughly 20 consecutive substeps stay inside the **same grid cell**.
+[`ResidualCursor`](../src/estimator/residual.rs) caches the current cell's
+indices and four corner vectors in local variables (registers), reloading from
+memory only when the shot crosses a cell boundary. That eliminates ~95% of
+residual-grid memory loads during integration while returning the exact same
+bilinear value. Together with `GravitySoa` and post-search reuse, mature
+targeting p50 dropped **2.31×** (18.87 to 8.18 ms) with **zero choice drift**
+across 1,361 recorded decisions.
 
 ## Keep up with incoming shots
 
@@ -196,15 +267,17 @@ fit can use the saved parameters as a starting guess, provided they
 still fit at least as well as the current map.
 
 When an ordinary search finishes after at least 250 ms, including
-queue time, the bot changes two decisions for the next three seconds.
+queue time, the bot changes its background scheduling for the next three
+seconds. (Route screening already starts at 16 fitted paths normally.)
 
 | Decision | Normally | Under pressure |
 | --- | ---: | ---: |
-| Allow approximate route screening after this many fitted paths | 96 | 16 |
 | Prioritize an overdue full fit after this many paths without one | 8 | 32 |
+| Run optional quiet recovery or sparse-bridge checkpoints | Allowed | Deferred |
 
-The longer interval gives discovery more room but can delay uncertainty
-updates. Idle time still allows an immediate refit. [Scheduling rules](runtime-contracts.md#estimator-and-residual-field)
+The longer interval gives discovery more room and stops optional work from
+competing with aiming, though it can delay uncertainty updates. Idle time
+still allows an immediate refit. [Scheduling rules](runtime-contracts.md#estimator-and-residual-field)
 · [One-core and half-core results](experiment-guide.md#where-faster-computation-helped)
 
 **Keep the strongest bends incrementally.** A corridor full of shots can
@@ -254,9 +327,37 @@ point contributes nothing, so it can be skipped as a source in both
 passes. It still gets answers for every cell.
 
 That last shortcut took the isolated step from 187 to 161 ms on the Mac
-and 228 to 203 ms on Jolly. Every nearest-point index matched. The
-[40-world comparison](https://github.com/fkarg/Einsteinbot/commit/c4692f8ba079b4ba1ace3ab40cc13f2f61f19ffa)
-found no reliable improvement in the estimator overall.
+and 228 to 203 ms on Jolly. Every nearest-point index matched.
+
+Building on that, three exact caching changes removed almost all remaining
+bookkeeping overhead during publication:
+
+- **Smooth backwards without inverting a matrix.** Building the residual
+  correction needs the smoothed unexplained pull at every tick along every
+  observed path. The textbook Rauch–Tung–Striebel (RTS) backward pass solves
+  a 5×5 linear system (`P_pred⁻¹`) at every row — roughly **24,000 Cholesky
+  or SVD solves per publish** on a busy map. The mathematically identical
+  **Bryson–Frazier adjoint smoother** in [`residual.rs`](../src/estimator/residual.rs)
+  propagates a 5-element adjoint vector backward with **zero matrix
+  inversions** (~15 FLOPs/row), reusing the forward Kalman gains and sharing
+  process transitions across `x` and `y`. Combined with active-cell blurring
+  and a `d²` Matérn lookup table, `residual_correction` sped up **3.33×**
+  (419.9 to 125.9 ms on a 160-path replay of capture 186).
+- **Cache the empty-space map and shrink the transform.** The estimator used
+  to rebuild the 60,000-cell admissible-space distance transform from scratch
+  for noise updates, coverage and fog even when neither the path count nor
+  the planet list had changed. [`mod.rs`](../src/estimator/mod.rs) now keeps
+  a 2-slot LRU cache of `Arc<Admissible>`, `Search` caches thinned+whitened
+  shots without cloning raw observations, and [`noise.rs`](../src/estimator/noise.rs)
+  / [`count.rs`](../src/estimator/count.rs) use a transposed `u16` pass-1
+  buffer plus sub-rectangle EDTs for `Coverage` and `Fog`.
+- **Precompute fog mass weights.** Evaluating [`Fog::pull_at`](../src/estimator/fog.rs)
+  used to run `sqrt` and `powi(7)` on every grid cell within 400 units to
+  compute the expected squared mass of a hidden planet. Because over 98.5% of
+  cells lie at distance `d >= 40` (where no hidden disk can cover the query
+  point), precomputing `weighted_m2` once in `Fog::build` made `Fog::build`
+  **2.76×** faster (0.478 to 0.173 ms) and `Fog::pull_at` **2.98×** faster
+  (12.29 to 4.13 µs, bit-exact).
 
 ## Fit more map with less arithmetic
 
@@ -285,12 +386,24 @@ exact bit patterns of those three numbers. Nearby values get separate
 entries. The [penalty for adding a planet](estimator-and-targeting.md#4-model-selection-how-many-planets)
 then weighs improved fit against the extra freedom of a new centre and radius.
 
-**Ask whether an existing planet could do the job.** The sparse solver
-tests possible centres on a grid. A strong match to the unexplained
-pull is less exciting if nudging an existing planet would produce the
-same pattern. Refitting every planet for every grid point would be
-expensive. Instead, estimate what small movements could explain once,
-then reuse that calculation across the grid.
+**Ask whether an existing planet could do the job — in two stages.** The
+sparse solver tests possible centres on a grid. A strong match to the
+unexplained pull is less exciting if nudging an existing planet would produce
+the same pattern. Refitting every planet for every grid point would be
+expensive. Instead, estimate what small movements could explain once, then
+reuse that calculation across the grid.
+
+Previously, [`sparse.rs`](../src/estimator/sparse.rs) swept the entire 30-unit
+grid on every step and solved the projection per candidate. Now it pre-solves
+$Q^\top = L^{-1}J^\top$ **once** per ranking pass, batch-projects surviving
+candidates with a single matrix multiply (DGEMM), and scans a **coarse 60-unit
+grid** first — expanding only the top 16 non-maximum-suppressed peaks into
+3×3 fine 30-unit neighborhoods (cached lazily). Splitting error-only and
+Jacobian evaluations also skips Jacobian assembly on rejected LM steps. That
+cut sparse discovery time by **26%** (53.1 to 39.0 ms), while fixing the
+overlap guard from a hardcoded `36²` to exact `(r_i + r_j - 5)²` and using
+36-unit stratified rows during the opening (`<= 64` paths) boosted early
+recall (`+10.4%` at 16 paths, `+9.2%` at 60 paths).
 
 <details>
 <summary>How the sparse solver avoids a matrix inverse</summary>
@@ -298,40 +411,92 @@ then reuse that calculation across the grid.
 Let each column of $J$ describe the change in predicted bends when we
 nudge one parameter. Let $a$ be a candidate's unit-mass pull pattern.
 The [ranking code](../src/estimator/sparse.rs) factors the damped matrix
-$J^\top J+D=LL^\top$ once per ranking pass. It adjusts the error vector
-once too. For each surviving centre, it needs the following quantity.
+$J^\top J+D=LL^\top$ once per ranking pass and pre-solves $Q^\top = L^{-1}J^\top$
+and the adjusted error vector once too. For each surviving centre, it needs:
 
 ```math
-q = \lVert a\rVert^2 - \lVert L^{-1}J^\top a\rVert^2
+q = \lVert a\rVert^2 - \lVert Q^\top a\rVert^2
 ```
 
-The second term measures overlap with changes the current planets can
-already make. Solve the triangular system $Lu=J^\top a$ for many
-candidates together, then subtract each column's squared length. The
-solver uses this adjusted strength and the match to the adjusted error
-to propose a mass. The most promising starts get a continuous fit,
-so the grid never dictates the final positions. [Full derivation](estimator-and-targeting.md#sparse-discovery)
+The second term measures overlap with changes the current planets can already
+make. Multiplying $Q^\top A$ for a batch of candidate columns via DGEMM and
+subtracting each column's squared length computes every candidate's adjusted
+strength at once. The most promising starts get a continuous fit, so the grid
+never dictates the final positions. [Full derivation](estimator-and-targeting.md#sparse-discovery)
 
 </details>
 
-**Share three filters, then shrink the problem.** A planet has three
-adjustable quantities. For each axis the [ordinary fit](../src/estimator/fit.rs)
-runs their effects through the same noise filter. It advances three
-independent states together, reusing the coefficients. Combined with
-the rectangle check above, this cut single-worker wall time from 14.68
-to 11.96 seconds across [three synthetic worlds](https://github.com/fkarg/Einsteinbot/commit/cb064974b3d75530b7094c13046f1c890a9eca4c).
+**Close the subsidy loophole when bridging sparse into ordinary.** Sometimes
+the ordinary estimator gets stuck in a local basin while the fresh sparse map
+already sees the right layout. At path checkpoints **12, 24, 48 and 96**,
+[`mod.rs`](../src/estimator/mod.rs) and [`search.rs`](../src/estimator/search.rs)
+now let a sparse map propose a whole-map jump: merge in any unmatched ordinary
+planets, polish briefly on thinned rows, and adopt only if Laplace log evidence
+strictly rises by more than 1.
 
-The resulting table of derivatives has one column per parameter, but
-can have thousands of rows. Workers reduce blocks of rows to small
-triangles using [QR factorization](../src/estimator/lm.rs). The final
-solver stacks those triangles and decides which columns to tackle first.
-It can do that because the rotations and reflections used in QR preserve
-lengths. The full table never has to exist in memory at once.
+There was a subtle trap in the naive version: **subsidy**. If sparse found
+three real planets ordinary had missed *plus* two phantom far-field disks, the
+massive evidence gain from the three real planets easily paid the complexity
+bill for the two phantoms, smuggling bogus planets into the ordinary map.
+Stripping any planet whose leave-one-out $\Delta\chi^2$ is below **35** *before*
+the Laplace gate closes the loophole: across 12 worlds at 1 thread (45 ms/path),
+final recall jumped from 22.58 to 23.67 (6/6 synthetic worlds hitting 24/24),
+explored RMSE at 128 paths dropped **28×**, and spurious planets fell **80%**
+(3.75 to 0.75) in deterministic checks.
+
+**Fuse the derivative pass, drop three dead states and fold triangles.** Every
+Levenberg–Marquardt step used to evaluate gravity twice (field and Jacobian),
+run a 5-state Kalman filter on thinned search paths, and reduce full dense
+blocks by QR. Three exact shortcuts cut 60-path single-thread estimator CPU by
+**27–30%** while keeping explored RMSE identical to **11 digits**:
+
+- *Single-pass fused field + Jacobian* ([`window.rs`](../src/estimator/window.rs),
+  [`fit.rs`](../src/estimator/fit.rs)): replace `libm::hypot` and three
+  divisions with one division + `sqrt`, accumulate `(fx, fy, dxx, dxy, dyy)`
+  in one 5-sum loop per planet, and derive $\partial a/\partial r = (3/r)a$
+  once *after* summing the kernel weights. Line-search probes use an
+  allocation-free `residual_norm_squared`.
+- *2-state thinned Kalman* ([`noise.rs`](../src/estimator/noise.rs)): full
+  paths carry three extra Kalman states to track correlated `f32` rounding
+  between neighbouring ticks. Thinned search paths drop cross-row rounding
+  terms, so those three states are **identically zero**. Specializing `Gains`
+  to a 2-state `[f, f']` filter (and sharing process transitions across `x`
+  and `y`) eliminates dead arithmetic.
+- *Triangular-aware QR + tree-fold* ([`lm.rs`](../src/estimator/lm.rs)):
+  workers emit only active interior/overlap/contact rows, fold blocks in place
+  with a 4-column unrolled Householder kernel that skips the already-zero
+  lower triangle, and tree-fold worker triangles together so the final serial
+  pivoted QR only touches an $n \times n$ matrix. On capture 186 (120 paths,
+  45 ms/path, 1 thread), p90 publication lag dropped **78%** (77.9 to 17.2 ms).
 
 Even the humble dot product gets special treatment. One running sum
 makes every addition wait for the previous one. The solver maintains
 eight partial sums and combines them at the end. This changes rounding
 order, a freedom the server-matching gravity loop deliberately avoids.
+
+**Don't try to delete rock-solid planets.** After a birth (or at the cap), the
+ordinary estimator checks whether removing a weak planet improves evidence.
+Profiling showed `Part::Deaths` was burning **38–40% of total estimator CPU**
+running full joint refits to test deleting clearly real planets that explained
+massive trajectory bends.
+
+Two changes cut death overhead dramatically without missing real cleanups:
+
+1. *$O(K)$ exact death screening* ([`fit.rs`](../src/estimator/fit.rs)):
+   because gravity and whitening are linear, subtracting planet $i$'s whitened
+   contribution from the full map residual gives the exact leave-one-out
+   increase $\Delta\chi^2_i = \chi^2(\theta \setminus \{i\}) - \chi^2(\theta)$
+   for all $K$ planets in **$O(K)$** passes instead of $O(K^2)$ — **4.1× to
+   12.0× faster** (50.8 to 4.2 ms on capture 186).
+2. *Prune hopeless death trials* ([`search.rs`](../src/estimator/search.rs)):
+   live search tests only the single weakest planet (`death_trials = 1`) and
+   skips any non-cap death refit whose $\Delta\chi^2 > 200$ (`DEATH_DELTA_CAP`).
+   Four safety exceptions always bypass the cap: planets near minimum radius
+   ($r \le 21$), overlapping planets, planets crossed by a surviving path, and
+   cap removals. In a 685-trial trace, **46 of 46** genuinely accepted deaths
+   passed this filter, while `Part::Deaths` CPU dropped **77.5%** at 1 thread
+   (845.7 to 190.0 ms across 13 worlds), freeing enough time for real births to
+   raise 60-path recall by +17 planets (246 to 263).
 
 **Keep a legal answer outside the optimizer.** The solver converts
 bounded quantities into coordinates it can adjust freely. A radius

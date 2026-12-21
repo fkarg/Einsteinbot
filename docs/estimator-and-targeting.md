@@ -140,10 +140,13 @@ sample. A candidate earns credit when its arrows point along many of
 the remaining errors. It gets less credit for a pattern we could already
 produce by moving the planets on the map.
 
-[`sparse.rs`](../src/estimator/sparse.rs) samples up to 300 evenly spaced
-three-position windows across all available paths. It only needs three
-regular positions on a path. Write $X=X_s$, $B=X_{s+1}-2X+X_{s-1}$.
-The parabola through those three positions gives the following rule.
+[`sparse.rs`](../src/estimator/sparse.rs) samples up to 300 three-position
+windows across all available paths: in the opening (`<= 64` paths), up to half
+of the budget is reserved for the strongest bend in each 36-unit spatial cell
+and the rest is filled uniformly; beyond 64 paths, windows are spaced evenly
+across all paths. It only needs three regular positions on a path. Write
+$X=X_s$, $B=X_{s+1}-2X+X_{s-1}$. The parabola through those three positions
+gives the following rule.
 
 ```math
 p_\pm=X+0.2B\pm\tfrac12\sqrt{0.4}(X_{s+1}-X_{s-1}),
@@ -158,9 +161,11 @@ without the ordinary solver's noise model, contact rows or evidence penalty.
 
 **Which planet to try next?** On up to 160 windows, stack the weighted
 errors into $e$. Let $J$ describe how the predicted pulls change when
-we adjust existing planets. For a trial centre on a 30-unit grid, $a$
-is the weighted pull of a unit mass at the window middles. With mass $m$
-and small changes $u$ to existing planets, minimize
+we adjust existing planets. A two-stage dictionary scans a coarse 60-unit
+grid first, then expands the top 16 non-maximum-suppressed peaks into 3×3
+neighborhoods on the fine 30-unit grid (caching fine atoms lazily). For each
+trial centre, $a$ is the weighted pull of a unit mass at the window middles.
+With mass $m$ and small changes $u$ to existing planets, minimize
 
 ```math
 \lVert e-Ju-ma\rVert^2+u^\top D u.
@@ -178,8 +183,10 @@ The predicted drop in loss is $2mb-m^2q$. For $b>0$, try $m=b/q$
 clipped to 800–6400 (radii 20–40), with $q$ floored at $10^{-16}$.
 With no planets yet, $P=I$ and this is just fitting one arrow pattern.
 Because of damping, $P$ only partially removes patterns explained by
-existing planets. The code uses a Cholesky solve without constructing
-$P$. If factorization fails it falls back to $P=I$.
+existing planets. The code factors $G+D=LL^\top$, pre-solves
+$Q^\top=L^{-1}J^\top$ once per ranking pass, and batch-projects surviving
+candidates with DGEMM without constructing $P$. If factorization fails it
+falls back to $P=I$.
 
 **Move off the grid.** Recompute the weighted prediction and Jacobian
 on all discovery windows. For the existing planets and one proposed
@@ -214,14 +221,16 @@ next step bolder. A failed trial increases damping and retries.
 
 **What keeps the planet?** The grid only supplies starting points.
 Try up to three candidate regions. Adjust all centres and radii continuously
-and accept a drop greater than 2.5% in weighted squared error if centres
-remain at least 36 units apart and sampled middles stay farther than
-$r-5$ from each centre. These are loose checks. Two disks can still overlap.
-Discovery stops at 32 planets or earlier when the error is small or no
-trial qualifies. Refined mode spends up to 24 extra attempts on up to
-1,200 windows on the same path prefix. It moves only the planets already
-found. There is no second 2.5% hurdle. If the geometry checks fail on
-the denser sample, it keeps the original discovery fit. [Measured tradeoffs](benchmarks.md#live-policy-comparisons)
+and accept a drop greater than 2.5% in weighted squared error if every planet
+pair obeys the exact overlap tolerance $\lVert c_i-c_j\rVert \ge r_i+r_j-5$
+and sampled middles stay farther than $r-5$ from each centre. Discovery stops
+at 32 planets or earlier when the error is small or no trial qualifies.
+Refined mode spends up to 24 extra attempts on up to 1,200 uniform windows on
+the same path prefix, moving only the planets already found with no second
+2.5% hurdle (keeping the original discovery fit if the geometry checks fail).
+Finally, a post-fit pass drops only planets deeply contradicted by surviving
+observed ticks (margin 10 units inside the fitted disk) and refits.
+[Measured tradeoffs](benchmarks.md#live-policy-comparisons)
 
 ### 3. Likelihood: what the residuals really are
 
@@ -386,7 +395,14 @@ A planet is born only from path data ([`src/estimator/search.rs`](../src/estimat
 2. **Fit alone.** Fit the candidate against what the current planets leave unexplained.
 3. **Refit jointly.** Refit the leading candidate together with all planets.
 4. **Adopt on evidence.** Keep the best one if the evidence rises.
-5. **Death trial.** Drop a weak planet, refit, and compare.
+5. **Death trial.** Score all $K$ leave-one-out $\Delta\chi^2$ increases in $O(K)$; in live search, test removing the single weakest planet (`death_trials = 1`) when $\Delta\chi^2 \le 200$ (always testing $r \le 21$, overlapping, path-crossing, or cap removals), refit, and compare.
+
+At path checkpoints 12, 24, 48 and 96 (when not under aim pressure and below
+the cap), the ordinary estimator also runs an evidence-gated **sparse bridge**:
+it merges unmatched maintained planets into a fresh `sparse::fit(Mode::Full)`
+proposal, polishes briefly on thinned rows, strips LOO-weak (`< 35` $\chi^2$)
+planets so strong real planets cannot subsidize spurious ones, and adopts the
+map only when Laplace log evidence strictly rises by more than 1.
 
 The default search tries radii 20, 30 and 40. It keeps up to two
 strong bends per 14-unit square and up to 1,000 in total, while keeping
@@ -397,11 +413,13 @@ comparison of the map with and without that planet. Both get a refit.
 [Scheduling and limits](runtime-contracts.md#estimator-and-residual-field)
 
 **Ordinary solver.** [Levenberg–Marquardt](../src/estimator/lm.rs) works
-in logistic coordinates to respect the bounds. Each worker reduces
-blocks of the Jacobian by QR. Combining the small triangular results
-avoids storing the full Jacobian. The optimizer solves the least-squares
-step by QR. The evidence calculation separately forms the information
-matrix from the reduced blocks and global rows.
+in logistic coordinates to respect the bounds. Field and Jacobian evaluations
+are fused into a single pass per planet, and thinned search paths use a
+2-state Kalman filter (dropping the three zero tick-rounding states). Each
+worker reduces active rows into small triangles with triangular-aware
+Householder QR and tree-folds them so the final serial pivoted QR runs only
+on an $n \times n$ matrix. The evidence calculation separately forms the
+information matrix from the reduced blocks and global rows.
 
 ### 6. Aiming on an imperfect map
 
@@ -425,9 +443,10 @@ with four or more.
   `ScaleBelowThreshold`. A later aim can use sparse again.
 
 For ordinary maps, [`residual.rs`](../src/estimator/residual.rs) runs
-a forward Kalman filter and backward Rauch–Tung–Striebel smoother per
-path and axis. The state contains the unknown pull, its slope and three
-position rounding errors. It estimates the conditional mean of the
+a forward Kalman filter and exact backward Bryson–Frazier adjoint smoother
+(mathematically identical to Rauch–Tung–Striebel without any 5×5 matrix
+inversions) per path and axis. The state contains the unknown pull, its slope
+and three position rounding errors. It estimates the conditional mean of the
 unexplained pull, excluding measurements within 20 units of fitted disks.
 
 The extension into two dimensions is heuristic. Bin vectors on a 15-unit
@@ -435,8 +454,8 @@ grid, blur their sums and counts with a Gaussian of width one cell and
 divide at observed nodes. Spread the nearest observed node's vector to
 distance $d$ with factor $(1+z)e^{-z}$ where $z=\sqrt3 d/\ell_{\rm median}$
 uses the median row length scale. Zero grid nodes within 15 units of
-disks. Bilinear interpolation supplies the extra acceleration during
-flight. It cannot create a collision surface.
+disks. Bilinear interpolation (cached in a 1-cell `ResidualCursor` along each
+flight) supplies the extra acceleration. It cannot create a collision surface.
 
 The distinction between two small numbers matters for map selection.
 For $\rho_0>0$, a peak process standard deviation $100s/\max(20,\rho_0)$ below
@@ -504,12 +523,13 @@ only. The residual correction above also provides direction.
 #### Which command wins?
 
 The default [targeting policy](../src/strategy.rs) uses the substeps in §1
-to verify hits. Ordinary search starts with exact simulations at
-10° intervals and refines promising angles. On a nonempty map with
-at least 96 fitted paths (16 under recent aim pressure), it can first
-screen candidates with a cheaper approximation. It checks player collisions
-within radius 4 once the shot has left radius 5 around the shooter.
-The following scores describe normal search including background proposals.
+to verify hits (with 4-wide bit-exact `GravitySoa` for 8–64 planets). Ordinary
+search starts with exact simulations at 10° intervals and refines promising
+angles. On a nonempty map with at least 16 fitted paths (`screen_after = 16`),
+it first screens candidates with 3-stage 4th-order RKN4 using wait-time-aware
+quality scoring. It checks player collisions within radius 4 once the shot has
+left radius 5 around the shooter. The following scores describe normal search
+including background proposals.
 
 **Recharge and aim.** For integer speed $v$, projected next-step energy
 $E$ and positive gain $g$ per step, let

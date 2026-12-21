@@ -52,7 +52,15 @@ by a median 1.5 kills per minute at both CPU budgets tested.
 
 In a separate four-player test on 12 maps, redrawing the map early gained
 a median **4.5 kills in the first 15 seconds**. The full-round advantage
-was less certain. [Builds, conditions and results](docs/benchmarks.md#live-policy-comparisons)
+was less certain.
+
+In an 18-pair four-player self-play test (`342fb6b` vs `aa35d26`, 2 CPUs,
+40 s, rate 4), Wave-1 optimizations cut focal CPU by **7.3%** (55 → 51 s/game)
+and moved full-round scoring from **37.8 to 39.9 kills/min** (median +2.25,
+95% CI [−3.83, +7.58], 11/1/6), with the strongest gain in the 15–30 s handoff
+window (+7.11 kills/min, 10/3/5), backed by **1.59–1.92×** faster offline
+estimator fits and **1.77–8.60×** faster wave and targeting workloads.
+[Builds, conditions and results](docs/benchmarks.md#live-policy-comparisons)
 
 </details>
 

@@ -1,8 +1,9 @@
 # Experiments and lessons
 
 [Follow a shot](how-it-works.md) for a visual introduction. This guide
-explains where the bot spends its time, what it learned to skip and
-[which older ideas still teach us something](#ideas-we-outgrew).
+explains where the bot spends its time, what it learned to skip,
+[which older ideas still teach us something](#ideas-we-outgrew), and
+[which Wave-1 dead ends not to repeat](#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
 ## What makes Einsteinbot fast?
 
@@ -13,25 +14,24 @@ Follow any idea for the explanation and evidence.
 | Idea in use | How it works | What it buys |
 | --- | --- | --- |
 | [Read the bend](#two-ways-to-find-planets) | Measure the change in direction and speed along everyone's shots. | A miss still teaches the bot about gravity. |
-| [Redraw the map](#two-ways-to-find-planets) | Fit a few planets from scratch while the working map keeps improving. | A way out of bad early guesses. |
+| [Redraw and bridge the map](#two-ways-to-find-planets) | Fit planets from scratch with a 2-stage sparse grid and bridge de-subsidized proposals into ordinary at 12/24/48/96 paths. | Faster openings and a way out of bad early basins (−80% spurious, 28× lower explored error at 128p). |
 | [Make a planet earn its place](#when-is-a-bend-enough-evidence) | Check what the old map predicted and discount repeated errors. | False finds fell from 7 to 2 across 13 test worlds at 60 paths. |
 | [Keep the strongest clues](#keeping-up-with-incoming-shots) | Save the sharpest bends in each patch of space. | Preparing the search took 4.59 → 0.31 ms on one long recording. |
 | [Interrupt and resume](#keeping-up-with-incoming-shots) | Let a new shot interrupt a long fit, then pick up where it stopped. | New evidence reaches the next aim sooner. |
-| [Give the best guess more time](#discovery-under-continuous-arrivals) | Try several planets cheaply, then adjust the whole map around just one. | More chances to finish before the next shot arrives. |
+| [Give the best guess more time](#discovery-under-continuous-arrivals) | Try several planets cheaply, adjust around the leader, and skip hopeless death refits ($\Delta\chi^2 > 200$). | 77.5% less death-trial CPU at 1t and +17 recall at 60 paths. |
 | [Check impossible crossings](#stalls-and-the-overlap-barrier) | If a shot went through a supposed planet, try removing it in quiet time. | A second chance to fix a stalled map. |
 | [Learn from where players appear](#spawn-positions-as-map-evidence) | A new player needs empty space around them. | A better picture of where planets might still hide. |
-| [Use the leftover pull](#correct-the-flight-before-discovering-every-planet) | Remember how the working map got nearby flights wrong. | Better predictions before all the planets are found. |
-| [Search while recharging](#route-reliability-and-wider-search) | Work through possible speeds in the background and share early results. | Useful shots can be ready before the whole search finishes. |
-| [Check the promising shots first](#where-faster-computation-helped) | Use a quick approximation to order routes, then verify them in small steps. | Less time spent simulating misses. |
-| [Learn which hits to trust](#which-hit-should-we-take) | A small neural network compares the best routes when the map has enough detail. | A way to avoid fragile shots. |
-| [Aim for the middle](#which-hit-should-we-take) | Nudge the angle and check the rounded command again. | More room for error on a grazing hit. |
-| [Race the shots already flying](#which-hit-should-we-take) | Forecast who will reach each player first, including our own shots. | 81 → 37 wasted shots in replay. |
+| [Use the leftover pull](#correct-the-flight-before-discovering-every-planet) | Smooth unexplained bends with a matrix-free Bryson–Frazier pass and read them through a 1-cell register cursor. | 3.33× faster residual builds and ~95% fewer grid loads per flight. |
+| [Search while recharging](#route-reliability-and-wider-search) | Trace wave rays over 72-byte quadratic Taylor cells into a flat `u16` tile grid and share early batches. | 1.79× faster waves, 2.23× less memory, and higher scoring in live play. |
+| [Check the promising shots first](#where-faster-computation-helped) | Order routes from 16 paths with 3-stage RKN4, then verify in 25-substep Verlet with 4-wide bit-exact gravity. | 7.7–11.7× faster opening aims, 2.31× faster mature aims, zero drift. |
+| [Learn which hits to trust](#which-hit-should-we-take) | A small neural network compares the best routes reusing their already-simulated paths. | Avoids fragile shots without 8 redundant simulations. |
+| [Aim for the middle](#which-hit-should-we-take) | Nudge the angle with short passage-truncated probes and check the rounded command again. | More room for error on a grazing hit at a fraction of the probe cost. |
+| [Race the shots already flying](#which-hit-should-we-take) | Forecast who will reach each player first in a single zero-allocation pass with per-tick bounding boxes. | 81 → 37 wasted shots in replay and 3.51× lower worst-case forecast latency. |
 | [Save energy for a better chance](#when-speed-costs-time) | Require more energy for a speculative shot than for a predicted hit. | A miss needn't empty the tank. |
 | [Count the wait](#when-speed-costs-time) | Compare recharge plus flight time and save energy on the first blind duel shot. | An earlier arrival or an earlier second attempt. |
 | [Send just before the energy arrives](#firing-on-time) | Learn the server clock and predict the first affordable step. | Less delay between being able to fire and actually firing. |
 | [Stop obsolete work](#firing-on-time) | Read the network during search and cancel an aim when players move. | Less time aiming at an empty spot. |
-| [Adapt to the machine](#where-faster-computation-helped) | Time two ways to sum gravity and react to slow searches. | Different CPUs can use different shortcuts. |
-| [Share the arithmetic](#speeding-up-the-inner-loops) | Check collisions while computing gravity and skip regions a planet can't reach. | Less work for the same answer. |
+| [Share the arithmetic](#speeding-up-the-inner-loops) | Fuse field + Jacobian, drop 3 zero Kalman states on thinned paths, tree-fold QR, and cache distance transforms. | 27–30% less estimator CPU and −78% p90 lag with 11-digit identical accuracy. |
 | [Save the history once](#keeping-the-game-responsive) | Record new events in the background and remember which ones each decision saw. | 30.73 → 10.04 MiB for one recorded minute. |
 | [Spot a new map](#keeping-the-game-responsive) | Watch for a sudden reshuffle of the players. | All 294 recorded map changes detected without seeing the planets. |
 | [Budget every byte](#keeping-the-game-responsive) | Omit unchanged settings and recheck shorter angles when credit runs low. | Room to send a good shot on a rate-limited connection. |
@@ -91,6 +91,24 @@ arithmetic quickly but lost time moving small batches back and forth.
 [Blending maps](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/field-blend.md)
 gave worse predictions than choosing a single map on nine of twelve
 layouts. Neither became the default.
+
+## Dead ends and reversed ideas (so we don't repeat them)
+
+Several reasonable-looking Wave-1 optimizations failed in measurement — some
+even won offline before breaking in live play. Recording them here prevents
+anyone from re-implementing the same traps.
+
+| Idea tried | What happened | Why it failed (and what we do instead) |
+| --- | --- | --- |
+| **5° RKN4 screening + time-aware `seed_score` + unfired-rival hazard** (`ebd5eb0`, reverted in `9bc7b21`) | Gained **+7 true hits** (`h/100e` 6.150 → 6.193) on frozen-roster offline replay, but in 18 live paired games on Jolly (`seeds 521100–521117`) inflated `energy/shot` from 11.6 to 12.2 (**+0.571**, 95% boot CI `[+0.073, +1.09]`, 13/5), dropped `shots/min` 90.3 → 86.9 and `kills/min` 46.2 → 44.3 (`−6.44` at 15–30 s), and swung `mostly_online` games by **−3.43 kills/min** (+2.04 → −1.39). | Frozen-energy offline replays hide live energy starvation: nudging seeds and rankings toward faster shots makes the live bot spend more energy per shot, slowing its next recharge. Always check `energy/shot` and live pairs before keeping speed-favoring heuristics. |
+| **`< 2%` LOO cost pruning + strict 5-unit full-tick clearance in `sparse.rs` at high path counts** (fixed in `342fb6b`) | Improved offline accuracy through `n = 128`, but at ~350 paths in live 4-player games deleted **1.5–2.1 real planets** (`rec2` 22.9 → 20.8–21.4), costing **−8.25 kills/min** on games that remained on sparse maps. | Relative cost pruning deletes quiet remote real planets once a few high-curvature near-planet rows dominate total cost, and strict 5-unit clearance over thousands of ticks drops slightly displaced real disks. Keep 36-unit row stratification to the opening (`<= 64` paths), drop `< 2%` pruning, and remove only deep (`margin = 10`) contradictions. |
+| **Raw unpruned whole-map sparse→ordinary adoption** (`B1`) | Hit 24/24 by `n = 60` on wide synthetic maps, but regressed real captures: spurious planets jumped **0.0 → 2.5** at `n = 32` and capture recall dropped **21.5 → 20.7**. | **The subsidy loophole:** real planets discovered by sparse earn enough Laplace log evidence to pay the complexity penalty for fake far-field sparse planets bundled in the same proposal. Fixed by stripping LOO-weak (`< 35` $\chi^2$) planets before the Laplace gate (`B1-pruned`, landed in `d794c78`). |
+| **`nalgebra::tr_mul` instead of `transpose_to` + `gemm` in `sparse.rs`** | **2.4× slower** (33.6 ms vs 14.0 ms on `600×72`). | `nalgebra::tr_mul` misses `matrixmultiply::dgemm`'s fast SIMD kernel; explicitly transposing into a scratch buffer and calling `gemm` hits the fast path. |
+| **1-planet (`3×3` Cholesky) pre-fit before joint LM in `sparse.rs`** | Hurt recall (**81.8% → 80.0%**) and increased spurious planets (**2.22 → 2.58**). | Fitting a candidate while freezing existing planets overrides `Dictionary::rank`'s Jacobian-projected ordering and pulls seeds into bad local basins. |
+| **Strict full-tick clearance during greedy sparse discovery** | Collapsed recall from **81.8% → 19.1%** (**5.4%** at `n = 128`). | Early `K = 1..5` fits are transiently biased 8–15 units off-center by unmodeled neighbors; enforcing full-tick clearance mid-discovery rejects real planets before later discoveries pull them onto their true centers. |
+| **Unblocking low-energy (`< 15`) fractional fallback + pure `miss_distance` fractional seeding** | Lost **−17 true hits** across 5 captures (1,179 → 1,162). | Firing low-probability 120–150 tick speed-6 shots burns the energy needed for real hits; waiting for `APPROACH_MIN_ENERGY` (15) preserves the energy budget. |
+| **Unconditional Rayon parallelism in `in_flight::predict_kills` (`shots >= 4`)** | Caused **22.6 ms** cold-pool latency spikes, broke `--threads 1` isolation, and worsened `choose_ms` p95 (**197 → 266 ms**). | Spawning work on the global Rayon pool for small in-flight batches adds wakeup jitter and steals threads from single-thread budgets; single-pass zero-allocation `simulate_first_future_hit` beat it serially without spikes. |
+| **Per-planet bilinear quadtree (`d >= 120`) vs 72-byte quadratic Taylor (`d >= 90`)** | Bilinear lost **−53** cached routes on `prepared-verify`, whereas quadratic Taylor **gained +15** cached routes and filled faster. | Linear interpolation across a 30-unit cell misses the curvature of inverse-square gravity at medium distances; storing the 9-coefficient center Taylor expansion captures both slope and curvature in one compact cache-friendly struct. |
 
 ## Learning the map
 
