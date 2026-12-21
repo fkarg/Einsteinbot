@@ -54,12 +54,16 @@ In a separate four-player test on 12 maps, redrawing the map early gained
 a median **4.5 kills in the first 15 seconds**. The full-round advantage
 was less certain.
 
-In an 18-pair four-player self-play test (`342fb6b` vs `aa35d26`, 2 CPUs,
-40 s, rate 4), Wave-1 optimizations cut focal CPU by **7.3%** (55 → 51 s/game)
-and moved full-round scoring from **37.8 to 39.9 kills/min** (median +2.25,
-95% CI [−3.83, +7.58], 11/1/6), with the strongest gain in the 15–30 s handoff
-window (+7.11 kills/min, 10/3/5), backed by **1.59–1.92×** faster offline
-estimator fits and **1.77–8.60×** faster wave and targeting workloads.
+In a 24-pair four-player self-play test (`7866fd2` vs `aa35d26`, 2 CPUs,
+40 s, rate 4, 24 hidden planets), cumulative Wave-1 + Wave-2 optimizations
+cut focal CPU by **26.3%** (57 → 42 s/game), raised full-round scoring from
+**42.7 to 48.2 kills/min** (+5.50 mean, median +10.5, 95% boot CI
+[+0.63, +10.2], 15W/0T/9L), lifted opening (`0–20 s`) scoring from **33.2 to
+41.9 kills/min** (+8.62, 18W/0T/6L), and trimmed energy per shot from **11.6
+to 10.7** (+11.8% kills per 100 energy). Offline, estimator fits are
+**2.35–3.21×** faster (4.20× faster than Wave-1 at 120 paths), paced p90 lag
+dropped **3.74×** (53.5 → 14.3 ms), and replay hits per 100 energy rose
+**25–40%**.
 [Builds, conditions and results](docs/benchmarks.md#live-policy-comparisons)
 
 </details>

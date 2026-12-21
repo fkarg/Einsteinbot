@@ -20,6 +20,9 @@ All rounds here lasted 40 seconds.
 | Same refinement comparison, kills/min | 10 | 16 | −6.75 [−9.75, 0] | −4.22 ± 7.98 | 4 / 1 / 11 | −13.5 to +12 |
 | First blind duel shot capped at 10 vs uncapped, kills/min | 2 and 4 | 12 | 0 [−1.13, +1.88] | +1.00 ± 4.00 | 5 / 3 / 4 | See separate budgets in report |
 | Wave-1 optimizations (`342fb6b` vs `aa35d26`), kills/min | 2 | 18 | +2.25 [−3.83, +7.58] | +2.08 ± 12.8 | 11 / 1 / 6 | −30 to +25.5 |
+| Wave-2 targeting `1C` (`197aeb6` vs `c73af71`), kills/min | 2 | 18 | +3.0 [+0.67, +9.33] | +4.83 | 12 / 0 / 6 | See ablation below |
+| Cumulative Wave-1 + Wave-2 (`7866fd2` vs `aa35d26`), kills/min | 2 | 24 | +10.5 [+0.63, +10.2] | +5.50 ± 12.0 | 15 / 0 / 9 | −16.5 to +25.5 |
+| Same cumulative games, `@0–20 s` kills/min | 2 | 24 | +9.0 [+1.50, +15.6] | +8.62 | 18 / 0 / 6 | See breakdown below |
 
 - [Opening](native-opening.md) used the `16418fd` policy at energy rate 4 against
   Gravitoast `7aecdfe` and Einsteinbot `9cb828c` and `e3379be`. The gain
@@ -42,7 +45,87 @@ All rounds here lasted 40 seconds.
 - **Wave-1 (`342fb6b` vs `aa35d26`)** ran 18 paired 40 s self-play rounds
   (`seeds 521300–521317`, 18/18 matched planets and spawns, 24 hidden planets,
   energy rate 4, 2 logical CPUs per focal bot against three `aa35d26`
-  opponents). Details and combined offline measurements are immediately below.
+  opponents).
+- **Cumulative Wave-1 + Wave-2 (`7866fd2` vs `aa35d26`)** ran 24 fresh paired
+  40 s self-play rounds (`seeds 521600–521623`, 24/24 equal planets and spawns,
+  24 hidden planets, rate 4, 2 logical CPUs per focal bot against three
+  `aa35d26` opponents). The targeted **Wave-2 targeting ablation** ran 18
+  paired rounds (`seeds 521500–521517`) in the same setup against `c73af71`.
+  Full breakdowns and offline workloads follow immediately below.
+
+## Cumulative Wave-1 + Wave-2 optimizations (`aa35d26` vs `7866fd2`)
+
+All numbers below compare `--release` builds of `7866fd2` against the `aa35d26`
+baseline (plus the targeted `c73af71` ablation) on Apple M4 (`aarch64`) and
+Jolly (AMD Ryzen 9 9950X3D, `x86_64`). Wave-2 (`342fb6b..7866fd2`) added
+respawn-cached spatial waves and incremental worker-local `FlightPaths`
+(`db0ff51`), runtime-dispatched AVX2/FMA and NEON SIMD kernels (`8aa5e5f`),
+bounded noise sweeps with QR-triangle evidence reuse and physical GN stopping
+(`c73af71`), warm-started path-3 sparse opening with quiet handoff at path 48
+(`623d48d`), closed-form 7-point split Gauss–Radau quadrature with a branchless
+3-point fast path (`6510060`), and nonlinear `> 12` excess-speed curbing with
+slot/round-end hazards and post-kill re-aim guards (`197aeb6`, test update
+`7866fd2`). See [Engineering the last millisecond](engineering.md) for the
+mechanisms and [Dead ends and reversed ideas](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them)
+for every Wave-1 and Wave-2 sub-hypothesis that was rejected.
+
+### Cumulative live 24-pair self-play on Jolly (`7866fd2` vs `aa35d26`)
+
+Fresh `seeds 521600–521623`, 24/24 equal planets and spawns, 40 s rounds,
+energy rate 4, 24 hidden planets, 2 focal CPUs against three `aa35d26`
+opponents. Intervals in the table below are 95% bootstrap CIs for the paired
+mean (with 95% *t* CIs noted in the text).
+
+| Metric (`7866fd2` vs `aa35d26`) | Baseline → Wave-2 | Mean Δ | Median Δ [95% boot CI] | Better / tied / worse |
+| --- | ---: | ---: | ---: | ---: |
+| Focal CPU per game | 57 → 42 s | **−26.3%** | — | — |
+| Full-round `kills/min` | 42.7 → 48.2 | **+5.50** (SE 2.45, SD 12.0) | **+10.5** [+0.63, +10.2] | **15 / 0 / 9** |
+| Opening `@0–20 s` `kills/min` | 33.2 → 41.9 | **+8.62** | **+9.0** [+1.50, +15.6] | **18 / 0 / 6** |
+| Opening `@0–20 s` `shots/min` | 75.0 → 86.6 | **+11.6** | +15.0 (95% *t* [+3.53, +19.7]) | **18 / 1 / 5** |
+| Opening `@0–20 s` `points/min` | 41.2 → 48.6 | **+7.38** | +9.0 | **18 / 1 / 5** |
+| Full-round `points/min` | 51.8 → 55.3 | +3.56 | +6.0 [−1.38, +8.31] | 14 / 1 / 9 |
+| Full-round `shots/min` | 84.6 → 92.9 | **+8.38** | +13.5 (95% *t* [+2.53, +14.2]) | **16 / 1 / 7** |
+| Full-round `kills/deliberate launch` | 0.503 → 0.519 | +1.64 pp | — | 14 / 0 / 10 |
+| Full-round `energy/shot` | 11.6 → 10.7 | **−0.877** | **−0.835** [−1.25, −0.53] | **19 lower / 5 higher** |
+| Derived `kills/100e` | 4.34 → 4.85 | **+11.8%** | — | — |
+| Full-round `deaths/min` | 41.2 → 40.4 | −0.88 (`@20–60 s`: 51.9 → 47.6, −4.25) | — | — |
+
+Both parametric and bootstrap intervals clear zero for full-round `kills/min`
+(95% *t* CI `[+0.43, +10.6]`, range `−16.5` to `+25.5`), opening `@0–20 s`
+`kills/min` (95% *t* CI `[+1.19, +16.1]`), full-round `shots/min`, and
+`energy/shot` (95% *t* CI `[−1.26, −0.49]`). The bot fires more often, scores
+more per launch, spends less energy per shot, and uses over a quarter less CPU.
+
+### Targeted live 18-pair ablation on Jolly (`c73af71` baseline)
+
+Fresh `seeds 521500–521517` in the same 4-player setup, isolating Wave-2
+targeting policy `1C` (`197aeb6`, nonlinear `> 12` hinge + slot/round-end
+hazards + post-kill guard) against an alternative flat linear velocity penalty
+(`H1`: 5° RKN4 + `&ranked[..8]` + flat `velocity_cost_ticks = 1.5`).
+
+| Variant vs `c73af71` | Focal CPU | `kills/min` (Mean Δ / Med Δ / 95% boot CI) | `points/min` | `kills/launch` | `energy/shot` | Outcome |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`1C` (`197aeb6`, shipped)** | 44 → 42 s | 43.6 → **48.4** (**+4.83**, med +3.0, `[+0.67, +9.33]`, 12W/6L) | 51.4 → **54.7** (+3.25, `[+0.17, +6.75]`, 11W/1T/6L) | 0.482 → **0.529** (**+4.66 pp**, 95% *t* `[+0.0029, +0.0904]`, boot `[+0.0087, +0.0866]`, 12W/1T/5L) | 11.0 → 10.9 | **Default** |
+| **`H1` (flat linear cost, rejected)** | 44 → 44 s | 46.0 → 45.9 (−0.08, 10W/8L) | — | 0.504 → 0.489 (−1.5 pp) | 11.1 → 10.7 (−0.44, 95% CI `[−0.73, −0.16]`, `shots/min` 90.8 → 94.1) | **Rejected** |
+
+Flat linear velocity cost (`H1`) trimmed energy per shot and raised fire rate
+but penalized cheap `v <= 12` shots, lowering `kills/launch` and leaving
+`kills/min` flat. `1C`'s nonlinear hinge curbs only `v > 12` dumps (and turns
+off when `own_doom >= 0.25` or in the last 3 s), converting saved energy and
+cleaner shortlists into higher hit rate and +4.83 `kills/min`.
+
+### Cumulative offline workloads (`7866fd2` vs `aa35d26`, `--release`)
+
+| Hardware | Workload (independent worlds / captures) | Metric | Baseline → Wave-2 | Change |
+| --- | --- | --- | ---: | ---: |
+| Apple M4 | Deterministic `eval` (7 worlds, 60p, 1t) | CPU / evals / recall@2 / spurious / unexp. RMSE | 50.59 → 21.52 s / 89,224 → 67,908 / 161 → 163/168 / 2 → 1 / 0.3995 → 0.2171 | **2.35×** CPU, −23.9% evals, **1.84×** lower RMSE |
+| Apple M4 | Deterministic `eval` (7 worlds, 120p, 1t) | CPU / recall@2 / spurious | 237.01 (Wave-1 `342fb6b`) → **56.37 s** / **168/168** / **0** | **4.20×** faster than Wave-1, perfect recall |
+| Apple M4 | Paced `schedule` `t=1` (7 worlds, 120p @ 45 ms) | recall@2 / `mean_p90` / `mean_oq` / `deaths_ms` / `noise_ms` | 142 → 165/168 / 96.3 → 52.2 ms / 0.1462 → 0.0907 / 8,723 → 1,054 ms / 3,125 → 1,716 ms | **+23** recall, **−45.8%** p90, **−38.0%** `oq`, **8.27×** deaths, **1.82×** noise |
+| Apple M4 | Paced `schedule` `t=2` (7 worlds, 120p @ 45 ms) | recall@2 / `mean_p90` / `mean_oq` / `deaths_ms` / `noise_ms` | 161 → 165/168 / 53.5 → **14.3 ms** / 0.1187 → 0.0853 / 7,267 → 1,029 ms / 4,070 → 1,753 ms | **3.74×** lower p90, **−28.1%** `oq`, **7.06×** deaths, **2.32×** noise |
+| Apple M4 | `prepared-verify` (5 captures `179,181,183,185,186`, 149 cases) | `wave_build` / `reuse` (`search_s`, exact, hits, `avg_v`, `hits/100e`) | 5.09 → 2.93 s / 2.57 → 1.59 s, 13,265 → 9,360, 112 → 113/119, 17.88 → 12.84, 5.263 → 7.395 | **1.74×** wave, **1.62×** reuse, −29.4% exact, −28.2% `avg_v`, **+40.5%** `hits/100e` |
+| Apple M4 | Same `prepared-verify` (`ordinary` arm, 149 cases) | `search_s` / hits / `avg_v` / `hits/100e` | 2.56 → 1.84 s / 110/119 → 111/117 / 15.10 → 12.38 / 6.121 → 7.660 | **1.39×** search, **+25.1%** `hits/100e` |
+| Jolly (9950X3D) | Deterministic `eval synth:7001:24` (60p / 120p, 1t) | CPU / recall@2 | 7.55 → **2.35 s** (60p, 24/24); **5.93 s** (120p, 24/24, `exp_rmse 4.76e-6`) | **3.21×** CPU at 60p |
+| Jolly (9950X3D) | Paced `schedule synth:7001:24` (120p @ 45 ms, 2t) | `deaths_ms` / `p90_lag` / `oq` / recall@2 | 1,261.9 → **47.2 ms** / **9.1 ms** / 0.1032 / 24/24 | **26.7×** deaths |
 
 ## Wave-1 algorithmic and systems optimizations (`aa35d26` vs `342fb6b`)
 

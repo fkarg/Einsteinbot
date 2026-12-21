@@ -10,8 +10,8 @@ determine which map reaches targeting.
 
 | Stage | Sparse fit | Ordinary fit |
 | --- | --- | --- |
-| [Measure](#2-rows-compare-fields-not-simulated-paths) | Three points on a parabola | Interpolate the path and use up to 49 points |
-| [Discover](#sparse-discovery) | Score a grid of possible centres from scratch | [Follow unexplained pull](#5-search-and-solver) from the current fit |
+| [Measure](#2-rows-compare-fields-not-simulated-paths) | Three points on a parabola | Interpolate the path; 3-pt far, 7-pt split Gauss–Radau near, 49-pt grazing |
+| [Discover](#sparse-discovery) | Score a 2-stage grid from scratch or warm-start via `fit_with_prev` | [Follow unexplained pull](#5-search-and-solver) from the current fit |
 | Decide whether to add a planet | Relative improvement and clearance checks | [Noise, geometry and a complexity penalty](#4-model-selection-how-many-planets) |
 | [Aim](#6-aiming-on-an-imperfect-map) | Solid disks and heuristic ranking | Can also correct unexplained pull and rerank a shortlist |
 
@@ -97,14 +97,22 @@ place the samples. This prevents a simulation error at launch from
 contaminating all later measurements.
 
 **Ordinary windows.** [`window.rs`](../src/estimator/window.rs) needs at
-least five regular positions to estimate interpolation error. It fits
-cubic Hermite segments between ticks. Near a planet it evaluates all 49
-nodes. For a planet farther from the middle tick than both 60 units and
-five times $\lVert X_{s+1}-X_{s-1}\rVert/2$, the pull varies slowly
-enough to use just three samples.
+least five regular positions to estimate interpolation error. It precomputes
+cubic Hermite tangents once and selects per-planet quadrature by distance from
+the row centre (with local speed $v = \lVert X_{s+1}-X_{s-1}\rVert/2$):
+
+- **3-point symmetric rule** when $d \ge \max(60, 5.6v)$ (with a whole-path
+  branchless fast loop whenever the planet clears the path's bounding box by
+  the path-wide maximum threshold).
+- **7-point split Gauss–Radau rule** when $d \ge \max(20, 2.2v)$: the centre
+  tick plus 3 symmetric interior nodes on each half-interval, exact through
+  degree 6 on $[-1, 0]$ and $[0, 1]$ separately, cutting 49-point fallbacks by
+  98.7%.
+- **All 49 discrete nodes** only for extreme grazing passes closer than
+  $\max(20, 2.2v)$.
 
 <details>
-<summary>Where do the three samples come from?</summary>
+<summary>Where do the 3-point and 7-point split Gauss–Radau rules come from?</summary>
 
 Let $M_k=\sum_{|i|<n} h^2(n-|i|)(ih)^k$ be the moments of the
 triangle in tick units. The weights sum to one. A symmetric three-point
@@ -115,7 +123,16 @@ $2wt^2=M_2$ and $2wt^4=M_4$. Therefore
 t=\sqrt{M_4/M_2},\qquad w=M_2^2/(2M_4),\qquad w_0=1-2w.
 ```
 
-The ordinary rule evaluates the Hermite curve there. Sparse uses fixed
+For the **7-point split Gauss–Radau rule** ($n \ge 4$), split the triangle at
+$0$ into its two symmetric halves and factor out the endpoint at $u = 0$. The
+modified measure $\tilde w_k = (k/n)(n-k)/n^2$ for $k = 1,\dots,n-1$ is
+symmetric about $u = \tfrac12$, so its 3-point Gaussian quadrature has
+closed-form nodes $u \in \{\tfrac12 - \delta,\ \tfrac12,\ \tfrac12 + \delta\}$
+with $\delta = \sqrt{\tilde M_4 / \tilde M_2}$ and weights
+$w_j = \tilde w_j / u_j$ (plus $w_{\rm centre} = 1 - 2\sum_j w_j$). Because
+$u_0 + u_2 = 1$ and $u_1 = \tfrac12$, all three Hermite positions on tick
+interval $s$ are shared between row $s-1$ (right half) and row $s$ (left half
+in reverse), costing only 48 bytes per row on full paths. Sparse uses fixed
 rounded weights and a different curve, described below.
 
 </details>
@@ -206,7 +223,8 @@ next step bolder. A failed trial increases damping and retries.
 <summary>Candidate filters and numerical limits</summary>
 
 - The grid begins at (25, 25) with spacing 30. Require more than 18
-  units from sampled middles and at least 48 from existing centres.
+  units from sampled middles and at least 35 from existing centres (matching
+  the legal minimum $r_{\min} + r_{\min} - 5 = 35$).
   Discard negative predicted gains. After a failed trial, exclude other
   starts within 75 units of that seed.
 - Start each adjustment with $\lambda=0.001$. On success multiply by
@@ -215,7 +233,8 @@ next step bolder. A failed trial increases damping and retries.
   $\lVert\Delta\rVert_\infty<10^{-4}$. Limit each coordinate change
   to ±70 before keeping the disk inside the field and the radius in range.
 - Stop adding planets once $L$ per sampled vector is at most
-  $2\times10^{-7}$. The cap and acceptance tests below can stop it earlier.
+  $2\times10^{-7}$ (or $2\times10^{-8}$ on the `fit_with_prev` warm-start
+  fast-path). The cap and acceptance tests below can stop it earlier.
 
 </details>
 
@@ -223,11 +242,14 @@ next step bolder. A failed trial increases damping and retries.
 Try up to three candidate regions. Adjust all centres and radii continuously
 and accept a drop greater than 2.5% in weighted squared error if every planet
 pair obeys the exact overlap tolerance $\lVert c_i-c_j\rVert \ge r_i+r_j-5$
-and sampled middles stay farther than $r-5$ from each centre. Discovery stops
-at 32 planets or earlier when the error is small or no trial qualifies.
-Refined mode spends up to 24 extra attempts on up to 1,200 uniform windows on
-the same path prefix, moving only the planets already found with no second
-2.5% hurdle (keeping the original discovery fit if the geometry checks fail).
+and sampled middles stay farther than $r-5$ from each centre. Successive
+opening checkpoints warm-start from the previous fit via `fit_with_prev` (with
+a $2\times10^{-8}$ per-row fast-path that skips unnecessary discovery).
+Discovery stops at 32 planets or earlier when the error is small or no trial
+qualifies. Refined mode spends up to 24 extra attempts on up to 1,200 uniform
+windows on the same path prefix, resolves any remaining pair overlaps
+(`resolve_overlaps`) by dropping the weaker planet in the colliding pair and
+refitting, and keeps the original discovery fit if geometry checks fail.
 Finally, a post-fit pass drops only planets deeply contradicted by surviving
 observed ticks (margin 10 units inside the fitted disk) and refits.
 [Measured tradeoffs](benchmarks.md#live-policy-comparisons)
@@ -290,8 +312,8 @@ The process stands only for the *distant* population: a single planet nearer tha
 <details>
 <summary>How the noise scalars are estimated, and the calibration evidence</summary>
 
-- **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. The smooth-process parameters are fitted from earlier paths. A second joint fit can include the current path. Only its white-noise estimate is kept, so a smooth bend on that path cannot widen the smooth model used to fit it.
-- **Exact whitening in linear time.** The rounding floor and the process form one linear-Gaussian state-space model (a linear recursion along the path) per path and axis. A Kalman filter therefore whitens residuals and Jacobian columns exactly in $O(\text{rows})$, with gains fixed once the path geometry and noise parameters are known.
+- **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). Coordinate search uses bounded dyadic sweeps (`12` at `step >= 1`, `3` below) plus an above-floor white-noise guard to avoid zig-zagging along the Matérn-3/2 $(s, l)$ ridge while preserving exact-bit `Series::cache` reuse. The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. The smooth-process parameters are fitted from earlier paths. A second joint fit can include the current path. Only its white-noise estimate is kept, so a smooth bend on that path cannot widen the smooth model used to fit it.
+- **Exact whitening in linear time.** The rounding floor and the process form one linear-Gaussian state-space model (a linear recursion along the path) per path and axis. A Kalman filter (using an upper-triangular sparse 5×5 covariance update that exploits `p[0..4][4] == 0` on full paths, and a 2-state `[f, f']` specialization on thinned paths) therefore whitens residuals and Jacobian columns exactly in $O(\text{rows})$, with gains fixed once the path geometry and noise parameters are known.
 - **Calibration with maps held fixed** (2 synthetic worlds and 1 live capture, 32 paths). True maps give $\chi^2$/row 0.82-0.84 and lag-1 autocorrelation about -0.07. Maps missing 4 planets give 0.89-0.98 and -0.01 to 0.26, scored on rows farther than $\rho_0$ from a missing planet (nearer rows are left to births). Adding the $\rho_0$ cutoff raised recall after 8 paths on the dev worlds from 62 to 103 ([P13 results](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/estimator-experiments.md)).
 - **Expected unseen count $N_u$.** For the noise model, use $N - K$ when the count is fixed. Otherwise take the mean of $N - K$ under a discrete Gaussian prior (centre 24, scale 4, counts 1–64), conditioned on $N \ge K$. The noise model floors this value at 0.5. See the [count contract](runtime-contracts.md#estimator-and-residual-field) for the prior and the separate fog estimate.
 
@@ -413,34 +435,44 @@ comparison of the map with and without that planet. Both get a refit.
 [Scheduling and limits](runtime-contracts.md#estimator-and-residual-field)
 
 **Ordinary solver.** [Levenberg–Marquardt](../src/estimator/lm.rs) works
-in logistic coordinates to respect the bounds. Field and Jacobian evaluations
-are fused into a single pass per planet, and thinned search paths use a
+in logistic coordinates to respect the bounds and stops physically once a warm
+fit settles (`warm_settled`) or two consecutive physical steps stay below
+$5\times10^{-4}$ (with zero-allocation `resume_polish`). Field and Jacobian
+evaluations are fused into a single pass per planet across the 3-pt / 7-pt
+split Gauss–Radau / 49-pt quadrature tiers, and thinned search paths use a
 2-state Kalman filter (dropping the three zero tick-rounding states). Each
 worker reduces active rows into small triangles with triangular-aware
-Householder QR and tree-folds them so the final serial pivoted QR runs only
-on an $n \times n$ matrix. The evidence calculation separately forms the
-information matrix from the reduced blocks and global rows.
+Householder QR — accelerated by runtime-dispatched `x86_64` AVX2+FMA and
+`aarch64` NEON FMA `dot`/`axpy`/`dot4`/`axpy4` kernels with portable fallback —
+and tree-folds them so the final serial pivoted QR runs only on an $n \times n$
+matrix. Evidence after an LM solve reuses that already-folded QR triangle
+(`evidence_after`) and computes covariance lazily; standalone
+`information_and_chi2` forms $H = J^\top J$ directly via blocked `gemm_tr`.
 
 ### 6. Aiming on an imperfect map
 
 #### Which map and which pull?
 
 In default single-client play, [`opening.rs`](../src/client/opening.rs)
-starts fresh sparse fits after 5, 8, 12, 16, 24, 32, 44 and 60 distinct
-completed paths. Ordinary estimation runs independently and supplies the
-fallback until a nonempty sparse map arrives. Newer checkpoints can
-supersede queued ones without losing observations. The default
-[worker allocation](../src/strategy.rs) gives a single client one ordinary
-worker with up to three available hardware threads, multiple workers
+starts warm-started sparse fits (`sparse::fit_with_prev`) after 3, 4, 6, 8, 12,
+16, 24, 32, 44 and 60 distinct completed paths. Ordinary estimation runs
+independently and supplies the fallback until a nonempty sparse map arrives.
+Newer checkpoints can supersede queued ones without losing observations. The
+default [worker allocation](../src/strategy.rs) gives a single client one
+ordinary worker with up to three available hardware threads, multiple workers
 with four or more.
 
 - **Multiple ordinary workers** use sparse discovery alone through path
-  95 once available. The last scheduled sparse fit is at 60 paths.
-  At 96 the ordinary map takes over.
-- **One ordinary worker** adds the denser sparse refinement from the first
-  fit and continues at 96, 128 and every 64 paths thereafter. From 96,
-  each aim prefers ordinary only when its residual gate reports
-  `ScaleBelowThreshold`. A later aim can use sparse again.
+  95 once available, except that from `QUIET_HANDOFF_PATHS = 48` a quiet
+  ordinary map (`ScaleBelowThreshold`) takes over aiming and pauses further
+  sparse dispatch while it stays quiet. At 96 the ordinary map takes over
+  permanently.
+- **One ordinary worker** adds denser sparse refinement (with
+  `resolve_overlaps`) from the first fit and continues at 96, 128 and every 64
+  paths thereafter. From path 48, each aim prefers ordinary whenever its
+  residual gate reports `ScaleBelowThreshold` (and pauses background sparse
+  dispatch while quiet); a later aim can fall back to sparse if ordinary's
+  residual flares up again.
 
 For ordinary maps, [`residual.rs`](../src/estimator/residual.rs) runs
 a forward Kalman filter and exact backward Bryson–Frazier adjoint smoother
@@ -523,35 +555,47 @@ only. The residual correction above also provides direction.
 #### Which command wins?
 
 The default [targeting policy](../src/strategy.rs) uses the substeps in §1
-to verify hits (with 4-wide bit-exact `GravitySoa` for 8–64 planets). Ordinary
-search starts with exact simulations at 10° intervals and refines promising
-angles. On a nonempty map with at least 16 fitted paths (`screen_after = 16`),
-it first screens candidates with 3-stage 4th-order RKN4 using wait-time-aware
-quality scoring. It checks player collisions within radius 4 once the shot has
-left radius 5 around the shooter. The following scores describe normal search
+to verify hits (with 4-wide bit-exact AVX2/NEON/portable `GravitySoa` for 8–64
+planets). Ordinary search starts with exact simulations at 10° intervals and
+refines promising angles. On a nonempty map with at least 16 fitted paths
+(`screen_after = 16`), it first screens candidates with 3-stage 4th-order RKN4
+(AVX2 4-wide `f64` / NEON FMA / portable) using wait-time-aware quality
+scoring. It checks player collisions within radius 4 once the shot has left
+radius 5 around the shooter. The following scores describe normal search
 including background proposals.
 
-**Recharge and aim.** For integer speed $v$, projected next-step energy
-$E$ and positive gain $g$ per step, let
+**Recharge, hazards and aim.** For integer speed $v$, projected next-step
+energy $E$ and positive gain $g$ per step, let
 $W=\max(0,\lceil(v-E)/g-10^{-9}\rceil)$. Without a usable outlook the
 ranking uses zero wait. Let $F$ be the stored flight sample count
 **including launch**, $b$ the inferred leader bonus (zero if unknown)
 and $d$ the impact offset. For a nonzero final segment, $d$ is the
 perpendicular distance from the victim's centre to the line through it.
-Lower scores win.
+`ScoreContext` adds three situational penalties $P_{\rm ctx}(v,F,W)$:
+
+- **Excess-speed hinge:** $2\max(0, v - 12)$ when energy conservation is
+  active, turning off when `own_doom >= 0.25` or remaining round time is in
+  $(0, 3000]\text{ ms}$.
+- **16-slot ring-buffer eviction hazard:** $\max(0, F - 100)$ ticks.
+- **Round-end overshoot:** $+200$ ticks when predicted arrival
+  ($60\text{ ms} + (W + F)/\text{step\_rate}$) exceeds remaining round time
+  plus $250\text{ ms}$.
+
+Lower scores win:
 
 ```math
-T=W+F-55\ln(1+0.6b),\qquad S_{\rm hit}=T+5d.
+T=W+F+P_{\rm ctx}(v,F,W)-55\ln(1+0.6b),\qquad S_{\rm hit}=T+5d.
 ```
 
-A one-point bonus buys about 26 ticks in this ranking. The direct costs
-of launch speed and the victim's energy have zero weight by default.
-Lower speed breaks score ties. The first blind duel shot has a separate
-[speed cap of 10](runtime-contracts.md#target-selection-and-shot-verification).
+A one-point bonus buys about 26 ticks in this ranking. The linear launch-speed
+weight and victim-energy weight stay zero by default (so $v \le 12$ shots pay
+no energy penalty). Lower speed breaks score ties. The first blind duel shot
+has a separate [speed cap of 10](runtime-contracts.md#target-selection-and-shot-verification).
 
-**Learned shortlist.** When the belief contains a noise model and path
-count, a [frozen network](../src/strategy/hit_model.rs) can reorder the
-first eight hits. Its [11 standardized inputs](../scripts/neural/weights/aim-ranker-v1.json)
+**Learned shortlist.** Doomed victims are partitioned out *before* reranking so
+all eight shortlist slots evaluate live targets. When the belief contains a
+noise model and path count, a [frozen network](../src/strategy/hit_model.rs)
+can reorder the first eight live hits. Its [11 standardized inputs](../scripts/neural/weights/aim-ranker-v1.json)
 include flight duration ($F-1$), offset, speed, route clearance, coverage
 and whether the hit survives without the residual correction. Two
 inputs put flight time in context by multiplying it by the noise scale
@@ -565,9 +609,9 @@ P=\operatorname{sigmoid}\left(\operatorname{clip}
 S_{\rm learned}=T-55\ln\max(P,0.01).
 ```
 
-This replaces the offset penalty on the shortlist. Missing inputs or
-a failed feature calculation leave the original order in place. Sparse
-maps therefore use the heuristic even after many paths.
+This replaces the offset penalty on the shortlist while keeping $P_{\rm ctx}$
+inside $T$. Missing inputs or a failed feature calculation leave the original
+order in place. Sparse maps therefore use the heuristic even after many paths.
 
 **Races.** Targets covered by an own projectile are excluded even if
 a new shot could arrive sooner. With a clock, compare the proposed impact

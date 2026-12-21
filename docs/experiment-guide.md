@@ -3,7 +3,7 @@
 [Follow a shot](how-it-works.md) for a visual introduction. This guide
 explains where the bot spends its time, what it learned to skip,
 [which older ideas still teach us something](#ideas-we-outgrew), and
-[which Wave-1 dead ends not to repeat](#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
+[which Wave-1 and Wave-2 dead ends not to repeat](#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
 ## What makes Einsteinbot fast?
 
@@ -14,24 +14,24 @@ Follow any idea for the explanation and evidence.
 | Idea in use | How it works | What it buys |
 | --- | --- | --- |
 | [Read the bend](#two-ways-to-find-planets) | Measure the change in direction and speed along everyone's shots. | A miss still teaches the bot about gravity. |
-| [Redraw and bridge the map](#two-ways-to-find-planets) | Fit planets from scratch with a 2-stage sparse grid and bridge de-subsidized proposals into ordinary at 12/24/48/96 paths. | Faster openings and a way out of bad early basins (−80% spurious, 28× lower explored error at 128p). |
-| [Make a planet earn its place](#when-is-a-bend-enough-evidence) | Check what the old map predicted and discount repeated errors. | False finds fell from 7 to 2 across 13 test worlds at 60 paths. |
+| [Redraw and bridge the map](#two-ways-to-find-planets) | Warm-start sparse fits from path 3 (`35`-unit exclusion, overlap resolution), hand off quietly at path 48, and bridge de-subsidized proposals into ordinary at 12/24/48/96 paths. | 2.73× faster sparse (15–22× at `n >= 32`), +30% early hits (`< 16` paths, 21W/9T/0L), −30–68% late sparse CPU, −80% spurious. |
+| [Make a planet earn its place](#when-is-a-bend-enough-evidence) | Check what the old map predicted, discount repeated errors with bounded noise sweeps, and reuse LM QR triangles for evidence. | False finds fell from 7 to 2 across 13 worlds; 12.2× faster `Part::Noise` and 12.3× faster `Part::Evidence` at 120 paths. |
 | [Keep the strongest clues](#keeping-up-with-incoming-shots) | Save the sharpest bends in each patch of space. | Preparing the search took 4.59 → 0.31 ms on one long recording. |
-| [Interrupt and resume](#keeping-up-with-incoming-shots) | Let a new shot interrupt a long fit, then pick up where it stopped. | New evidence reaches the next aim sooner. |
+| [Interrupt and resume](#keeping-up-with-incoming-shots) | Let a new shot interrupt a long fit, then pick up where it stopped with zero-alloc resume and physical GN stopping. | 5.5× faster `Part::Polish`, 9.8× faster `Part::BirthJoint`, and 3.74× lower paced p90 lag (53.5 → 14.3 ms). |
 | [Give the best guess more time](#discovery-under-continuous-arrivals) | Try several planets cheaply, adjust around the leader, and skip hopeless death refits ($\Delta\chi^2 > 200$). | 77.5% less death-trial CPU at 1t and +17 recall at 60 paths. |
 | [Check impossible crossings](#stalls-and-the-overlap-barrier) | If a shot went through a supposed planet, try removing it in quiet time. | A second chance to fix a stalled map. |
 | [Learn from where players appear](#spawn-positions-as-map-evidence) | A new player needs empty space around them. | A better picture of where planets might still hide. |
-| [Use the leftover pull](#correct-the-flight-before-discovering-every-planet) | Smooth unexplained bends with a matrix-free Bryson–Frazier pass and read them through a 1-cell register cursor. | 3.33× faster residual builds and ~95% fewer grid loads per flight. |
-| [Search while recharging](#route-reliability-and-wider-search) | Trace wave rays over 72-byte quadratic Taylor cells into a flat `u16` tile grid and share early batches. | 1.79× faster waves, 2.23× less memory, and higher scoring in live play. |
-| [Check the promising shots first](#where-faster-computation-helped) | Order routes from 16 paths with 3-stage RKN4, then verify in 25-substep Verlet with 4-wide bit-exact gravity. | 7.7–11.7× faster opening aims, 2.31× faster mature aims, zero drift. |
-| [Learn which hits to trust](#which-hit-should-we-take) | A small neural network compares the best routes reusing their already-simulated paths. | Avoids fragile shots without 8 redundant simulations. |
+| [Use the leftover pull](#correct-the-flight-before-discovering-every-planet) | Smooth unexplained bends with an upper-triangular Kalman + matrix-free Bryson–Frazier pass and read them through a 1-cell register cursor. | 3.33× faster residual builds and ~95% fewer grid loads per flight. |
+| [Search while recharging](#route-reliability-and-wider-search) | Trace wave rays over 72-byte quadratic Taylor cells into a flat `u16` tile grid, cache the spatial `Wave` across opponent respawns, and prioritize round leaders. | 4.5× faster respawn wave compute (~45× lower cooldown wall latency), 2.23× less memory, higher live scoring. |
+| [Check the promising shots first](#where-faster-computation-helped) | Order routes from 16 paths with AVX2/NEON RKN4, then verify in 25-substep Verlet with bit-exact AVX2/NEON 4-wide gravity. | 2.31–3.11× faster gravity on x86_64, 7.7–11.7× faster opening aims, zero drift. |
+| [Learn which hits to trust](#which-hit-should-we-take) | Partition doomed targets *before* reranking so all 8 `HitModel` shortlist slots go to live targets, reusing their already-simulated paths. | Avoids fragile shots without 8 redundant simulations or wasted shortlist slots. |
 | [Aim for the middle](#which-hit-should-we-take) | Nudge the angle with short passage-truncated probes and check the rounded command again. | More room for error on a grazing hit at a fraction of the probe cost. |
-| [Race the shots already flying](#which-hit-should-we-take) | Forecast who will reach each player first in a single zero-allocation pass with per-tick bounding boxes. | 81 → 37 wasted shots in replay and 3.51× lower worst-case forecast latency. |
-| [Save energy for a better chance](#when-speed-costs-time) | Require more energy for a speculative shot than for a predicted hit. | A miss needn't empty the tank. |
-| [Count the wait](#when-speed-costs-time) | Compare recharge plus flight time and save energy on the first blind duel shot. | An earlier arrival or an earlier second attempt. |
+| [Race the shots already flying](#which-hit-should-we-take) | Forecast who will reach each player first using worker-local incremental `FlightPaths` (deliberate + debris) with per-tick bounding boxes. | 81 → 37 wasted shots in replay and 55–128× faster warm forecast bursts (`1,279 → 10 µs` p50). |
+| [Save energy for a better chance](#when-speed-costs-time) | Curb high-speed energy dumps strictly above `v = 12` (disabled when doomed or in the last 3 s), add 16-slot and round-end hazards, and hold fallback approaches until 15 energy. | −0.88 `energy/shot`, +11.8% live `kills/100e`, and +4.83 `kills/min` in targeted 18-pair ablation. |
+| [Count the wait](#when-speed-costs-time) | Compare recharge plus flight time, wake every +1 energy (`ENERGY_STEP = 1`), and save energy on the first blind duel shot. | An earlier arrival or an earlier second attempt. |
 | [Send just before the energy arrives](#firing-on-time) | Learn the server clock and predict the first affordable step. | Less delay between being able to fire and actually firing. |
-| [Stop obsolete work](#firing-on-time) | Read the network during search and cancel an aim when players move. | Less time aiming at an empty spot. |
-| [Share the arithmetic](#speeding-up-the-inner-loops) | Fuse field + Jacobian, drop 3 zero Kalman states on thinned paths, tree-fold QR, and cache distance transforms. | 27–30% less estimator CPU and −78% p90 lag with 11-digit identical accuracy. |
+| [Stop obsolete work](#firing-on-time) | Read the network during search, cancel an aim when players move, and ignore own-debris / own-kill `ShotFin` so kills don't abort a fresh aim right before respawn. | Less time aiming at an empty spot and no wasted post-kill re-aims. |
+| [Share the arithmetic](#speeding-up-the-inner-loops) | Fuse field + Jacobian, bridge 3-pt and 49-pt with exact 7-pt split Gauss–Radau (−98.7% grazing fallbacks), use AVX2/NEON LM QR, and cache distance transforms. | 2.35–3.21× faster 60p `eval` and 4.20× faster 120p `eval` than Wave-1 (168/168 recall, 0 spurious). |
 | [Save the history once](#keeping-the-game-responsive) | Record new events in the background and remember which ones each decision saw. | 30.73 → 10.04 MiB for one recorded minute. |
 | [Spot a new map](#keeping-the-game-responsive) | Watch for a sudden reshuffle of the players. | All 294 recorded map changes detected without seeing the planets. |
 | [Budget every byte](#keeping-the-game-responsive) | Omit unchanged settings and recheck shorter angles when credit runs low. | Room to send a good shot on a rate-limited connection. |
@@ -74,10 +74,12 @@ that changed along the way and the parts worth keeping.
   missed the time needed to afford the shot and the risk of losing a race.
 - **[Hand off at 96 paths on every machine](benchmarks.md#live-policy-comparisons).**
   The fresh sketch bought time for the ordinary fit to catch up.
-  A single client still hands off at 96 with four or more available
-  hardware threads. With fewer threads, the ordinary fit sometimes
-  lagged behind. The bot now keeps redrawing on those machines and
-  can switch back and forth.
+  With Wave-2 (`623d48d`), a quiet ordinary map (`ScaleBelowThreshold`) can
+  now take over as early as **48 paths** and pause background sparse refits
+  while ordinary stays quiet. With four or more hardware threads, a single
+  client still switches permanently to ordinary by 96 paths; with fewer
+  threads, it can still fall back to warm-started sparse if ordinary's
+  residual flares up again.
 
 An older [optional aiming mode](runtime-contracts.md#aim-dispatch-and-background-work)
 still offers a useful comparison. It prepares routes to individual
@@ -94,9 +96,11 @@ layouts. Neither became the default.
 
 ## Dead ends and reversed ideas (so we don't repeat them)
 
-Several reasonable-looking Wave-1 optimizations failed in measurement — some
-even won offline before breaking in live play. Recording them here prevents
-anyone from re-implementing the same traps.
+Several reasonable-looking Wave-1 and Wave-2 optimizations failed in
+measurement — some even won offline before breaking in live play. Recording
+them here prevents anyone from re-implementing the same traps.
+
+### Wave-1 rejected sub-hypotheses
 
 | Idea tried | What happened | Why it failed (and what we do instead) |
 | --- | --- | --- |
@@ -109,6 +113,22 @@ anyone from re-implementing the same traps.
 | **Unblocking low-energy (`< 15`) fractional fallback + pure `miss_distance` fractional seeding** | Lost **−17 true hits** across 5 captures (1,179 → 1,162). | Firing low-probability 120–150 tick speed-6 shots burns the energy needed for real hits; waiting for `APPROACH_MIN_ENERGY` (15) preserves the energy budget. |
 | **Unconditional Rayon parallelism in `in_flight::predict_kills` (`shots >= 4`)** | Caused **22.6 ms** cold-pool latency spikes, broke `--threads 1` isolation, and worsened `choose_ms` p95 (**197 → 266 ms**). | Spawning work on the global Rayon pool for small in-flight batches adds wakeup jitter and steals threads from single-thread budgets; single-pass zero-allocation `simulate_first_future_hit` beat it serially without spikes. |
 | **Per-planet bilinear quadtree (`d >= 120`) vs 72-byte quadratic Taylor (`d >= 90`)** | Bilinear lost **−53** cached routes on `prepared-verify`, whereas quadratic Taylor **gained +15** cached routes and filled faster. | Linear interpolation across a 30-unit cell misses the curvature of inverse-square gravity at medium distances; storing the 9-coefficient center Taylor expansion captures both slope and curvature in one compact cache-friendly struct. |
+
+### Wave-2 rejected and non-default sub-hypotheses
+
+| Idea tried | What happened | Why it failed (and what we do instead) |
+| --- | --- | --- |
+| **`f32` NEON in `src/strategy/screen.rs`** | Sped up isolated `planet_acceleration` **1.65×** (16.41 → 9.97 ns) with 0/740 choice diffs, but produced **zero end-to-end `prepared-verify` win** while adding 3 `Vec<f32>` allocations and cross-arch precision drift. | `Screen::passage` is only ~2.5% of `search_us`. Kept `f64` NEON/AVX2 SIMD (`8aa5e5f`) with portable fallback. |
+| **Naive 1-pt quadrature on full paths & any `< 3pt` (`1pt`/`2pt`) tier on thinned paths (`window.rs`)** | On full paths, banded $D^{-1}$ double-integration amplified 1-pt curvature error up to **250σ whitened L2** ($\Delta\chi^2 = 63,000$); even tightened `2pt` (`C=5, min=250`) or thinned `1pt` perturbed a borderline `capture:186` birth (`24 → 21/24`). | Second-difference whitening magnifies low-frequency quadrature bias on smooth arcs. Kept unified `3pt(60, 5.6v) + 7pt split Gauss–Radau(20, 2.2v) + 49pt` (`6510060`) with a branchless whole-path 3-pt fast loop. |
+| **Hooke–Jeeves exponential/diagonal search and `step > 0.05` stopping in `noise.rs`** | Broke dyadic `Series::cache` grid reuse and shifted the ridge optimum on `capture:186`, dropping 60p recall **24 → 21/24**. | Non-dyadic steps miss cached exact-bit likelihood evaluations and stop short along the Matérn-3/2 ridge. Kept bounded dyadic coordinate sweeps (`12` at `step >= 1`, `3` below) + above-floor white guard (`c73af71`). |
+| **Unconditional single-step GN stopping (`small_steps >= 1`) in `fit.rs`** | Converged prematurely on 3-planet starts before the basin settled. | One small damped step can occur while trust-region damping is adjusting. Kept `warm_settled` (`used <= 3`) + 2 consecutive small steps (`<= 5e-4`) (`c73af71`). |
+| **Flat linear `velocity_cost_ticks = 1.5` + 5° RKN4 screen (`H1`)** | Won offline (+2 hits, +19.2% `hits/100e`), cut live `energy/shot` by `−0.44` (11.1 → 10.7), and raised `shots/min` +3.25 (90.8 → 94.1), **but dropped `kills/launch` 0.504 → 0.489 (−1.5 pp) and `kills/min` 46.0 → 45.9 (−0.08, 10W/8L)** across 18 Jolly pairs. | A flat linear cost penalizes cheap, high-accuracy `v <= 12` shots alongside wasteful dumps. Strictly outperformed by `1C` (`197aeb6`)'s nonlinear `> 12` hinge (+4.83 `kills/min`, +4.66 pp `kills/launch`). |
+| **Cheap short fractional rescue (`H2`)** | Zero change on `prepared-verify` and `−0.01 avg_v` on `eval`. | Short (`<= 45`-tick) corridors already span at least 1° and are reliably hit by integer angles. |
+| **Extra estimator headroom (`slices_per_path = 8`, `sparse_bridge@160`, `H4`) on 1 worker** | Hurt 1-worker (2-CPU Jolly default) `schedule` recall (**95.0% → 93.8% / 87.9%**), helping only at `>= 2` estimator workers (97.5% / 97.1%). | Spending extra discovery slices on a single worker starves timely publication and full refits under arrival load. Not enabled globally. |
+| **Hard `LOW_ENERGY_MIN_HIT_PROB = 0.15` gate, `ENERGY_RESERVE = 25`, `energy_value > 0`, and shorter `HORIZON_TICKS` (60 → 30/15)** | Hard probability gate inside `rank_hits` triggered fallback to full search (p95 **121 → 219 ms**, **−2** hits); `ENERGY_RESERVE` and `energy_value > 0` strictly worsened `hits/100e`; shorter `HORIZON_TICKS` broke low-energy pre-aiming (**−107** shots). | Hard gates inside shortlist ranking destroy valid cheap hits and trigger expensive fallbacks, while shrinking the recharge horizon blinds the bot to soon-affordable hits. Kept `HORIZON_TICKS = 60` and soft nonlinear `ScoreContext` penalties (`197aeb6`). |
+| **Unprojected initial mass, 300-row dictionary, `30u` exclusion radius, and mid-window opening checkpoints (`10, 20`) in `sparse.rs` / `opening.rs`** | Unprojected initial mass raised spurious planets (**6.3 → 8.5**); 300-row dictionary was **1.9× slower** and dominated by `fit_with_prev + 35u`; `30u` exclusion admitted illegal overlaps (`< 35`); checkpoints `10, 20` delayed `12, 24` under bursty arrivals (**19W/9T/2L** vs **21W/9T/0L**). | Kept projected initial ranking on 160 rows, `35.0`-unit exclusion (matching legal minimum `r_min + r_min - 5`), `fit_with_prev`, and checkpoints `3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96` (`623d48d`). |
+
+> **Promising follow-up (not a dead end): H3 — Cross-Map Agreement Reranking (`sparse` vs `ordinary`).** Scoring candidate hits by whether the independent sparse and ordinary maps agree on the victim gained **+16 true hits** on `eval` and **+3** on `reuse` offline with **zero energy inflation**. It is queued as a clean future live-testing follow-up rather than discarded.
 
 ## Learning the map
 
@@ -354,6 +374,17 @@ The first blind shot is different. With no map or trajectory coverage,
 saving energy brings the next attempt forward. The [speed cap](benchmarks.md#live-policy-comparisons)
 did exactly that. A slower projectile also finishes later, so the second
 shot may still go out before the bot learns from the first.
+
+Even once the map is known, paying extra energy for a marginal speed gain can
+starve later kills. A flat linear penalty on launch velocity (`H1`) cut energy
+per shot, but it also discouraged cheap, reliable `v <= 12` shots and left
+live `kills/min` flat. Instead, Wave-2 (`197aeb6`) applies a **nonlinear
+excess-speed hinge** of `2.0 ticks/energy` strictly above `v = 12`, turning it
+off when the bot is imminently doomed (`own_doom >= 0.25`) or in the final
+three seconds of a round — alongside a 16-slot ring-buffer eviction hazard
+past 100 flight ticks and a soft `+200`-tick penalty for shots that would
+arrive after the buzzer. In the [18-pair Jolly ablation](benchmarks.md#targeted-live-18-pair-ablation-on-jolly-c73af71-baseline),
+that policy (`1C`) lifted `kills/launch` by +4.66 pp and `kills/min` by +4.83.
 
 ### Firing on time
 

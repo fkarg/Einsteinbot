@@ -24,11 +24,11 @@ and how we check the difference. For the broader story, start with
 
 | Pick a problem | Inside the implementation |
 | --- | --- |
-| [Fire on the right step](#fire-on-the-right-step) | Clock drift, early commands, socket wakeups and shorter angles |
-| [Search before we can shoot](#search-before-we-can-shoot) | Quadratic Taylor cells, flat tile grids, single-pass forecasts and trajectory reuse |
-| [Make a flight cheaper](#make-a-flight-cheaper) | Three-stage RKN4, four-wide bit-exact gravity and a one-cell register cursor |
-| [Keep up with incoming shots](#keep-up-with-incoming-shots) | Interruptible fits, matrix-free smoothing, cached distance transforms and precomputed fog |
-| [Fit more map with less arithmetic](#fit-more-map-with-less-arithmetic) | Fused Jacobians, two-state filters, cheap death screening and a de-subsidized sparse bridge |
+| [Fire on the right step](#fire-on-the-right-step) | Clock drift, early commands, socket wakeups, post-kill guards and shorter angles |
+| [Search before we can shoot](#search-before-we-can-shoot) | Respawn-cached waves, quadratic Taylor cells, incremental forecasts and energy-aware ranking |
+| [Make a flight cheaper](#make-a-flight-cheaper) | Three-stage RKN4, AVX2/NEON bit-exact gravity and a one-cell register cursor |
+| [Keep up with incoming shots](#keep-up-with-incoming-shots) | Warm-started sparse openings, interruptible fits, sparse Kalman + matrix-free smoothing and cached distance transforms |
+| [Fit more map with less arithmetic](#fit-more-map-with-less-arithmetic) | 7-pt split Gauss–Radau, bounded noise sweeps, QR-triangle evidence reuse, physical GN stopping and AVX2/NEON LM QR |
 
 The measurements below come from different builds and workloads. Each
 answers a local question. Adding the savings together would count some
@@ -68,12 +68,26 @@ a lower bound and we ask for a fresh reading. Together, the new clock,
 energy accounting and removal of a wait for a fresher map took median
 launch delay from **42 steps to one** in [four local pairs](benchmarks.md#live-targeting).
 
-**Wake the network thread from the aiming thread.** A worker may finish
-while the network thread is waiting for data. The [session](../src/client/wake.rs)
-can wait on both the server socket and a local socket connected to the
-worker, with a timeout for the next timer check. If both sockets are
-ready, game events go first. A respawn can invalidate a result that
-finished microseconds earlier.
+**Wake the network thread from the aiming thread — and don't cancel on your own kill.**
+A worker may finish while the network thread is waiting for data. The
+[session](../src/client/wake.rs) can wait on both the server socket and a
+local socket connected to the worker, with a timeout for the next timer check.
+If both sockets are ready, game events go first. A respawn can invalidate a
+result that finished microseconds earlier.
+
+Two small Wave-2 firing refinements keep the bot responsive without thrashing
+([`firing.rs`](../src/firing.rs), [`client.rs`](../src/client.rs)):
+
+- *Wake every single energy point (`ENERGY_STEP` 2.0 → 1.0).* After a search
+  that finds no shot, re-checking every +1 horizon energy instead of +2 lets
+  the bot spot newly affordable cheap shots 15 ticks sooner at rate 4.
+- *Ignore own debris and own-kill `ShotFin`.* When one of our own projectiles
+  finishes, the client normally drops a held shot and re-aims because our
+  in-flight race just changed. But when our shot finishes by **killing** an
+  opponent (endpoint within 4.5 units of another player) or is just debris,
+  the victim's respawn packet is about to arrive milliseconds later anyway.
+  Guarding `own_projectile_finished` against own debris and own kills stops
+  the bot from aborting a live search only to cancel it again on respawn.
 
 **Spend bytes like energy.** The server can disconnect a client that
 exhausts its 512-byte allowance. The [client](../src/rate_limit.rs)
@@ -146,16 +160,55 @@ accounted for much of the remaining wave overhead:
   retained wave memory **2.23×** (4,649 to 2,089 KB) and total wave build
   **1.79×** (414.7 to 231.8 ms across 20 live-density cases, gaining +7 oracle
   hits).
+- *Respawn-cached spatial waves* ([`wave.rs`](../src/wave.rs),
+  [`routes.rs`](../src/client/routes.rs)): when an opponent respawns, our
+  launch position and the gravity field have not changed — only the targets we
+  look up in the finished tile grid moved. `WaveCache` (keyed per `own_id` on
+  `(epoch, life_generation, belief_version, origin, samples, planets,
+  ResidualCorrection::same_field)` plus `SpawnCells::covers_targets`) now
+  reuses the entire spatial `Wave` across opponent respawns, skipping
+  `SpawnCells`, quadtree construction, the 4,896-ray trace, and the 9× duty
+  cooldown. That cuts wave compute **4.5×** (15.89 to 3.51 ms) and wall latency
+  during cooldown by **~45×**, while `Wave::shortlist_tiers_with_priority`
+  ensures inferred round leaders always make the shortlist.
 
-**Forecast flying shots in one pass.** Before firing, the bot simulates every
-shot already in the air to see whether a target is about to die anyway. Earlier
-code could restart a projectile's simulation up to three times as it stepped
-past elapsed ticks and checked roster collisions. A zero-allocation single-pass
-[`simulate_first_future_hit`](../src/simulation.rs) and per-tick bounding boxes
-on `ProjectilePath` in [`in_flight.rs`](../src/in_flight.rs) check each
-in-flight shot once and cull substeps whose box cannot reach a player. Across
-290 decisions on capture 186, every choice and hit stayed 100% identical while
-worst-case forecast latency dropped **3.51×** (15.1 to 4.3 ms).
+**Forecast flying shots once, then extend them tick by tick.** Before firing,
+the bot simulates every shot already in the air to see whether a target is
+about to die anyway. Earlier code could restart a projectile's simulation up
+to three times as it stepped past elapsed ticks and checked roster collisions.
+A zero-allocation single-pass [`simulate_first_future_hit`](../src/simulation.rs)
+and per-tick bounding boxes on `ProjectilePath` in [`in_flight.rs`](../src/in_flight.rs)
+cut worst-case forecast latency **3.51×** (15.1 to 4.3 ms) with 100% choice
+parity. Wave-2 (`db0ff51`) goes a step further with a worker-local
+self-validating `FlightPaths` cache (covering both deliberate shots and debris
+via `FlightKey::of_any`) and bit-exact incremental `ProjectilePath::extend`
+from the saved `end_state`. On `capture:186` it maintains **100% replay
+parity**, runs **1.03×** faster even under 97.6% cold misses, and speeds up
+warm forecast bursts **55–128×** (1,279 to 10 µs p50).
+
+**Curb expensive speed dumps without starving cheap shots.** Faster shots
+shrink flight time, but paying 18–25 energy when a 10–12 energy shot also hits
+empties the tank for the next kill. A flat linear velocity penalty (`H1`) cut
+energy per shot yet penalized reliable `v <= 12` shots too. Instead,
+[`strategy.rs`](../src/strategy.rs) (`197aeb6`) adds a context-aware
+`ScoreContext` penalty to both heuristic and learned rankings:
+
+- *Nonlinear excess-speed hinge:* `2.0 ticks/energy` strictly above `v = 12`,
+  turning **off** automatically when we are imminently doomed
+  (`own_doom >= 0.25`) or in the final 3 seconds of a round (when unspent
+  energy is forfeited).
+- *16-slot ring-buffer eviction & round-end hazards:* `+1.0 tick` per flight
+  tick past 100 (where the server's 16-slot projectile ring buffer and rival
+  races accelerate) plus a soft `+200`-tick penalty if predicted arrival
+  overshoots `round_time_left_ms + 250 ms`.
+- *Cleaner shortlists:* wave hints are pre-filtered for `race_safe` (no own hit
+  pending, not rival-doomed) and sorted by `ScoreContext` before `.take(12)`,
+  and doomed victims are partitioned out *before* `HitModel` reranking so all
+  eight neural shortlist slots evaluate live targets.
+
+In an 18-pair Jolly ablation against `c73af71`, these targeting and firing
+changes (`1C`) raised `kills/launch` by **+4.66 pp** (0.482 to 0.529) and
+scoring by **+4.83 kills/min** (43.6 to 48.4) while trimming focal CPU.
 
 **Use a miss as a measuring instrument.** Suppose a real shot passed
 six units above a player. Our map got the bend wrong, yet it
@@ -206,13 +259,15 @@ because general differential equations depend on velocity as well as position.
 Gravity depends **only on position** ($x'' = a(x)$). A **3-stage 4th-order
 Runge–Kutta–Nyström (RKN4)** step in [`screen.rs`](../src/strategy/screen.rs)
 reaches the same 4th-order accuracy with **25% fewer force calls**, reusing the
-cached launch acceleration on tick 0, 4-wide single-division gravity and
-squared-distance target filters. Screening also accounts for recharge
-`wait_ticks` and now turns on after just **16 fitted paths** instead of 96.
-Combined with trajectory reuse, opening decisions (16–95 paths) sped up
-**7.7–8.2×** at median (34.6 to 4.3 ms) and **11.7×** at p95 (75.5 to 6.4 ms)
-with identical oracle hits. A bad ordering can still hide a better shot, because
-exact verification only checks what rises to the top.
+cached launch acceleration on tick 0, 4-wide single-division gravity (with
+runtime-dispatched `x86_64` AVX2 4-wide `f64` at 13.19 ns/call / 0.61 ms/sweep,
+`aarch64` `f64` NEON FMA, and a clean portable fallback) and squared-distance
+target filters. Screening also accounts for recharge `wait_ticks` and now turns
+on after just **16 fitted paths** instead of 96. Combined with trajectory reuse,
+opening decisions (16–95 paths) sped up **7.7–8.2×** at median (34.6 to 4.3 ms)
+and **11.7×** at p95 (75.5 to 6.4 ms) with identical oracle hits. A bad ordering
+can still hide a better shot, because exact verification only checks what rises
+to the top.
 
 **Share a distance.** For each planet, the squared distance to its centre
 tells us whether we hit the disk. We also need that distance to compute
@@ -220,27 +275,31 @@ gravity. Fusing those loops saved a second walk over the planets. Across
 [324 replay decisions](experiment-guide.md#speeding-up-the-inner-loops)
 the choices stayed the same and the 95th percentile fell from 270 to 247 ms.
 
-**Compute four planets at once, sum them one by one.** Floating-point addition
-is not associative: reordering `a + b + c + d` can flip the last bit, and a
-single bit near a planet grazing edge can change whether a verified shot hits.
-For maps with 8 to 64 planets, [`GravitySoa`](../src/map.rs) copies planet
-coordinates, masses and squared radii into four aligned stack arrays (`xs`,
-`ys`, `masses`, `radii_sq`). On each substep the CPU computes four planets'
-distances, collision flags (branchless NEON masks on Apple Silicon / `aarch64`,
-portable 4-wide loop elsewhere) and force vectors in parallel, then adds those
-four forces into `(rx, ry)` strictly in server order `0, 1, 2, 3, …`:
+**Compute four planets at once, sum them one by one — with AVX2 and NEON.**
+Floating-point addition is not associative: reordering `a + b + c + d` can flip
+the last bit, and a single bit near a planet grazing edge can change whether a
+verified shot hits. For maps with 8 to 64 planets, `#[repr(C, align(32))]`
+[`GravitySoa`](../src/map.rs) copies planet coordinates, masses and squared
+radii into four aligned stack arrays (`xs`, `ys`, `masses`, `radii_sq`). On
+each substep the CPU computes four planets' distances, collision flags and
+force vectors in parallel — dispatching at runtime to a strictly non-FMA
+`x86_64` AVX2 kernel, an `aarch64` NEON kernel (including a 2-wide NEON tail),
+or an architecture-independent portable 4-wide fallback — then adds those four
+forces into `(rx, ry)` strictly in server order `0, 1, 2, 3, …`:
 
 ```text
-parallel lanes (no reordering risk):   [p0, p1]  and  [p2, p3]  →  dx, dy, d², √d², a0..a3
+parallel lanes (no reordering risk):   AVX2 [p0..p3] or NEON [p0, p1] + [p2, p3] → dx, dy, d², √d², a0..a3
 strict server-order sum (bit-exact):   (((rx + a0) + a1) + a2) + a3
 ```
 
 Because each individual operation matches IEEE-754 without FMA contraction and
 the accumulation order never changes, every trajectory is **bit-for-bit
-identical** to the scalar server loop across 0–64 planets while running
-**1.49× faster** than scalar (and **1.27× faster** than the earlier paired
-loop) on 24 planets. Maps outside `GravitySoa`'s range still fall back to the
-per-worker [paired calibration loop](../src/simulation/gravity.rs).
+identical** to the scalar server loop across 0–64 planets. On Jolly (Ryzen 9
+9950X3D), the AVX2 kernel sped up `GravitySoa` **3.11×** on independent calls
+(71.64 to 23.00 ns/call) and **2.31×** on dependent trajectory steps (74.60 to
+32.33 ns/call); on Apple M4 (`aarch64`), NEON runs **1.49× faster** than scalar.
+Maps outside `GravitySoa`'s range still fall back to the per-worker
+[paired calibration loop](../src/simulation/gravity.rs).
 
 **Keep the residual tile in registers.** A projectile moves less than a unit
 per substep, while the residual correction lives on a 15-unit grid. That means
@@ -332,15 +391,18 @@ and 228 to 203 ms on Jolly. Every nearest-point index matched.
 Building on that, three exact caching changes removed almost all remaining
 bookkeeping overhead during publication:
 
-- **Smooth backwards without inverting a matrix.** Building the residual
-  correction needs the smoothed unexplained pull at every tick along every
-  observed path. The textbook Rauch–Tung–Striebel (RTS) backward pass solves
-  a 5×5 linear system (`P_pred⁻¹`) at every row — roughly **24,000 Cholesky
-  or SVD solves per publish** on a busy map. The mathematically identical
-  **Bryson–Frazier adjoint smoother** in [`residual.rs`](../src/estimator/residual.rs)
-  propagates a 5-element adjoint vector backward with **zero matrix
-  inversions** (~15 FLOPs/row), reusing the forward Kalman gains and sharing
-  process transitions across `x` and `y`. Combined with active-cell blurring
+- **Smooth backwards without inverting a matrix — and skip zero Kalman columns.**
+  Building the residual correction needs the smoothed unexplained pull at every
+  tick along every observed path. The textbook Rauch–Tung–Striebel (RTS)
+  backward pass solves a 5×5 linear system (`P_pred⁻¹`) at every row — roughly
+  **24,000 Cholesky or SVD solves per publish** on a busy map. The
+  mathematically identical **Bryson–Frazier adjoint smoother** in
+  [`residual.rs`](../src/estimator/residual.rs) propagates a 5-element adjoint
+  vector backward with **zero matrix inversions** (~15 FLOPs/row), reusing the
+  forward Kalman gains and sharing process transitions across `x` and `y`.
+  Combined with an upper-triangular sparse 5×5 Kalman update in
+  [`noise.rs`](../src/estimator/noise.rs) / [`residual.rs`](../src/estimator/residual.rs)
+  (exploiting the structural identity `p[0..4][4] == 0`), active-cell blurring
   and a `d²` Matérn lookup table, `residual_correction` sped up **3.33×**
   (419.9 to 125.9 ms on a 160-path replay of capture 186).
 - **Cache the empty-space map and shrink the transform.** The estimator used
@@ -359,32 +421,89 @@ bookkeeping overhead during publication:
   **2.76×** faster (0.478 to 0.173 ms) and `Fog::pull_at` **2.98×** faster
   (12.29 to 4.13 µs, bit-exact).
 
+**Warm-start the opening sketch from path 3 and hand off quietly at 48.** The
+background sparse worker used to wait until path 5, rebuild every checkpoint
+from an empty map, and keep running at paths 60, 96, 128, … even after the
+ordinary estimator had already converged. Wave-2 (`623d48d`) changes both
+halves of that lifecycle:
+
+- *Warm-start and tighter geometry* ([`sparse.rs`](../src/estimator/sparse.rs)):
+  `fit_with_prev` warm-starts each checkpoint from the previous sparse map with
+  a `2e-8` fast-path, `Dictionary` lowers its exclusion radius from 48 to
+  `35.0` units (matching the legal minimum `r_min + r_min - 5`), and `Refined`
+  mode resolves any pair overlaps via `resolve_overlaps`. Together these cut
+  sparse solve time **2.73×** overall (674.8 to 246.9 ms) and **15–22×** at
+  `n >= 32` (down to 2.6–5.0 ms) while raising `n = 96` hit rate from 88.0% to
+  99.0% and cutting explored RMSE 100×.
+- *Earlier checkpoints and quiet handoff* ([`opening.rs`](../src/client/opening.rs),
+  [`live_map.rs`](../src/live_map.rs)): opening checkpoints now start at
+  `3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96`, lifting hits **+30%** at
+  `< 16` paths and **+15%** at `< 96` (**21W/9T/0L** across 30 captures even at
+  2× latency). Once the round reaches `QUIET_HANDOFF_PATHS = 48` and ordinary
+  reports `ScaleBelowThreshold`, aiming switches to ordinary and background
+  sparse dispatch pauses while ordinary stays quiet (336/336 hits, −30–68% late
+  sparse CPU).
+
 ## Fit more map with less arithmetic
 
-**Spend samples where gravity changes quickly.** To explain a bend, the
-ordinary estimator needs a weighted average of gravity along a short
-piece of the observed flight. Close to a planet it evaluates all 49
-sample positions. A distant planet's pull changes smoothly enough to
-use three. Their positions and weights preserve how the original average
-responds to constant, quadratic and fourth-degree terms. Symmetry takes
-care of odd powers.
+**Bridge 3 points and 49 points with 7-point split Gauss–Radau.** To explain a
+bend, the ordinary estimator needs a triangle-weighted average of gravity along
+a two-tick stretch of the observed flight. Previously it only had two gears:
+a cheap **3-point** rule for distant planets (`> 60` units) and a full
+**49-point** sum for every closer pass. Even a planet 25–55 units away paid for
+all 49 evaluations.
 
-This decision is made **per planet**. The same bend can cost 49 samples
-for one planet and three for each of its neighbours. The sparse solver
-uses its own three-point approximation throughout. [Derivation and distance rule](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
+Wave-2 ([`window.rs`](../src/estimator/window.rs), `6510060`) inserts an exact
+closed-form **7-point split Gauss–Radau** middle tier on the discrete
+velocity-Verlet half-triangle (exact through degree 6 on `[-1, 0]` and `[0, 1]`
+separately):
 
-**Learn the error before correcting it.** A string of ten consecutive
-leftward errors might be one missing pull. Treating them as ten
-independent surprises can make a new planet look irresistible. The
-ordinary solver measures the errors on a new path before fitting it
-and learns how far similar errors tend to persist.
+```text
+distance d from row centre:
+  d >= max(60, 5.6v)   →  3-point rule  (whole-path branchless fast loop when planet clears bbox)
+  d >= max(20, 2.2v)   →  7-point split Gauss–Radau  (shares all 3 interior Hermite nodes across adjacent rows = 48 B/row)
+  closer grazing pass  →  49-point discrete Verlet sum  (−98.7% fewer fallbacks)
+```
 
-The arithmetic has a shortcut too. The search revisits the same guesses
-for the strength, length scale and independent part of that noise.
-Each [series](../src/estimator/noise.rs) remembers its score for the
-exact bit patterns of those three numbers. Nearby values get separate
-entries. The [penalty for adding a planet](estimator-and-targeting.md#4-model-selection-how-many-planets)
-then weighs improved fit against the extra freedom of a new centre and radius.
+Because the three interior nodes `[0.5 - δ, 0.5, 0.5 + δ]` are symmetric around
+each tick midpoint, interval `s` serves both row `s - 1` (right half) and row
+`s` (left half in reverse). Paired with a whole-path branchless 3-pt fast loop
+(testing the planet once against the path's bounding box), single-division
+`inv_r`, and precomputed Hermite tangents, this cut 49-pt fallbacks by
+**−98.7%**, reduced uncontended 7-world `eval` CPU by **−4.8%** while lifting
+recall (`159 → 164/168`) and cutting spurious planets (`6 → 1`), and cut
+`sched1` window time by **−67.5%** (`oq_ratio −10.0%`). The sparse solver uses
+its own three-point parabola rule throughout.
+[Derivation and distance rule](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
+
+**Stop noise ridge zig-zagging, reuse LM triangles, and stop GN physically.**
+Once Wave-1 squeezed out the big matrix-free and death-trial savings, 120-path
+profiling exposed three surprisingly quiet time sinks:
+
+1. *Bounded noise sweeps* ([`noise.rs`](../src/estimator/noise.rs)): the
+   Matérn-3/2 noise likelihood has a long diagonal ridge between scale `s` and
+   length `l`, so unconstrained coordinate search zig-zagged for up to 200
+   evaluations per step. Bounding per-level coordinate sweeps (`12` at
+   `step >= 1`, `3` below) and adding an above-floor white-noise guard stops
+   the zig-zagging while preserving the dyadic `Series::cache` grid — speeding
+   up `Part::Noise` **12.2×** in 120-path `eval` and **4.5–6.1×** in paced
+   `schedule`.
+2. *QR-triangle reuse and lazy covariance for evidence* ([`fit.rs`](../src/estimator/fit.rs),
+   [`search.rs`](../src/estimator/search.rs), [`audit.rs`](../src/estimator/audit.rs)):
+   scoring a converged LM fit used to re-evaluate the entire Jacobian just to
+   form $H = J^\top J$, and `log_evidence` inverted the full $3K \times 3K$
+   posterior covariance even when only the scalar log-evidence was needed.
+   Reusing LM's already-folded QR triangle (`evidence_after`), switching
+   standalone `information_and_chi2` to direct blocked `gemm_tr`, and computing
+   covariance lazily sped up `Part::Evidence` **12.3×**.
+3. *Physical Gauss–Newton stopping and zero-alloc resume* ([`fit.rs`](../src/estimator/fit.rs),
+   [`mod.rs`](../src/estimator/mod.rs)): polishing already-settled planets used
+   to burn extra iterations chasing sub-millipixel parameter moves. Stopping
+   once a warm fit settles (`warm_settled`) or two consecutive physical steps
+   stay below `5e-4`, plus making `resume_polish` zero-allocation, sped up
+   `Part::Polish` **5.5×** and `Part::BirthJoint` **9.8×**. Together these
+   `c73af71` changes cut total 120-path `eval` CPU **3.04×** (237.0 to 78.1 s)
+   with identical **168/168** recall.
 
 **Ask whether an existing planet could do the job — in two stages.** The
 sparse solver tests possible centres on a grid. A strong match to the
@@ -470,9 +589,13 @@ blocks by QR. Three exact shortcuts cut 60-path single-thread estimator CPU by
   45 ms/path, 1 thread), p90 publication lag dropped **78%** (77.9 to 17.2 ms).
 
 Even the humble dot product gets special treatment. One running sum
-makes every addition wait for the previous one. The solver maintains
-eight partial sums and combines them at the end. This changes rounding
-order, a freedom the server-matching gravity loop deliberately avoids.
+makes every addition wait for the previous one. [`lm.rs`](../src/estimator/lm.rs)
+dispatches `dot`, `axpy`, `dot4` and `axpy4` at runtime to `x86_64` AVX2+FMA
+or `aarch64` NEON FMA kernels — speeding up `eval` **1.068×** on Apple M4 and
+**1.22×** on Jolly (`eval synth:7001:24`, 3.94 to 3.23 s, 11-digit identical
+RMSE) — with a clean portable 8-accumulator fallback elsewhere. This freedom
+to reorder sums is something the server-matching gravity loop deliberately
+avoids.
 
 **Don't try to delete rock-solid planets.** After a birth (or at the cap), the
 ordinary estimator checks whether removing a weak planet improves evidence.
