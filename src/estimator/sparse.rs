@@ -682,7 +682,7 @@ impl Dictionary {
             if !p.iter().all(|s| {
                 let dx = pos.x - s.x;
                 let dy = pos.y - s.y;
-                dx * dx + dy * dy >= 48.0 * 48.0
+                dx * dx + dy * dy >= 35.0 * 35.0
             }) {
                 continue;
             }
@@ -758,7 +758,7 @@ impl Dictionary {
                     if !p.iter().all(|s| {
                         let dx = pos.x - s.x;
                         let dy = pos.y - s.y;
-                        dx * dx + dy * dy >= 48.0 * 48.0
+                        dx * dx + dy * dy >= 35.0 * 35.0
                     }) {
                         continue;
                     }
@@ -833,6 +833,44 @@ fn eval_cost_without_planet(soa: &RowsSoA, cur_error: &[f64], s: &Planet) -> f64
     cost
 }
 
+fn resolve_overlaps(
+    soa: &RowsSoA,
+    mut p: Vec<Planet>,
+    mut cur_error: DVector<f64>,
+    steps: usize,
+) -> (Vec<Planet>, DVector<f64>, f64) {
+    let mut cur_cost = cur_error.norm_squared();
+    loop {
+        let mut bad_pair = None;
+        'find: for i in 0..p.len() {
+            for j in 0..i {
+                let dx = p[i].x - p[j].x;
+                let dy = p[i].y - p[j].y;
+                let min_d = p[i].radius + p[j].radius - 5.0;
+                if dx * dx + dy * dy <= min_d * min_d {
+                    bad_pair = Some((i, j));
+                    break 'find;
+                }
+            }
+        }
+        let Some((i, j)) = bad_pair else {
+            break;
+        };
+        let ci = eval_cost_without_planet(soa, cur_error.as_slice(), &p[i]);
+        let cj = eval_cost_without_planet(soa, cur_error.as_slice(), &p[j]);
+        p.remove(if ci <= cj { i } else { j });
+        if p.is_empty() {
+            cur_cost = eval_error_soa(soa, &p, cur_error.as_mut_slice());
+            break;
+        }
+        let (q, next_err, next_cost) = adjust_soa(soa, p, steps);
+        p = q;
+        cur_error = next_err;
+        cur_cost = next_cost;
+    }
+    (p, cur_error, cur_cost)
+}
+
 /// Drop only planets deeply contradicted by surviving observed ticks (`margin = 10.0`),
 /// avoiding deleting slightly displaced real planets near grazing shots or quiet remote planets.
 fn prune_contradicted(
@@ -886,7 +924,75 @@ pub enum Mode {
     SingleStep,
 }
 
+fn discover_from(
+    rows: &[Row],
+    soa: &RowsSoA,
+    dict: &mut Dictionary,
+    mut p: Vec<Planet>,
+    project: bool,
+    steps: usize,
+) -> (Vec<Planet>, DVector<f64>, f64) {
+    let mut cur_error = DVector::zeros(2 * rows.len());
+    let mut cur_cost = eval_error_soa(soa, &p, cur_error.as_mut_slice());
+    'sources: while p.len() < 32 && cur_cost > rows.len() as f64 * 2e-7 {
+        let mut ranked = dict.rank(rows, &cur_error, &p, project);
+        for _ in 0..3 {
+            let Some(&(_, pos, mass)) = ranked.iter().max_by(|a, b| a.0.total_cmp(&b.0)) else {
+                break 'sources;
+            };
+            let mut trial = p.clone();
+            trial.push(planet(pos.x, pos.y, (10. * mass).cbrt()));
+            let (q, next_err, next_cost) = adjust_soa(soa, trial, steps);
+            if next_cost < cur_cost * 0.975 && admissible_discovery(rows, &q) {
+                p = q;
+                cur_error = next_err;
+                cur_cost = next_cost;
+                continue 'sources;
+            }
+            ranked.retain(|(_, x, _)| (x - pos).norm_squared() >= 75. * 75.);
+        }
+        break;
+    }
+    (p, cur_error, cur_cost)
+}
+
+fn finalize_candidate(
+    dense: &[Row],
+    dense_soa: &RowsSoA,
+    clearance: &[ShotTicks],
+    p: Vec<Planet>,
+    ref_steps: usize,
+) -> Option<(Vec<Planet>, f64)> {
+    if p.is_empty() {
+        return None;
+    }
+    let (refined, ref_err, _) = adjust_soa(dense_soa, p, ref_steps);
+    let (refined, ref_err, _) = if no_overlap_exact(&refined) {
+        (refined, ref_err, 0.0)
+    } else {
+        resolve_overlaps(dense_soa, refined, ref_err, 16)
+    };
+    if refined.is_empty() || !admissible_discovery(dense, &refined) {
+        return None;
+    }
+    let pruned = prune_contradicted(dense_soa, clearance, refined, ref_err, 16);
+    if pruned.is_empty() {
+        return None;
+    }
+    let mut buf = vec![0.0; 2 * dense_soa.len];
+    let cost = eval_error_soa(dense_soa, &pruned, &mut buf);
+    Some((pruned, cost))
+}
+
 pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
+    fit_with_prev(shots, &[], mode)
+}
+
+/// Fit fresh from `shots`, optionally reusing `prev` from an earlier checkpoint.
+/// When `prev` already explains the dense rows down to the noise floor, returns the
+/// polished map immediately; otherwise runs fresh discovery and also tries continuing
+/// from `prev` if `prev` outperforms a stalled fresh fit.
+pub fn fit_with_prev(shots: &[ShotObservation], prev: &[Planet], mode: Mode) -> Vec<Planet> {
     let (project, cap, steps) = match mode {
         Mode::Full | Mode::Refined => (true, 300, 24),
         Mode::Unprojected => (false, 300, 24),
@@ -899,50 +1005,91 @@ pub fn fit(shots: &[ShotObservation], mode: Mode) -> Vec<Planet> {
     } else {
         rows_uniform(shots, cap)
     };
-    let mut p = Vec::new();
     if rows.is_empty() {
-        return p;
+        return Vec::new();
     }
     let clearance = build_clearance(shots);
-    let mut dict = Dictionary::new(&rows, 160.min(cap));
     let soa = RowsSoA::from_rows(&rows);
-    let mut cur_error = DVector::zeros(2 * rows.len());
-    let mut cur_cost = eval_error_soa(&soa, &p, cur_error.as_mut_slice());
-
-    'sources: while p.len() < 32 && cur_cost > rows.len() as f64 * 2e-7 {
-        let mut ranked = dict.rank(&rows, &cur_error, &p, project);
-        for _ in 0..3 {
-            let Some(&(_, pos, mass)) = ranked.iter().max_by(|a, b| a.0.total_cmp(&b.0)) else {
-                break 'sources;
-            };
-            let mut trial = p.clone();
-            trial.push(planet(pos.x, pos.y, (10. * mass).cbrt()));
-            let (q, next_err, next_cost) = adjust_soa(&soa, trial, steps);
-            if next_cost < cur_cost * 0.975 && admissible_discovery(&rows, &q) {
-                p = q;
-                cur_error = next_err;
-                cur_cost = next_cost;
-                continue 'sources;
-            }
-            ranked.retain(|(_, x, _)| (x - pos).norm_squared() >= 75. * 75.);
-        }
-        break;
-    }
-
-    if p.is_empty() {
-        return p;
-    }
-
-    if matches!(mode, Mode::Refined) {
+    let dense_opt = matches!(mode, Mode::Refined).then(|| {
         let dense = rows_uniform(shots, 1200);
         let dense_soa = RowsSoA::from_rows(&dense);
-        let (refined, ref_err, _) = adjust_soa(&dense_soa, p.clone(), 24);
-        if admissible_discovery(&dense, &refined) {
-            return prune_contradicted(&dense_soa, &clearance, refined, ref_err, 16);
-        }
+        (dense, dense_soa)
+    });
+    let (eval_rows, eval_soa) = match &dense_opt {
+        Some((d, ds)) => (d.as_slice(), ds),
+        None => (rows.as_slice(), &soa),
+    };
+
+    // Fast path: polish `prev` first. If it already hits the noise floor on all evaluation rows,
+    // no fresh discovery pass is needed.
+    let warm = if !prev.is_empty() {
+        finalize_candidate(eval_rows, eval_soa, &clearance, prev.to_vec(), 16)
+    } else {
+        None
+    };
+    let floor = eval_soa.len as f64 * 2e-7;
+    let exact_floor = eval_soa.len as f64 * 2e-8;
+    if let Some((ref warm_p, warm_cost)) = warm
+        && warm_cost <= exact_floor
+    {
+        return warm_p.clone();
     }
 
-    prune_contradicted(&soa, &clearance, p, cur_error, steps)
+    let mut dict = Dictionary::new(&rows, 160.min(cap));
+    let (p, cur_error, _) = discover_from(&rows, &soa, &mut dict, Vec::new(), project, steps);
+
+    let fresh = if let Some((dense, dense_soa)) = &dense_opt {
+        finalize_candidate(dense, dense_soa, &clearance, p.clone(), 24).or_else(|| {
+            if p.is_empty() {
+                None
+            } else {
+                let fp = prune_contradicted(&soa, &clearance, p, cur_error, steps);
+                if fp.is_empty() {
+                    None
+                } else {
+                    let mut buf = vec![0.0; 2 * eval_soa.len];
+                    let cost = eval_error_soa(eval_soa, &fp, &mut buf);
+                    Some((fp, cost))
+                }
+            }
+        })
+    } else if p.is_empty() {
+        None
+    } else {
+        let fp = prune_contradicted(&soa, &clearance, p, cur_error, steps);
+        if fp.is_empty() {
+            None
+        } else {
+            let mut buf = vec![0.0; 2 * eval_soa.len];
+            let cost = eval_error_soa(eval_soa, &fp, &mut buf);
+            Some((fp, cost))
+        }
+    };
+
+    match (fresh, warm) {
+        (Some((fp, fc)), Some((wp, wc))) => {
+            if wc < fc * 0.95 {
+                // Fresh stalled relative to warm: try continuing discovery from warm to pick up
+                // any newly visible planets without losing warm's existing planets.
+                if wp.len() < 32 && wc > floor * 5.0 {
+                    let (cont, _, _) =
+                        discover_from(&rows, &soa, &mut dict, wp.clone(), project, steps);
+                    if let Some((cp, cc)) =
+                        finalize_candidate(eval_rows, eval_soa, &clearance, cont, 16)
+                        && cc < wc * 0.95
+                    {
+                        return cp;
+                    }
+                }
+                wp
+            } else {
+                fp
+            }
+        }
+        (Some((fp, _)), None) => fp,
+        (None, Some((wp, _))) => wp,
+        (None, None) => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1038,5 +1185,42 @@ mod tests {
             5.0
         ));
         assert!(admissible_full(&clearance, &[planet(150., 230., 25.)], 5.0));
+    }
+
+    #[test]
+    fn fit_with_prev_preserves_accurate_map_and_resolves_overlaps() {
+        let truth = PlanetMap {
+            planets: vec![Planet {
+                x: 500.,
+                y: 250.,
+                radius: 25.,
+                mass: 1562.5,
+            }],
+        };
+        let shots = [150., 350.].map(|y| {
+            let mut shot = ShotObservation {
+                player_id: 1,
+                velocity: 8.,
+                angle_degrees: 0.,
+                points: vec![Point { x: 250., y }],
+            };
+            shot.points = simulate_shot(&truth, &shot, WorldParameters::default(), 65)
+                .unwrap()
+                .points;
+            shot
+        });
+        let p = fit_with_prev(&shots, &truth.planets, Mode::Refined);
+        assert_eq!(p.len(), 1);
+        assert!((p[0].x - 500.).hypot(p[0].y - 250.) < 0.5);
+        assert!((p[0].radius - 25.).abs() < 0.1);
+
+        let rows = rows_uniform(&shots, 300);
+        let soa = RowsSoA::from_rows(&rows);
+        let dup = vec![planet(500., 250., 25.), planet(515., 250., 22.)];
+        let mut err = DVector::zeros(2 * rows.len());
+        let _ = eval_error_soa(&soa, &dup, err.as_mut_slice());
+        let (resolved, _, _) = resolve_overlaps(&soa, dup, err, 16);
+        assert_eq!(resolved.len(), 1);
+        assert!(no_overlap_exact(&resolved));
     }
 }

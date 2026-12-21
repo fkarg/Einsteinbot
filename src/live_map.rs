@@ -1,5 +1,5 @@
 //! Background map fitting; socket workers only enqueue observations and read beliefs.
-use crate::estimator::{Estimator, Part, SearchLimit, Settings, UpdateReport};
+use crate::estimator::{Estimator, Part, ResidualGate, SearchLimit, Settings, UpdateReport};
 use crate::game_stats::{Lag, MapRecord, RECENT_MAPS, Settled};
 use crate::protocol::{Planet, ServerEvent};
 use crate::strategy::MapBelief;
@@ -736,6 +736,17 @@ impl LiveMap {
 
     pub(crate) fn progress(&self) -> MapProgress {
         self.published.lock().unwrap().progress()
+    }
+
+    pub(crate) fn residual_below_threshold(&self) -> bool {
+        let state = self.published.lock().unwrap();
+        matches!(
+            state
+                .belief
+                .as_ref()
+                .and_then(|b| b.residual_correction_unavailable_reason),
+            Some(ResidualGate::ScaleBelowThreshold)
+        )
     }
 }
 

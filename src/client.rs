@@ -894,7 +894,7 @@ fn run_session(
                         )
                     {
                         if let Some(o) = &mut opening {
-                            o.observe(&event, received_at);
+                            o.observe(&event, received_at, map_feed.residual_below_threshold());
                         }
                         map_feed.observe(&event)?;
                     }

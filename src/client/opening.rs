@@ -39,8 +39,13 @@ pub(super) fn live_policy(workers: usize) -> SparsePolicy {
     }
 }
 
+/// Earliest path count where a quiet ordinary map (`ResidualGate::ScaleBelowThreshold`)
+/// can take over aiming and pause background sparse refits.
+const QUIET_HANDOFF_PATHS: usize = 48;
+
 fn checkpoint(n: usize) -> bool {
-    matches!(n, 5 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96) || (n >= 128 && n.is_multiple_of(64))
+    matches!(n, 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96)
+        || (n >= 128 && n.is_multiple_of(64))
 }
 
 impl Opening {
@@ -48,11 +53,16 @@ impl Opening {
         matches!(self.policy, SparsePolicy::Until(end) if self.seen.len() >= end)
     }
 
+    fn allows_quiet_handoff(&self) -> bool {
+        matches!(self.policy, SparsePolicy::Refined | SparsePolicy::Until(_))
+    }
+
     pub fn start(policy: SparsePolicy, timings: bool) -> Self {
         let (requests, rx) = mpsc::channel::<Request>();
         let (tx, results) = mpsc::channel();
         std::thread::spawn(move || {
             let mut paths = Vec::new();
+            let mut prev = Vec::new();
             let mut epoch = 0;
             let mode = if matches!(policy, SparsePolicy::Until(_)) {
                 sparse::Mode::Full
@@ -65,6 +75,7 @@ impl Opening {
                 for batch in std::iter::once(first).chain(rx.try_iter()) {
                     if epoch != batch.epoch {
                         paths.clear();
+                        prev.clear();
                         epoch = batch.epoch;
                     }
                     paths.extend(batch.paths);
@@ -72,7 +83,7 @@ impl Opening {
                 }
                 let n = paths.len();
                 let start = Instant::now();
-                let planets = sparse::fit(&paths, mode);
+                let planets = sparse::fit_with_prev(&paths, &prev, mode);
                 if timings {
                     eprintln!(
                         "SPARSE {n} {} {}",
@@ -80,16 +91,18 @@ impl Opening {
                         received.elapsed().as_micros()
                     );
                 }
-                if !planets.is_empty()
-                    && tx
+                if !planets.is_empty() {
+                    prev = planets.clone();
+                    if tx
                         .send(ResultMap {
                             epoch,
                             n,
                             map: PlanetMap { planets },
                         })
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
             }
         });
@@ -111,7 +124,7 @@ impl Opening {
         self.current = None;
     }
 
-    pub fn observe(&mut self, event: &ServerEvent, received: Instant) {
+    pub fn observe(&mut self, event: &ServerEvent, received: Instant, ordinary_quiet: bool) {
         if self.finished() {
             return;
         }
@@ -120,7 +133,9 @@ impl Opening {
         {
             self.seen.push(shot);
             let n = self.seen.len();
-            if !self.finished() && checkpoint(n) {
+            let pause_while_quiet =
+                self.allows_quiet_handoff() && n >= QUIET_HANDOFF_PATHS && ordinary_quiet;
+            if !self.finished() && !pause_while_quiet && checkpoint(n) {
                 let _ = self.requests.send(Request {
                     epoch: self.epoch,
                     paths: self.seen[self.sent..].to_vec(),
@@ -162,8 +177,8 @@ impl Opening {
     ) -> Option<&MapBelief> {
         // A low residual is evidence for this publication only. Reconsider
         // when new observations expose errors in the ordinary map.
-        if self.policy == SparsePolicy::Refined
-            && self.seen.len() >= 96
+        if self.allows_quiet_handoff()
+            && self.seen.len() >= QUIET_HANDOFF_PATHS
             && ordinary.is_some_and(|b| {
                 matches!(
                     b.residual_correction_unavailable_reason,
@@ -229,11 +244,11 @@ mod tests {
                     velocity: 4.,
                     points: vec![],
                 };
-                worker.observe(&event, Instant::now());
-                worker.observe(&event, Instant::now());
+                worker.observe(&event, Instant::now(), false);
+                worker.observe(&event, Instant::now(), false);
             }
             let batches: Vec<_> = rx.try_iter().map(|r| (r.epoch, r.paths.len())).collect();
-            assert_eq!(batches, [(epoch, 5), (epoch, 3)]);
+            assert_eq!(batches, [(epoch, 3), (epoch, 1), (epoch, 2), (epoch, 2)]);
             worker.reset();
         }
     }
@@ -250,7 +265,7 @@ mod tests {
             angle_degrees: 0.,
             points: vec![],
         };
-        worker.seen = vec![shot.clone(); 95];
+        worker.seen = vec![shot.clone(); QUIET_HANDOFF_PATHS - 1];
         assert!(worker.select(None, 0, Some(&ordinary)).is_some());
         worker.seen.push(shot);
         assert!(worker.select(None, 0, Some(&ordinary)).is_none());
@@ -258,6 +273,36 @@ mod tests {
         ordinary.residual_correction_unavailable_reason =
             Some(ResidualGate::MagnitudeBelowThreshold);
         assert!(worker.select(None, 0, Some(&ordinary)).is_some());
+    }
+
+    #[test]
+    fn quiet_ordinary_pauses_sparse_dispatch_and_resumes_with_all_evidence() {
+        let (requests, rx) = mpsc::channel();
+        let mut worker = Opening {
+            requests,
+            ..Opening::start(SparsePolicy::Refined, false)
+        };
+        let event = |id| ServerEvent::ShotFin {
+            player_id: 1,
+            angle: f64::from(id),
+            velocity: 4.,
+            points: vec![],
+        };
+        for i in 0..44 {
+            worker.observe(&event(i), Instant::now(), false);
+        }
+        let _: Vec<_> = rx.try_iter().collect();
+        // While ordinary is quiet from n >= 48, checkpoint 60 is skipped.
+        for i in 44..60 {
+            worker.observe(&event(i), Instant::now(), true);
+        }
+        assert_eq!(rx.try_iter().count(), 0);
+        // Once ordinary is no longer quiet, checkpoint 96 sends all paths since 44.
+        for i in 60..96 {
+            worker.observe(&event(i), Instant::now(), false);
+        }
+        let batches: Vec<_> = rx.try_iter().map(|r| r.paths.len()).collect();
+        assert_eq!(batches, [52]);
     }
 
     #[test]
@@ -270,12 +315,12 @@ mod tests {
             points: vec![],
         };
         for i in 0..59 {
-            worker.observe(&event(i), Instant::now());
+            worker.observe(&event(i), Instant::now(), false);
         }
         worker.current = Some(MapBelief::new(PlanetMap { planets: vec![] }, None));
-        worker.observe(&event(58), Instant::now());
+        worker.observe(&event(58), Instant::now(), false);
         assert!(worker.belief().is_some());
-        worker.observe(&event(59), Instant::now());
+        worker.observe(&event(59), Instant::now(), false);
         assert!(worker.belief().is_none());
         assert!(worker.poll());
         assert!(!worker.poll());
@@ -294,7 +339,7 @@ mod tests {
         };
         // Use the first arrival as the experimental gate boundary.
         assert!(worker.select(Some(1), 0, Some(&ordinary)).is_some());
-        worker.observe(&event, Instant::now());
+        worker.observe(&event, Instant::now(), false);
         assert!(worker.select(Some(1), 2, Some(&ordinary)).is_none());
         assert!(worker.select(Some(1), 3, Some(&ordinary)).is_some());
         assert!(worker.select(Some(1), 0, None).is_some());
