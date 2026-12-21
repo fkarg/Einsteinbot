@@ -783,6 +783,23 @@ const RECORDED_HITS: usize = 5;
 /// Flight ticks over which a predicted hit's chance falls by a factor e (the recalibrated
 /// `in_flight::kill_probability`: 0.72 below 40 ticks, 0.25 at 80-99).
 const HIT_TICKS_PER_EFOLD: f64 = 55.0;
+/// Launch velocities above this threshold pay an excess-speed energy penalty unless we are
+/// imminently doomed or in the closing seconds of a round (when unspent energy is forfeited).
+const EXCESS_SPEED_THRESHOLD: i32 = 12;
+/// Flight-tick equivalent charged per unit of launch velocity above `EXCESS_SPEED_THRESHOLD`.
+const EXCESS_SPEED_TICKS: f64 = 2.0;
+/// Own doom probability above which energy conservation turns off (spend before death).
+const OWN_DOOM_SPEND_THRESHOLD: f64 = 0.25;
+/// Remaining round time (ms) below which energy conservation turns off (spend before buzzer).
+const ROUND_END_SPEND_MS: i64 = 3_000;
+/// Grace margin (ms) added to `round_time_left_ms` before penalizing shots that miss the buzzer.
+const ROUND_END_GRACE_MS: f64 = 250.0;
+/// Tick penalty for a shot whose predicted impact falls past `round_time_left_ms + grace`.
+const ROUND_END_OVERSHOOT_TICKS: f64 = 200.0;
+/// Flight ticks above which 16-slot projectile ring-buffer eviction and rival races accelerate.
+const SLOT_HAZARD_START_TICKS: usize = 100;
+/// Extra tick penalty per flight tick past `SLOT_HAZARD_START_TICKS`.
+const SLOT_HAZARD_SLOPE: f64 = 1.0;
 const PREFER_TENTHS_LEVEL: f64 = HIT_RESERVE / 2.0;
 const PREFER_WHOLE_LEVEL: f64 = PREFER_TENTHS_LEVEL / 2.0;
 /// When the original fits, only trade this much predicted impact offset for a cheaper angle.
@@ -1572,6 +1589,11 @@ impl TargetingPolicy {
             ));
             decision.round_time_left_ms = state.round_time_left_ms(now_ms);
         }
+        let score_ctx = ScoreContext::new(
+            decision.own_doom,
+            decision.round_time_left_ms,
+            1000.0 / state.step_rate(),
+        );
         let eligible_targets = players
             .iter()
             .copied()
@@ -1823,9 +1845,29 @@ impl TargetingPolicy {
                 .filter(|hit| {
                     (min_velocity..=max_velocity).contains(&hit.velocity)
                         && !state.is_known_shot(hit.velocity, hit.angle_degrees)
+                        && hit.predicted_victim.is_some_and(|victim| {
+                            !own_hit_pending(&kills, own_id, victim)
+                                && state.clock_ms.is_none_or(|now| {
+                                    let wait = state.wait_ticks(hit.velocity);
+                                    let impact = now as f64
+                                        + FIRE_LATENCY_MS
+                                        + (wait + hit.flight_ticks) as f64 * ms_per_tick;
+                                    doom_probability(&kills, victim, impact)
+                                        < self.settings.doom_threshold
+                                })
+                        })
                 })
                 .collect::<Vec<_>>();
-            hints.sort_by_key(|hit| hit.flight_ticks + state.wait_ticks(hit.velocity));
+            hints.sort_by(|left, right| {
+                let key = |hit: &ShotChoice| {
+                    let wait = state.wait_ticks(hit.velocity);
+                    self.settings.flight_cost_scale * (wait + hit.flight_ticks) as f64
+                        + score_ctx.flight_and_speed_penalty(hit.velocity, hit.flight_ticks, wait)
+                };
+                key(left)
+                    .total_cmp(&key(right))
+                    .then_with(|| left.velocity.cmp(&right.velocity))
+            });
             let mut seen = BTreeSet::new();
             for hint in hints
                 .into_iter()
@@ -1889,6 +1931,7 @@ impl TargetingPolicy {
                     {
                         forecast.energy_gains += 1;
                     }
+                    hit.victim_doom = Some(doom_probability(&kills, victim, impact));
                 }
             }
             for (hit, _) in &mut hits {
@@ -1898,15 +1941,30 @@ impl TargetingPolicy {
                     state.clock_ms.unwrap_or_default(),
                 );
             }
-            hits.sort_by(|left, right| compare_hit_quality(&left.0, &right.0, &self.settings));
+            decision.candidates = pool.len();
+            decision.hits = hits.len();
+            let (mut live, mut doomed): (Vec<_>, Vec<_>) = if state.clock_ms.is_some() {
+                hits.into_iter().partition(|(hit, _)| {
+                    hit.victim_doom.unwrap_or(0.0) < self.settings.doom_threshold
+                })
+            } else {
+                (hits, Vec::new())
+            };
+            let skipped = doomed.len();
+            live.sort_by(|left, right| {
+                compare_hit_quality_with_context(&left.0, &right.0, &self.settings, score_ctx)
+            });
+            doomed.sort_by(|left, right| {
+                compare_hit_quality_with_context(&left.0, &right.0, &self.settings, score_ctx)
+            });
             let mut probabilities = Vec::new();
-            if self.ranker == Ranker::Model {
+            if self.ranker == Ranker::Model && !live.is_empty() {
                 let (mut rerank, scored) = match &rerank_context {
                     Some(context) => hit_model::HitModel::frozen().rerank_with_points(
-                        &mut hits,
+                        &mut live,
                         context,
                         self.pool.is_some(),
-                        |hit| time_and_reward_score(hit, &self.settings),
+                        |hit| time_and_reward_score_with_context(hit, &self.settings, score_ctx),
                     ),
                     None => (hit_model::Rerank::unavailable(), Vec::new()),
                 };
@@ -1914,22 +1972,8 @@ impl TargetingPolicy {
                 decision.rerank = Some(rerank);
                 probabilities = scored;
             }
-            decision.candidates = pool.len();
-            decision.hits = hits.len();
-            // Race other players for targets that our in-flight shots do not already cover.
-            if let (Some(now_ms), false) = (state.clock_ms, hits.is_empty()) {
-                for (hit, _) in &mut hits {
-                    hit.victim_doom = Some(doom_probability(
-                        &kills,
-                        hit.predicted_victim.unwrap(),
-                        impact_ms(hit, now_ms),
-                    ));
-                }
-                let skipped = hits
-                    .iter()
-                    .filter(|(hit, _)| hit.victim_doom.unwrap() >= self.settings.doom_threshold)
-                    .count();
-                decision.top_hits = hits
+            if let (Some(now_ms), false) = (state.clock_ms, live.is_empty() && doomed.is_empty()) {
+                decision.top_hits = live
                     .iter()
                     .zip(
                         probabilities
@@ -1938,43 +1982,39 @@ impl TargetingPolicy {
                             .map(Some)
                             .chain(std::iter::repeat(None)),
                     )
+                    .chain(doomed.iter().map(|entry| (entry, None)))
                     .take(self.recorded_hits)
                     .map(|((hit, _), probability)| {
                         let victim = hit.predicted_victim.unwrap();
                         let impact = impact_ms(hit, now_ms);
                         HitSummary {
                             model_probability: probability,
-                            ..hit_summary(hit, victim, &self.settings, &kills, Some(impact))
+                            ..hit_summary_with_context(
+                                hit,
+                                victim,
+                                &self.settings,
+                                score_ctx,
+                                &kills,
+                                Some(impact),
+                            )
                         }
                     })
                     .collect();
-                if let Some(rerank) = &mut decision.rerank {
-                    rerank.chosen_probability = hits
-                        .iter()
-                        .position(|(hit, _)| {
-                            hit.victim_doom.unwrap() < self.settings.doom_threshold
-                        })
-                        .and_then(|index| probabilities.get(index).copied());
+                if let Some(forecast) = &mut decision.opponent_forecast {
+                    forecast.doomed_skips += skipped;
                 }
-                if skipped == hits.len() {
-                    if let Some(forecast) = &mut decision.opponent_forecast {
-                        forecast.doomed_skips += skipped;
-                    }
+                if live.is_empty() {
                     // Every predicted hit is doomed: wait for the targets to respawn rather than
                     // spend the energy on a shot that lands on nobody (P24: doomed hits fired
                     // anyway were all wasted in replays, 17 of 17).
                     decision.wait_reason = Some(WaitReason::AllHitsDoomed);
                     return None;
                 }
-                hits.retain(|(hit, _)| hit.victim_doom.unwrap() < self.settings.doom_threshold);
-                if let Some(forecast) = &mut decision.opponent_forecast {
-                    forecast.doomed_skips += skipped;
-                }
-                for (hit, _) in &mut hits {
+                for (hit, _) in &mut live {
                     hit.doomed_hits_skipped = skipped;
                 }
             }
-            hits.first().map(|&(choice, points)| Evaluated {
+            live.first().map(|&(choice, points)| Evaluated {
                 choice,
                 points: points.to_vec(),
             })
@@ -2261,7 +2301,11 @@ impl TargetingPolicy {
                 return decision.waiting(WaitReason::Cancelled);
             }
             screened.retain(|(shot, _)| !is_known(*shot));
-            screened.sort_by(|(_, a), (_, b)| a.quality.total_cmp(&b.quality));
+            screened.sort_by(|(shot_a, a), (shot_b, b)| {
+                let qa = a.quality + score_ctx.excess_speed_cost(shot_a.0);
+                let qb = b.quality + score_ctx.excess_speed_cost(shot_b.0);
+                qa.total_cmp(&qb).then_with(|| shot_a.0.cmp(&shot_b.0))
+            });
             let ranked = screened
                 .into_iter()
                 .map(|(shot, _)| shot)
@@ -2642,6 +2686,69 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
         .is_some_and(|entry| entry < passage)
 }
 
+/// Live decision context modulating energy conservation, long-flight eviction hazard,
+/// and round-end deadline preference during hit ranking.
+#[derive(Clone, Copy, Debug)]
+struct ScoreContext {
+    conserve_energy: bool,
+    round_time_left_ms: Option<i64>,
+    ms_per_tick: f64,
+}
+
+impl Default for ScoreContext {
+    fn default() -> Self {
+        Self {
+            conserve_energy: true,
+            round_time_left_ms: None,
+            ms_per_tick: 1000.0 / DEFAULT_STEP_RATE,
+        }
+    }
+}
+
+impl ScoreContext {
+    fn new(own_doom: Option<f64>, round_time_left_ms: Option<i64>, ms_per_tick: f64) -> Self {
+        let doomed_soon = own_doom.is_some_and(|doom| doom >= OWN_DOOM_SPEND_THRESHOLD);
+        let round_ending =
+            round_time_left_ms.is_some_and(|rem| rem > 0 && rem <= ROUND_END_SPEND_MS);
+        Self {
+            conserve_energy: !doomed_soon && !round_ending,
+            round_time_left_ms,
+            ms_per_tick,
+        }
+    }
+
+    fn excess_speed_cost(self, velocity: i32) -> f64 {
+        if !self.conserve_energy {
+            return 0.0;
+        }
+        EXCESS_SPEED_TICKS * f64::from((velocity - EXCESS_SPEED_THRESHOLD).max(0))
+    }
+
+    fn flight_and_speed_penalty(
+        self,
+        velocity: i32,
+        flight_ticks: usize,
+        wait_ticks: usize,
+    ) -> f64 {
+        let excess_speed = self.excess_speed_cost(velocity);
+        let slot_hazard =
+            SLOT_HAZARD_SLOPE * flight_ticks.saturating_sub(SLOT_HAZARD_START_TICKS) as f64;
+        let round_end = match self.round_time_left_ms {
+            Some(rem) if rem > 0 => {
+                let arrival_ms =
+                    FIRE_LATENCY_MS + (wait_ticks + flight_ticks) as f64 * self.ms_per_tick;
+                if arrival_ms > rem as f64 + ROUND_END_GRACE_MS {
+                    ROUND_END_OVERSHOOT_TICKS
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        excess_speed + slot_hazard + round_end
+    }
+}
+
 /// Hit ranking score, lower is better. Map error grows along the path, so shorter flights hit
 /// far more often than central but long ones (capture 55: 5 of 7 under 30 ticks, 1 of 32 over
 /// 100): flight time, with the impact offset as a small penalty. The score reads as
@@ -2650,17 +2757,30 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
 /// kill worth (1 + bounty_value * bounty) points. Flight time and launch energy each have a
 /// separate weight, leaving the impact and reward terms in the same units.
 fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
+    hit_score_with_context(choice, settings, ScoreContext::default())
+}
+
+fn hit_score_with_context(
+    choice: &ShotChoice,
+    settings: &TargetingSettings,
+    context: ScoreContext,
+) -> f64 {
     MISS_DISTANCE_TICKS * choice.miss_distance
         + settings.velocity_cost_ticks * f64::from(choice.velocity)
-        + time_and_reward_score(choice, settings)
+        + time_and_reward_score_with_context(choice, settings, context)
 }
 
 /// The flight and wait time costs and kill-value terms of the ranking scores; `hit_score` adds
 /// the impact offset and launch energy, the hit model rerank its probability instead.
-fn time_and_reward_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
+fn time_and_reward_score_with_context(
+    choice: &ShotChoice,
+    settings: &TargetingSettings,
+    context: ScoreContext,
+) -> f64 {
     let gain = choice.victim_energy.unwrap_or(SPAWN_ENERGY) / 2.0;
     let bounty = f64::from(choice.victim_bounty.unwrap_or(0));
     settings.flight_cost_scale * (choice.wait_ticks + choice.flight_ticks) as f64
+        + context.flight_and_speed_penalty(choice.velocity, choice.flight_ticks, choice.wait_ticks)
         - HIT_TICKS_PER_EFOLD
             * ((settings.energy_value * gain).ln_1p() + (settings.bounty_value * bounty).ln_1p())
 }
@@ -2702,8 +2822,17 @@ fn compare_hit_quality(
     right: &ShotChoice,
     settings: &TargetingSettings,
 ) -> Ordering {
-    hit_score(left, settings)
-        .total_cmp(&hit_score(right, settings))
+    compare_hit_quality_with_context(left, right, settings, ScoreContext::default())
+}
+
+fn compare_hit_quality_with_context(
+    left: &ShotChoice,
+    right: &ShotChoice,
+    settings: &TargetingSettings,
+    context: ScoreContext,
+) -> Ordering {
+    hit_score_with_context(left, settings, context)
+        .total_cmp(&hit_score_with_context(right, settings, context))
         .then_with(|| left.velocity.cmp(&right.velocity))
 }
 
@@ -2714,6 +2843,24 @@ fn hit_summary(
     kills: &[PredictedKill],
     deadline: Option<f64>,
 ) -> HitSummary {
+    hit_summary_with_context(
+        hit,
+        victim,
+        settings,
+        ScoreContext::default(),
+        kills,
+        deadline,
+    )
+}
+
+fn hit_summary_with_context(
+    hit: &ShotChoice,
+    victim: u32,
+    settings: &TargetingSettings,
+    context: ScoreContext,
+    kills: &[PredictedKill],
+    deadline: Option<f64>,
+) -> HitSummary {
     HitSummary {
         velocity: hit.velocity,
         angle_degrees: hit.angle_degrees,
@@ -2721,7 +2868,7 @@ fn hit_summary(
         flight_ticks: hit.flight_ticks,
         wait_ticks: hit.wait_ticks,
         miss_distance: hit.miss_distance,
-        score: hit_score(hit, settings),
+        score: hit_score_with_context(hit, settings, context),
         victim_doom: hit.victim_doom,
         victim_energy: hit.victim_energy,
         victim_bounty: hit.victim_bounty,
@@ -4491,11 +4638,18 @@ mod tests {
                 .map(key)
                 .collect::<Vec<_>>()
         );
+        let settings = TargetingSettings::default();
+        let score_ctx = ScoreContext::default();
         let scores: Vec<f64> = short
             .iter()
             .map(|hit| {
                 let probability = hit.model_probability.unwrap();
                 (hit.wait_ticks + hit.flight_ticks) as f64
+                    + score_ctx.flight_and_speed_penalty(
+                        hit.velocity,
+                        hit.flight_ticks,
+                        hit.wait_ticks,
+                    )
                     - HIT_TICKS_PER_EFOLD * probability.max(model.probability_floor).ln()
             })
             .collect();
@@ -4527,7 +4681,6 @@ mod tests {
             .iter()
             .map(|(&id, p)| (id, Vec2::new(f64::from(p.x), f64::from(p.y))))
             .collect::<Vec<_>>();
-        let settings = TargetingSettings::default();
         let context = hit_model::Context {
             map: &PlanetMap { planets: vec![] },
             correction: None,
@@ -4542,7 +4695,7 @@ mod tests {
             paths_fitted: 40,
         };
         let (again, probabilities) = model.rerank(&mut reversed, &context, |hit| {
-            time_and_reward_score(hit, &settings)
+            time_and_reward_score_with_context(hit, &settings, score_ctx)
         });
         assert!(again.applied);
         assert_eq!(
@@ -4707,6 +4860,98 @@ mod tests {
         assert_eq!(
             cached.opponent_forecast.as_ref().unwrap().doomed_skips,
             fresh.opponent_forecast.as_ref().unwrap().doomed_skips
+        );
+    }
+
+    #[test]
+    fn excess_speed_curb_conserves_energy_except_when_doomed_or_round_ending() {
+        let mut state = straight_line_state(&[(2, 0.0, 260.0)]);
+        state.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
+        state.set_clock_ms(1_000);
+        let policy = TargetingPolicy::default();
+        let normal = policy.choose(&state, 35.0).unwrap();
+        assert!(
+            normal.velocity <= 16,
+            "normal state should curb high-speed dump, got v={}",
+            normal.velocity
+        );
+
+        // Imminent lethal shot at us: disable energy conservation and shoot fast before dying.
+        let mut doomed = state.clone();
+        doomed.set_player_position(3, Point { x: 100.0, y: 200.0 });
+        begin(&mut doomed, 3, 90.0, 10.0, 1_000);
+        doomed.set_clock_ms(1_000);
+        let fast_doomed = policy.choose(&doomed, 35.0).unwrap();
+        assert!(
+            fast_doomed.velocity > normal.velocity,
+            "doomed state should spend energy freely: doomed v={} vs normal v={}",
+            fast_doomed.velocity,
+            normal.velocity
+        );
+
+        // Final 2 seconds of round: disable energy conservation and spend before the buzzer.
+        let mut ending = state;
+        ending.observe_at(&ServerEvent::Planets { planets: vec![] }, 0);
+        ending.observe_at(&observed_shot((900.0, 900.0), 3.0, 15), 40_000);
+        ending.observe_at(&ServerEvent::Planets { planets: vec![] }, 50_000);
+        ending.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
+        ending.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        ending.set_player_position(2, Point { x: 360.0, y: 100.0 });
+        ending.set_clock_ms(88_000); // 2_000 ms left
+        let fast_ending = policy.choose(&ending, 35.0).unwrap();
+        assert!(
+            fast_ending.velocity > normal.velocity,
+            "round-ending state should spend energy freely: ending v={} vs normal v={}",
+            fast_ending.velocity,
+            normal.velocity
+        );
+    }
+
+    #[test]
+    fn round_end_deadline_prefers_a_shot_that_arrives_before_the_buzzer() {
+        let mut state = straight_line_state(&[(2, 0.0, 720.0)]);
+        state.observe_at(&ServerEvent::Planets { planets: vec![] }, 0);
+        state.observe_at(&observed_shot((900.0, 900.0), 3.0, 15), 40_000);
+        state.observe_at(&ServerEvent::Planets { planets: vec![] }, 50_000);
+        state.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
+        state.set_player_position(1, Point { x: 100.0, y: 100.0 });
+        state.set_player_position(2, Point { x: 820.0, y: 100.0 });
+        // 1,600 ms left (~49 ticks at default 30.5 step/s): v=10 takes 72 ticks (>2,360ms, misses buzzer),
+        // while v=20 takes 36 ticks (~1,180ms, lands before buzzer).
+        state.set_clock_ms(88_400);
+        let shot = TargetingPolicy::default().choose(&state, 25.0).unwrap();
+        assert!(
+            shot.velocity >= 16 && shot.flight_ticks <= 50,
+            "expected a shot arriving before round end, got {shot:?}"
+        );
+    }
+
+    #[test]
+    fn doomed_hits_do_not_crowd_out_live_hits_from_the_model_shortlist() {
+        let mut state = straight_line_state(&[(2, 0.0, 200.0), (3, 180.0, 600.0)]);
+        // Put player 4 directly below player 2 so its shot kills player 2 in 5 ticks.
+        state.set_player_position(4, Point { x: 300.0, y: 200.0 });
+        begin(&mut state, 4, 90.0, 20.0, 1_000);
+        state.set_clock_ms(1_010);
+        let mut belief = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        belief.paths_fitted = Some(40);
+        belief.residual_model = Some(ResidualModel {
+            scale: 0.8,
+            length: 150.0,
+            white: 0.1,
+            total_planets: None,
+        });
+        state.set_map_belief(Some(belief));
+        let decision = TargetingPolicy::default()
+            .with_ranker(Ranker::Model)
+            .decide(&state, 20.0);
+        let victim = decision.choice.unwrap().predicted_victim;
+        assert_ne!(victim, Some(2), "doomed victim 2 must be skipped");
+        let rerank = decision.rerank.unwrap();
+        assert!(rerank.applied);
+        assert!(
+            rerank.chosen_probability.is_some(),
+            "live target must be scored by the model shortlist even when a closer target is doomed"
         );
     }
 }

@@ -703,10 +703,21 @@ fn run_session(
                     };
                     let own_projectile_finished = match &event {
                         ServerEvent::ShotFin {
-                            player_id, points, ..
+                            player_id,
+                            angle,
+                            velocity,
+                            points,
                         } => {
                             last_shot_end = points.last().map(|end| (*player_id, end.clone()));
+                            let killed_enemy = points.last().is_some_and(|end| {
+                                bot_state.player_positions().iter().any(|(&pid, pos)| {
+                                    Some(pid) != own_id
+                                        && (end.x - pos.x).hypot(end.y - pos.y) <= 4.5
+                                })
+                            });
                             Some(*player_id) == own_id
+                                && !crate::players::is_debris(*angle, *velocity)
+                                && !killed_enemy
                         }
                         ServerEvent::ShotFinished { player_id, .. } => Some(*player_id) == own_id,
                         _ => false,

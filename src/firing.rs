@@ -42,7 +42,7 @@ pub const HORIZON_TICKS: i64 = 60;
 /// A search for a held shot's refresh starts this long before the shot is due to be sent.
 pub const SEARCH_LEAD: Duration = Duration::from_millis(100);
 /// After a search without a shot, search again once the horizon energy rose by this much...
-const ENERGY_STEP: f64 = 2.0;
+const ENERGY_STEP: f64 = 1.0;
 /// ...or after this long.
 const RESCORE_TIMEOUT: Duration = Duration::from_secs(1);
 /// An armed shot whose `ShotBegin` is this many ticks overdue asks for a poll; twice as late
@@ -1883,8 +1883,8 @@ mod tests {
         assert!(firing.search_request(now).is_none());
         let due = firing.next_wake(now);
         let step = firing.clock.step_at(due).unwrap().round() as i64;
-        // Energy for step 62 + 60 was searched; 2 more is 30 steps later.
-        assert!((92..=93).contains(&step), "{step}");
+        // Energy for step 62 + 60 was searched; 1 more is 15 steps later.
+        assert!((77..=78).contains(&step), "{step}");
         assert_eq!(firing.search_request(due).unwrap().trigger, Trigger::Energy);
     }
 
