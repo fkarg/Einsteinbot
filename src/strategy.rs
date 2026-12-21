@@ -1827,7 +1827,38 @@ impl TargetingPolicy {
                     state.clock_ms.unwrap_or_default(),
                 );
             }
-            hits.sort_by(|left, right| compare_hit_quality(&left.0, &right.0, &self.settings));
+            let rival_hazard = |hit: &ShotChoice| -> f64 {
+                const RIVAL_HAZARD_WEIGHT: f64 = 0.80;
+                let Some(victim) = hit.predicted_victim else {
+                    return 0.0;
+                };
+                let Some(&(_, victim_pos)) = players.iter().find(|&&(id, _)| id == victim) else {
+                    return 0.0;
+                };
+                let total_ticks = (hit.wait_ticks + hit.flight_ticks) as f64;
+                let mut exposure = 0.0;
+                for &(rival_id, rival_pos) in &players {
+                    if rival_id == own_id || rival_id == victim {
+                        continue;
+                    }
+                    let d_rv = (rival_pos.x - victim_pos.x).hypot(rival_pos.y - victim_pos.y);
+                    let v_r = state
+                        .clock_ms
+                        .and_then(|now| state.player_energy(rival_id, now))
+                        .unwrap_or(16.0)
+                        .clamp(8.0, 20.0);
+                    let t_rival = 15.0 + d_rv / v_r;
+                    if total_ticks > t_rival {
+                        exposure += (total_ticks - t_rival) * (200.0 / (d_rv + 200.0));
+                    }
+                }
+                RIVAL_HAZARD_WEIGHT * exposure
+            };
+            hits.sort_by(|left, right| {
+                (hit_score(&left.0, &self.settings) + rival_hazard(&left.0))
+                    .total_cmp(&(hit_score(&right.0, &self.settings) + rival_hazard(&right.0)))
+                    .then_with(|| left.0.velocity.cmp(&right.0.velocity))
+            });
             let mut probabilities = Vec::new();
             if self.ranker == Ranker::Model {
                 let (mut rerank, scored) = match &rerank_context {
@@ -1835,7 +1866,7 @@ impl TargetingPolicy {
                         &mut hits,
                         context,
                         self.pool.is_some(),
-                        |hit| time_and_reward_score(hit, &self.settings),
+                        |hit| time_and_reward_score(hit, &self.settings) + rival_hazard(hit),
                     ),
                     None => (hit_model::Rerank::unavailable(), Vec::new()),
                 };
@@ -2147,21 +2178,22 @@ impl TargetingPolicy {
             );
             let thin =
                 !extra.is_empty() && experiment.is_some_and(|experiment| experiment.thin_screen);
-            let half;
-            let (screen_coarse, screen_step) = if thin {
+            let base_screen_step = (angle_step as i32).min(5);
+            let screen_step = if thin {
                 // Thin only the approximate mature screen. The exact fallback keeps its grid.
                 if let Some(experiment) = experiment {
                     experiment.work.thinned_screen.store(true, Relaxed);
                 }
-                half = coarse
-                    .iter()
-                    .copied()
-                    .filter(|&(_, angle)| (angle + 180) % (2 * angle_step as i32) == 0)
-                    .collect::<Vec<_>>();
-                (half.as_slice(), 2 * angle_step as i32)
+                2 * base_screen_step
             } else {
-                (coarse.as_slice(), angle_step as i32)
+                base_screen_step
             };
+            let screen_angles = (-180..180)
+                .step_by(screen_step as usize)
+                .collect::<Vec<_>>();
+            let screen_coarse: Vec<_> = (min_velocity..=max_velocity)
+                .flat_map(|velocity| screen_angles.iter().map(move |&angle| (velocity, angle)))
+                .collect();
             let screen_batch = |shots: &[ShotControl]| {
                 if let Some(experiment) = experiment {
                     experiment
@@ -2176,18 +2208,23 @@ impl TargetingPolicy {
                     shots.iter().map(assess).collect()
                 }
             };
-            let mut screened = screen_batch(screen_coarse);
+            let mut screened = screen_batch(&screen_coarse);
             if !running() {
                 return decision.waiting(WaitReason::Cancelled);
             }
-            let neighbors = refinement_controls(
-                screened.iter().map(|(shot, passage)| (*shot, passage.miss)),
-                is_known,
-                screen_step,
-            );
-            screened.extend(screen_batch(&neighbors));
-            if !running() {
-                return decision.waiting(WaitReason::Cancelled);
+            if screen_step > 1 {
+                let neighbors = refinement_controls(
+                    screened
+                        .iter()
+                        .map(|(shot, passage)| (*shot, passage.seed_score)),
+                    is_known,
+                    screen_step,
+                    16,
+                );
+                screened.extend(screen_batch(&neighbors));
+                if !running() {
+                    return decision.waiting(WaitReason::Cancelled);
+                }
             }
             screened.retain(|(shot, _)| !is_known(*shot));
             screened.sort_by(|(_, a), (_, b)| a.quality.total_cmp(&b.quality));
@@ -2261,6 +2298,7 @@ impl TargetingPolicy {
             }),
             is_known,
             angle_step as i32,
+            12,
         );
         let Some(refinement) = evaluate_batch(refinement) else {
             return decision.waiting(WaitReason::Cancelled);
@@ -2452,6 +2490,7 @@ fn refinement_controls(
     coarse: impl Iterator<Item = (ShotControl, f64)>,
     is_known: impl Fn(ShotControl) -> bool,
     angle_step: i32,
+    max_seeds: usize,
 ) -> Vec<ShotControl> {
     let mut seeds = coarse.collect::<Vec<_>>();
     let mut sampled = seeds.iter().map(|(shot, _)| *shot).collect::<BTreeSet<_>>();
@@ -2468,7 +2507,7 @@ fn refinement_controls(
             *count += 1;
             *count <= 2
         })
-        .take(12)
+        .take(max_seeds)
     {
         for angle in angle - angle_step + 1..angle + angle_step {
             let shot = (speed, (angle + 180).rem_euclid(360) - 180);
