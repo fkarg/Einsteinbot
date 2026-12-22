@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Einsteinbot inspector</title>
+  <link rel="icon" href="data:,">
   <style>
     :root { color-scheme: dark; font: 14px/1.45 system-ui, sans-serif; background:#0b1018; color:#e7edf6; }
     * { box-sizing:border-box; } [hidden] { display:none !important; }
@@ -23,7 +24,8 @@
     .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px; padding:7px 10px; background:#111a27; border:1px solid #263244; border-radius:7px; }
     .toolbar label { font-size:12px; }
     input[type=checkbox] { accent-color:#6ec8ff; }
-    #map { width:100%; max-height:calc(100vh - 150px); aspect-ratio:1885/1060; background:#080d13; border:1px solid #263244; border-radius:5px; }
+    /* The whole map, the player and the timeline (--scrub: its height) fit one screen; the width follows the height so nothing is stretched. */
+    #map { width:min(100%,max(480px,calc((100vh - 216px - var(--scrub,145px))*1.7778))); align-self:center; aspect-ratio:1885.618/1060.66; background:#080d13; border:1px solid #263244; border-radius:5px; }
     .legend { display:flex; gap:14px; flex-wrap:wrap; color:#aab9cc; font-size:12px; align-items:center; }
     .scale-legend { display:grid; grid-template-columns:auto minmax(120px,1fr) auto auto; align-items:center; gap:8px; color:#aab9cc; font:11px ui-monospace,monospace; }
     .swatch { display:inline-block; width:16px; height:3px; vertical-align:middle; margin-right:5px; border-radius:2px; }
@@ -52,7 +54,7 @@
     .metrics .wide { grid-column:1/-1; color:#d9e5f4; text-align:left; }
     .note { color:#8799af; font-size:11px; margin:6px 0; }
     #status { color:#ffc66d; min-height:1.5em; font-size:12px; }
-    #decisionLabel { color:#d7e4f4; font-size:12px; padding:4px 0; }
+    #decisionLabel { color:#d7e4f4; font-size:12px; padding:0 0 8px; }
     .compare { border:1px solid #263244; border-radius:6px; padding:9px; color:#b6c5d8; font-size:12px; white-space:pre-wrap; }
     details.explain { color:#b6c5d8; background:#111a27; border:1px solid #263244; border-radius:6px; padding:7px 10px; font-size:12px; margin-top:10px; }
     details.explain summary { color:#d9e5f4; cursor:pointer; font-weight:600; }
@@ -65,7 +67,8 @@
     .pm { border:1px solid #263244; border-radius:6px; padding:9px; font-size:12px; color:#b6c5d8; } .pm .head { display:flex; gap:8px; align-items:flex-start; } .pm .head svg { width:16px; height:16px; flex:none; margin-top:1px; } .pm .head b { color:#e7edf6; font-weight:600; }
     .alt { display:grid; grid-template-columns:1fr; gap:1px; margin:6px 0 2px; font:11px ui-monospace,monospace; color:#9fb0c5; } .alt .bar { height:9px; border-radius:2px; background:#4f9bff; } .alt .bar.doomed { background:transparent; border:1px dashed #4f9bff; } .alt .row { margin-bottom:4px; } .alt .chosen { color:#ffe27a; }
     .scrubbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; } .scrubbar .clock, #seekClock { font:600 13px ui-monospace,monospace; color:#ffe27a; min-width:118px; text-align:center; } .scrubbar button { padding:3px 9px; } .scrubbar select { padding:3px 6px; font-size:12px; }
-    .rowtoggles { display:flex; gap:8px; flex-wrap:wrap; font-size:11px; } .rowtoggles label { font-size:11px; gap:3px; }
+    .menu { position:relative; font-size:12px; } .menu summary { cursor:pointer; list-style:none; background:#172334; border:1px solid #34445a; border-radius:5px; padding:6px 10px; } .menu summary::-webkit-details-marker { display:none; } .menu summary::after { content:" ▾"; color:#8799af; } .menu[open] summary { border-color:#ffe27a; }
+    .menu > div { position:absolute; right:0; top:calc(100% + 4px); z-index:3; display:flex; flex-direction:column; gap:7px; width:max-content; background:#111a27; border:1px solid #3976a6; border-radius:6px; padding:10px 12px; box-shadow:0 6px 20px #000a; }
     #scrub { width:100%; height:180px; background:#080d13; border:1px solid #263244; border-radius:5px; cursor:ew-resize; touch-action:none; }
     .table { width:100%; border-collapse:collapse; font:11px/1.4 ui-monospace,monospace; color:#b6c5d8; }
     .table th,.table td { text-align:right; border-bottom:1px solid #263244; white-space:nowrap; padding:4px 5px; }
@@ -80,7 +83,7 @@
     .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:14px; }
     .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
     canvas.chart { width:100%; height:220px; display:block; cursor:crosshair; }
-    .sessions .table td, .sessions .table th { padding:4px 6px; }
+    .sessions .table td, .sessions .table th { padding:4px 6px; } .names { display:inline-block; max-width:230px; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
     .gamegrid { display:grid; grid-template-columns:minmax(0,1fr) 470px; gap:14px; align-items:start; }
     .gamemain { display:flex; flex-direction:column; gap:14px; min-width:0; }
     .gameside { position:sticky; top:58px; }
@@ -105,7 +108,7 @@
     .pos { color:#7de3a1; } .neg { color:#ff7a8a; }
     .matrix td { text-align:center !important; min-width:34px; }
     .linkish { color:#7ec8ff; cursor:pointer; text-decoration:underline dotted; }
-    @media(max-width:950px) { main { grid-template-columns:1fr; } #sideHandle { display:none; } aside { border-top:1px solid #263244;max-height:none; position:static; } #map { max-height:none; } }
+    @media(max-width:950px) { main { grid-template-columns:1fr; } #sideHandle { display:none; } aside { border-top:1px solid #263244;max-height:none; position:static; } #map { width:100%; } }
   </style>
 </head>
 <body>
@@ -161,7 +164,7 @@
         </div>
         <div class="grid2">
           <div class="panel"><h3>Map learning <span class="note">Estimated and missing truth planets per decision.</span></h3><canvas id="learnChart" class="chart"></canvas><div id="learnLegend" class="stack-legend"></div></div>
-          <div class="panel"><h3>Energy management</h3><div id="energyTable"></div></div>
+          <div class="panel"><h3>Energy management</h3><div id="energyTable" style="overflow-x:auto"></div></div>
         </div>
       </div>
       <aside class="gameside"><div class="panel" id="cursorPanel"></div></aside>
@@ -179,6 +182,28 @@
 
   <main hidden>
     <section class="map-area">
+      <div class="toolbar">
+        <div class="layergroups" role="group" aria-label="Map layer">
+          <div class="lg"><small>What the bot believed</small><div class="layers"><button type="button" class="layer" data-layer="gravity" title="The gravity of the bot's fitted planets (the field its simulator uses)">Gravity belief</button></div></div>
+          <div class="lg"><small>How sure it was</small><div class="layers"><button type="button" class="layer" data-layer="uncertainty" title="Field uncertainty propagated from the fit covariance">Fit uncertainty</button><button type="button" class="layer" data-layer="fog" title="Fog of war: the chance that a planet the map does not hold yet has its centre within 100 units (haze over the gravity belief). It shrinks as paths rule space out and as the count posterior runs out of unseen planets; hover for the unseen pull.">Unseen planets</button></div></div>
+          <div class="lg"><small>Versus truth</small><div class="layers"><button type="button" class="layer" data-layer="error" id="errorLayer">Belief error</button></div></div>
+        </div>
+        <label title="Paths of the current map epoch up to this point, coloured by their inferred outcome; the selected shot and the decision's own shot are always drawn">Paths <select id="paths"><option value="none">none</option><option value="15" selected>last 15</option><option value="50">last 50</option><option value="200">last 200</option><option value="all">all</option></select></label>
+        <details class="menu"><summary>Show</summary><div>
+          <label title="Shots in the air at this moment: the part flown solid with the projectile as a dot, the recorded rest of the path dashed"><input type="checkbox" id="flyingShots" checked> Shots in flight</label>
+          <label><input type="checkbox" id="beliefPlanets" checked> Estimated planets</label>
+          <label id="actualPlanetsLabel"><input type="checkbox" id="actualPlanets" checked> Truth planets</label>
+          <label><input type="checkbox" id="contacts"> Contacts</label>
+          <label title="Places players were seen to appear in this map epoch (recorded by the bot; older captures lack them). Samples only: the set is incomplete and new spawns elsewhere are possible."><input type="checkbox" id="spawns"> Spawn samples</label>
+          <label title="Dots at recorded path samples: observed path curvature minus the gravity of the fitted planets. A diagnostic that can include numerical noise; large clusters hint at a missing or misplaced planet."><input type="checkbox" id="pathResiduals"> Path residuals</label>
+        </div></details>
+        <details class="menu"><summary>Timeline rows</summary><div id="rowToggles"></div></details>
+        <button id="resetView" type="button" title="Scroll to zoom about the cursor, Shift+drag to pan, double-click for the full map">Full map</button>
+      </div>
+      <div id="tip"></div>
+      <canvas id="map" width="1200" height="675" aria-label="Gravity and trajectory map"></canvas>
+      <div class="scale-legend"><span id="scaleMin">—</span><div class="scale-bar" id="scaleBar"></div><span id="scaleMax">—</span><span id="scaleUnit"></span></div>
+      <div class="scale-legend path-scale" id="pathScale"><b>Path residual |r|</b><span id="pathMin">0</span><div class="scale-bar" id="pathScaleBar"></div><span id="pathMax">—</span></div>
       <div class="scrubbar">
         <button id="play" title="Play / pause (Space)">▶</button><select id="speed" title="Playback speed (game time per real time)"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option></select>
         <button id="back5" title="Back 5 s (,)">−5s</button><button id="prevEvent" title="Previous event (←)">◀</button><button id="nextEvent" title="Next event (→)">▶</button><button id="fwd5" title="Forward 5 s (.)">+5s</button>
@@ -188,30 +213,9 @@
           <option value="all">any decision</option><option value="misses">missed predicted hits</option><option value="map_error">map errors</option><option value="early_blind">early-map blind</option><option value="target_gone">target already gone</option><option value="timing">timing mismatches</option><option value="hits">hits</option><option value="lost">shots lost / not fired</option><option value="waits">waits</option><option value="kills">kills (by the bot filter)</option><option value="deaths">deaths (of the bot filter)</option><option value="worst">worst predicted beliefs</option>
         </select></label><button id="nextDecision" title="Next match of “Jump to” (Shift+→)">⏭</button><span id="jumpCount" class="note"></span>
         <button id="latest" title="Latest state (End)">Latest</button>
-        <span id="decisionLabel"></span>
       </div>
       <canvas id="scrub" aria-label="Capture timeline"></canvas>
-      <div class="rowtoggles" id="rowToggles"></div>
       <div id="causeLegend" class="cause-legend"></div>
-      <div class="toolbar">
-        <div class="layergroups" role="group" aria-label="Map layer">
-          <div class="lg"><small>What the bot believed</small><div class="layers"><button type="button" class="layer" data-layer="gravity" title="The gravity of the bot's fitted planets (the field its simulator uses)">Gravity belief</button></div></div>
-          <div class="lg"><small>How sure it was</small><div class="layers"><button type="button" class="layer" data-layer="uncertainty" title="Field uncertainty propagated from the fit covariance">Fit uncertainty</button><button type="button" class="layer" data-layer="fog" title="Fog of war: the chance that a planet the map does not hold yet has its centre within 100 units (haze over the gravity belief). It shrinks as paths rule space out and as the count posterior runs out of unseen planets; hover for the unseen pull.">Unseen planets</button></div></div>
-          <div class="lg"><small>Versus truth</small><div class="layers"><button type="button" class="layer" data-layer="error" id="errorLayer">Belief error</button></div></div>
-        </div>
-        <label title="Paths of the current map epoch up to this point, coloured by their inferred outcome; the selected shot and the decision's own shot are always drawn">Paths <select id="paths"><option value="none">none</option><option value="15" selected>last 15</option><option value="50">last 50</option><option value="200">last 200</option><option value="all">all</option></select></label>
-        <label title="Shots in the air at this moment: the part flown solid with the projectile as a dot, the recorded rest of the path dashed"><input type="checkbox" id="flyingShots" checked> Shots in flight</label>
-        <label><input type="checkbox" id="beliefPlanets" checked> Estimated planets</label>
-        <label id="actualPlanetsLabel"><input type="checkbox" id="actualPlanets" checked> Truth planets</label>
-        <label><input type="checkbox" id="contacts"> Contacts</label>
-        <label title="Places players were seen to appear in this map epoch (recorded by the bot; older captures lack them). Samples only: the set is incomplete and new spawns elsewhere are possible."><input type="checkbox" id="spawns"> Spawn samples</label>
-        <label title="Dots at recorded path samples: observed path curvature minus the gravity of the fitted planets. A diagnostic that can include numerical noise; large clusters hint at a missing or misplaced planet."><input type="checkbox" id="pathResiduals"> Path residuals</label>
-        <button id="resetView" type="button" title="Scroll to zoom about the cursor, Shift+drag to pan, double-click for the full map">Full map</button>
-      </div>
-      <div id="tip"></div>
-      <canvas id="map" width="1200" height="675" aria-label="Gravity and trajectory map"></canvas>
-      <div class="scale-legend"><span id="scaleMin">—</span><div class="scale-bar" id="scaleBar"></div><span id="scaleMax">—</span><span id="scaleUnit"></span></div>
-      <div class="scale-legend path-scale" id="pathScale"><b>Path residual |r|</b><span id="pathMin">0</span><div class="scale-bar" id="pathScaleBar"></div><span id="pathMax">—</span></div>
       <div class="legend">
         <span title="Outcome inferred from where each observed path ended">paths:</span><span><i class="swatch" style="background:#ff4d6a"></i>hit a player</span><span><i class="swatch" style="background:#ffb347"></i>planet surface</span><span><i class="swatch" style="background:#dfe6f0"></i>left the field</span><span><i class="swatch" style="background:#b98cff"></i>unknown</span>
         <span>· <i class="dot" style="border:1.5px solid #f4f7ff"></i>estimated planet</span><span id="actualLegend" title="Truth is the planet list the server discloses with sendplanets 1: diagnosis only, never estimator input. Close: centre within 10 and radius within 5 units; missing: no estimate within 80 units."><i class="dot" style="border:1px solid #60dcff"></i>truth: close <i class="dot" style="border:1px solid #ff9d4d"></i>off <i class="dot" style="border:1px dashed #ff4d6a"></i>missing</span><span id="errorScale" style="color:#ff9d4d"></span>
@@ -220,13 +224,14 @@
         <ul>
           <li>Hover anything for numbers; click to pin it in the sidebar. Scroll zooms, Shift+drag pans, double-click shows the full map.</li>
           <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
-          <li>Timeline rows can be switched on under the timeline. Kills: ▲ a kill by the bot filter (or by any of our bots), ▼ its death, grey dots other kills.</li>
+          <li>“Timeline rows” above the map switches rows on and off. Kills: ▲ a kill by the bot filter (or by any of our bots), ▼ its death, grey dots other kills.</li>
           <li>Outcomes, matches and repairs compare against truth for diagnosis only; distance is not cause.</li>
         </ul>
       </details>
     </section>
     <div id="sideHandle" title="Drag to resize the sidebar"></div>
     <aside>
+      <div id="decisionLabel"></div>
       <div id="seekPanel"></div>
       <div id="decisionPanel" hidden>
         <h2>Why it turned out this way</h2>

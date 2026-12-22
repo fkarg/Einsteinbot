@@ -59,9 +59,9 @@
       default:return r.error?`Not analysable: ${r.error}`:'Not analysable.';
     }
   }
-  function drawCauses(c,w,points,mid){
+  function drawCauses(c,w,points,mid,u){
+    u.axisLabel('cause',mid);
     if(!postmortems.size){c.fillStyle='#6e7d91';c.fillText('causes: loading…',PAD_L+4,mid+4);return;}
-    c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText('cause',PAD_L-4,mid+3);c.textAlign='left';
     for(const p of points){const r=postmortems.get(p.d.sequence);if(!r||r.class==='wait')continue;const k=CAUSES[r.class]||CAUSES.unknown;causeGlyph(c,causeShape(r),k.color,scrubX(p.i,w),mid,3.5);}
   }
   // Legend with counts for the visible bots; clicking an entry sets the jump filter to that cause.
@@ -109,7 +109,7 @@
   async function fillCaptureSelect(){
     setStatus('Loading captures…');
     const data=await api('/api/captures'); const select=$('capture'); select.replaceChildren();
-    for(const c of data.captures){const option=document.createElement('option');option.value=c.id;const date=new Date(c.started_at_unix_ms).toLocaleString();const kind=c.metadata?.host==='synthetic-scenario'?'scenario':'live',revision=c.metadata?.build?.git_revision,older=kind==='scenario'&&data.captures.some(o=>o.metadata?.host==='synthetic-scenario'&&o.metadata?.client_name===c.metadata?.client_name&&o.id>c.id),session=c.metadata?.session;option.textContent=`#${c.id} · ${kind}${older?' (older revision)':''} · ${c.metadata?.client_name||'capture'}${session?` · map ${session.map_index} of session ${session.id}`:''}${revision?` · ${revision.slice(0,8)}`:''} · ${date}`;select.append(option);}
+    for(const c of data.captures){const option=document.createElement('option');option.value=c.id;const date=new Date(c.started_at_unix_ms).toLocaleString();const kind=c.metadata?.host==='synthetic-scenario'?'scenario':'live',revision=c.metadata?.build?.git_revision,older=kind==='scenario'&&data.captures.some(o=>o.metadata?.host==='synthetic-scenario'&&o.metadata?.client_name===c.metadata?.client_name&&o.id>c.id),session=c.metadata?.session;option.textContent=`#${c.id} · ${kind}${older?' (older revision)':''} · ${c.metadata?.client_name||'capture'}${session?` · map ${session.map_index}`:''}${revision?` · ${revision.slice(0,8)}`:''} · ${date}`;select.append(option);}
     if(!data.captures.length){setStatus('No captures in this database');return false;}
     setStatus('');return true;
   }
@@ -125,7 +125,9 @@
   async function loadSnapshot(){
     const request=++snapshotRequest,requestCapture=captureId,requestDecision=position,requestView={...view};
     if(!playing)setStatus('Loading captured state…');simulations=[];snapshotBusy=true;
-    try{const step=gridStepForView(),params=`id=${requestCapture}&seq=${requestDecision}&step=${step}&x=${requestView.x}&y=${requestView.y}&width=${requestView.width}&height=${requestView.height}${$('pathResiduals').checked?'&residuals=1':''}${$('paths').value==='all'?'':`&paths=${$('paths').value==='none'?0:$('paths').value}`}`;const result=await api(`/api/snapshot?${params}`);if(request!==snapshotRequest||requestCapture!==captureId||requestDecision!==position||requestView.x!==view.x||requestView.y!==view.y||requestView.width!==view.width||requestView.height!==view.height)return;snapshot=result;heatCache=null;pathCache=null;const scope=`${captureId}|${requestDecision}`;if(scope!==selScope){selScope=scope;sel=snapshot.selected_shot?{kind:'shot',sequence:snapshot.selected_shot.sequence}:null;degrade=null;loadReview();}const g=snapshot.field_grid;for(const k of ['gravity_x','gravity_y','truth_x','truth_y','sigma'])g[k]=f32(g[k]);g.carried={};const fg=snapshot.fog_grid;if(fg){fg.risk=f32(fg.risk);fg.pull=f32(fg.pull);}fogCache=null;const c=currentDecision().choice||{};$('velocity').value=c.velocity||8;$('angle').value=c.angle_degrees||0;setStatus('');snapshotBusy=false;render();renderSeek();if(!playing)carryForward(request,requestCapture,requestDecision,params);}
+    try{const step=gridStepForView(),params=`id=${requestCapture}&seq=${requestDecision}&step=${step}&x=${requestView.x}&y=${requestView.y}&width=${requestView.width}&height=${requestView.height}${$('pathResiduals').checked?'&residuals=1':''}${$('paths').value==='all'?'':`&paths=${$('paths').value==='none'?0:$('paths').value}`}`;const result=await api(`/api/snapshot?${params}`);if(request!==snapshotRequest||requestCapture!==captureId||requestDecision!==position||requestView.x!==view.x||requestView.y!==view.y||requestView.width!==view.width||requestView.height!==view.height)return;
+      // Decode before anything can render: loadReview below draws synchronously, and the heat layer is cached.
+      const g=result.field_grid;for(const k of ['gravity_x','gravity_y','truth_x','truth_y','sigma'])g[k]=f32(g[k]);g.carried={};const fg=result.fog_grid;if(fg){fg.risk=f32(fg.risk);fg.pull=f32(fg.pull);}fogCache=null;snapshot=result;heatCache=null;pathCache=null;const scope=`${captureId}|${requestDecision}`;if(scope!==selScope){selScope=scope;sel=snapshot.selected_shot?{kind:'shot',sequence:snapshot.selected_shot.sequence}:null;degrade=null;loadReview();}const c=currentDecision().choice||{};$('velocity').value=c.velocity||8;$('angle').value=c.angle_degrees||0;setStatus('');snapshotBusy=false;render();renderSeek();if(!playing)carryForward(request,requestCapture,requestDecision,params);}
     catch(e){snapshotBusy=false;setStatus(e.message);}
   }
   async function loadTimeline(opts){try{const id=captureId,data=await api(`/api/timeline?id=${id}`);if(id!==captureId)return;timeline=data.timeline;timelineIndex=new Map(timeline.map((item,i)=>[item.sequence,i]));pointCache=null;tView=null;tl0=timeline[0]?.timestamp_unix_ms??0;tl1=Math.max(tl0+1,timeline.at(-1)?.timestamp_unix_ms??1);renderSeek();if(!opts?.jump)$('jump').value='all';updateJumpCount();applyOpen(opts);}catch(e){setStatus(e.message);}loadFogTimeline();}
@@ -279,7 +281,7 @@
       if(!spawns.length)overlay(()=>{ctx.fillStyle='#9ad7ff';ctx.font=`${13*dpr}px system-ui`;ctx.fillText('No spawn samples recorded in this snapshot.',16*dpr,canvas.height-16*dpr);});
     }
     for(const [id,list] of Object.entries(snapshot.world?.ghosts||{}))list.forEach((g,k)=>{ctx.beginPath();ctx.arc(g.x,g.y,6*px,0,Math.PI*2);ctx.globalAlpha=.12+.1*k;ctx.fillStyle=colors[Number(id)%colors.length];ctx.fill();ctx.globalAlpha=1;});
-    const players=snapshot.world?.players||{};for(const [id,p] of Object.entries(players)){const own=id===String(snapshot.world?.own_id);ctx.beginPath();ctx.arc(p.x,p.y,(own?8:6)*px,0,Math.PI*2);ctx.fillStyle=own?'#f4f7ff':colors[Number(id)%colors.length];ctx.fill();ctx.strokeStyle='#080d13';ctx.lineWidth=2*px;ctx.stroke();ctx.fillStyle='#fff';ctx.font=`${12*px}px system-ui`;ctx.fillText(pname(id),p.x+8*px,p.y-8*px);}
+    const players=snapshot.world?.players||{};for(const [id,p] of Object.entries(players)){const own=id===String(snapshot.world?.own_id);ctx.beginPath();ctx.arc(p.x,p.y,(own?8:6)*px,0,Math.PI*2);ctx.fillStyle=own?'#f4f7ff':colors[Number(id)%colors.length];ctx.fill();ctx.strokeStyle='#080d13';ctx.lineWidth=2*px;ctx.stroke();ctx.fillStyle='#fff';ctx.font=`${12*px}px system-ui`;const left=p.x+8*px+ctx.measureText(pname(id)).width>view.x+view.width;ctx.textAlign=left?'right':'left';ctx.fillText(pname(id),p.x+(left?-10:8)*px,p.y+(p.y-20*px<view.y?18:-8)*px);ctx.textAlign='left';}
     for(const sim of simulations){const pts=sim.data.points||[];if(!pts.length)continue;ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(const p of pts)ctx.lineTo(p.x,p.y);ctx.strokeStyle=sim.color;ctx.lineWidth=3*px;ctx.stroke();}
     const shot=sel?.kind==='shot'&&paths().find(p=>p.sequence===sel.sequence);
     if(shot){ctx.strokeStyle='#fff2a8';ctx.lineWidth=3*px;ctx.stroke(shot.path2d);const end=pathEnd(shot);ctx.beginPath();ctx.arc(end.x,end.y,6*px,0,Math.PI*2);ctx.lineWidth=2*px;ctx.stroke();}
@@ -306,11 +308,11 @@
   // the selected bot's on top, paths the belief has not seen dashed. The selected trajectory is always drawn.
   function shownPaths(){const list=paths(),v=$('paths').value;if(v==='none')return [];if(v==='all')return list;return list.slice(-Number(v));}
   function drawPaths(px){
-    const list=shownPaths(),n=list.length,bot=$('bot').value,botId=bot==='all'?null:[...botNames].find(([,name])=>name===bot)?.[0];
+    const list=shownPaths(),n=list.length,bot=$('bot').value,botId=bot==='all'?null:[...botNames].find(([,name])=>name===bot)?.[0],dim=snapshot.selection_kind==='decision'&&review?.shot?.45:1;
     const order=list.map((p,i)=>({p,i,mine:botId!=null&&String(p.player_id)===botId})).sort((a,b)=>a.mine-b.mine||a.i-b.i);
     ctx.save();ctx.lineCap='round';ctx.lineJoin='round';
     for(const {p,i,mine} of order){
-      const age=n>1?i/(n-1):1,alpha=(p.label==='trial'?1:p.label?.startsWith('training')?.35:(n>60?.12:.3)+.65*age)*(botId!=null&&!mine?.35:1);
+      const age=n>1?i/(n-1):1,alpha=(p.label==='trial'?1:p.label?.startsWith('training')?.35:(n>60?.12:.3)+.65*age)*(botId!=null&&!mine?.35:1)*dim;
       ctx.globalAlpha=alpha;ctx.strokeStyle=OUTCOME_COLORS[p.outcome]||OUTCOME_COLORS.unknown;ctx.lineWidth=(p.label==='trial'||mine?2:1.2)*px;
       ctx.setLineDash(newerThanBelief(p)?[5*px,4*px]:[]);ctx.stroke(p.path2d);
     }
@@ -399,7 +401,9 @@
       setStatus('Green: belief · orange: recorded shot on actual map · yellow: current policy on actual map');render();
     }catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
   async function audit(){const d=currentDecision();try{setStatus('Replaying observed paths…');const result=await api(`/api/physics-audit?id=${captureId}&seq=${d.sequence}`);simulations=[{data:{points:result.worst_observed_points},color:'#d7e2ff'},{data:{points:result.worst_rust_points},color:'#ff4da6'}];kv($('comparison'),[['Audited shots',String(result.audited_shots)],['Planets in map',String(result.map_planets)],['Timed samples',String(result.timed_samples)],['Coordinate RMSE',fmt(result.coordinate_rmse)],['Median / p95 / max position error',`${fmt(result.median_position_error)} / ${fmt(result.p95_position_error)} / ${fmt(result.max_position_error)}`],['Worst shot',(w=>w?`event #${w.shot_sequence} · player ${w.player_id} · v${fmt(w.velocity,0)} @ ${fmt(w.angle,1)}° · RMSE ${fmt(w.coordinate_rmse)} · max ${fmt(w.max_position_error)} · Rust: ${String(w.rust_termination?.kind||'—').replaceAll('_',' ')}`:'—')(result.worst_shot)],...(result.note?[[result.note,null]]:[])]);setStatus(`Rust path replay: coordinate RMSE ${fmt(result.coordinate_rmse)} units · worst shot overlaid`);render();}catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
-  $('capture').addEventListener('change',()=>{open(currentView==='sessions'?'game':currentView,$('capture').value);});$('bot').addEventListener('change',()=>{pointCache=null;updateJumpCount();renderCauseLegend();render();writeUrl(false);renderSeek();});$('refresh').addEventListener('click',()=>{if(currentView==='sessions')window.statsPages?.renderSessions(true);else if(currentView==='game')window.statsPages?.renderGame(Number($('capture').value));else{const keep=position;pendingOpen={seq:keep==='none'?undefined:keep,jump:$('jump').value};loadDecisions($('bot').value);}});for(const id of ['beliefPlanets','actualPlanets','contacts','spawns','flyingShots'])$(id).addEventListener('change',render);$('paths').addEventListener('change',loadSnapshot);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{if(currentView==='map'){render();drawScrub();}});
+  $('capture').addEventListener('change',()=>{open(currentView==='sessions'?'game':currentView,$('capture').value);});$('bot').addEventListener('change',()=>{pointCache=null;updateJumpCount();renderCauseLegend();render();writeUrl(false);renderSeek();});$('refresh').addEventListener('click',()=>{if(currentView==='sessions')window.statsPages?.renderSessions(true);else if(currentView==='game')window.statsPages?.renderGame(Number($('capture').value));else{const keep=position;pendingOpen={seq:keep==='none'?undefined:keep,jump:$('jump').value};loadDecisions($('bot').value);}});for(const id of ['beliefPlanets','actualPlanets','contacts','spawns','flyingShots'])$(id).addEventListener('change',render);$('paths').addEventListener('change',loadSnapshot);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{if(currentView==='map')drawScrub();});
+  // The map's size follows the window, the sidebar and the timeline's height.
+  new ResizeObserver(()=>{if(currentView==='map')render();}).observe(canvas);
   let viewportTimer=null;function refreshViewport(){clearTimeout(viewportTimer);viewportTimer=setTimeout(loadSnapshot,120);}
   function zoomAt(factor,px=W/2,py=H/2){const width=Math.max(40,Math.min(W,view.width*factor)),height=width*H/W,cx=view.x+px/W*view.width,cy=view.y+py/H*view.height;view={x:Math.max(0,Math.min(W-width,cx-px/W*width)),y:Math.max(0,Math.min(H-height,cy-py/H*height)),width,height};render();refreshViewport();}
   function resetView(load=true){view={x:0,y:0,width:W,height:H};if(load)loadSnapshot();}
@@ -615,7 +619,7 @@
     {key:'work',label:'estimator time',h:32,on:false,help:'Phase wall time of the estimator update behind each belief (sqrt height; red cap: a part exceeded its ceiling, orange: time cut)'},
     {key:'info',label:'information',h:40,on:false,help:'What each path taught in bits (green: planet found, blue: space ruled out) and the location entropy left (white)'}];
   const rowOn=Object.assign(Object.fromEntries(ROWS.map(r=>[r.key,r.on])),JSON.parse(localStorage.getItem('timelineRows2')||'{}'));
-  function renderRowToggles(){const box=$('rowToggles');box.replaceChildren(Object.assign(document.createElement('span'),{className:'note',textContent:'Rows:'}));for(const r of ROWS){const l=document.createElement('label');l.title=r.help;const c=document.createElement('input');c.type='checkbox';c.checked=rowOn[r.key];c.addEventListener('change',()=>{rowOn[r.key]=c.checked;localStorage.setItem('timelineRows2',JSON.stringify(rowOn));drawScrub();});l.append(c,r.label);box.append(l);}}
+  function renderRowToggles(){const box=$('rowToggles');box.replaceChildren();for(const r of ROWS){const l=document.createElement('label');l.title=r.help;const c=document.createElement('input');c.type='checkbox';c.checked=rowOn[r.key];c.addEventListener('change',()=>{rowOn[r.key]=c.checked;localStorage.setItem('timelineRows2',JSON.stringify(rowOn));drawScrub();});l.append(c,r.label);box.append(l);}}
   renderRowToggles();
   let scrubDrag=false,timelineIndex=new Map(),pointCache=null,jumpSet=new Set(),jumpList=[],killsLoaded=false,gameStats=null,tl0=0,tl1=1,tView=null;
   const decisionAt=seq=>decisionIndex.get(seq);
@@ -719,7 +723,7 @@
         else if(f.has(victim)){c.fillStyle=killer===victim?'#ff9dcf':'#ff4d6a';c.beginPath();c.moveTo(x,bot-1);c.lineTo(x+3,mid+.5);c.lineTo(x-3,mid+.5);c.fill();}
         else{c.fillStyle='#3a4a60';c.fillRect(x-.5,mid-1,1.2,2);}}
     },
-    causes(c,w,[top,bot],points){drawCauses(c,w,points,(top+bot)/2);},
+    causes(c,w,[top,bot],points,u){drawCauses(c,w,points,(top+bot)/2,u);},
     decisions(c,w,[top,bot],points,u){u.axisLabel('dec',(top+bot)/2);const bots=[...new Set(decisions.map(d=>d.bot_name))];for(const p of points){c.fillStyle=colors[Math.max(0,bots.indexOf(p.d.bot_name))%colors.length];c.fillRect(scrubX(p.i,w)-.6,top+1,1.2,bot-top-2);}},
     lag(c,w,[top,bot],points,u){
       u.axisLabel('lag σ',(top+bot)/2);const m=(top+bot)/2;
@@ -745,26 +749,27 @@
   };
   let hoverT=null;
   function drawScrub(){
-    const rows=ROWS.filter(r=>rowOn[r.key]),height=24+rows.reduce((s,r)=>s+r.h+5,0);scrub.style.height=`${height}px`;
+    const rows=ROWS.filter(r=>rowOn[r.key]),height=24+rows.reduce((s,r)=>s+r.h+5,0);scrub.style.height=`${height}px`;document.documentElement.style.setProperty('--scrub',`${height}px`);
     const dpr=window.devicePixelRatio||1,w=scrub.getBoundingClientRect().width;if(!w)return;
     scrub.width=Math.round(w*dpr);scrub.height=Math.round(height*dpr);
     const c=scrubCtx;c.setTransform(dpr,0,0,dpr,0,0);c.fillStyle='#080d13';c.fillRect(0,0,w,height);
     if(!timeline.length){c.fillStyle='#8799af';c.font='12px system-ui';c.fillText('Loading timeline…',PAD_L,height/2);return;}
-    const points=scrubPoints();c.font='10px ui-monospace,monospace';
+    const points=scrubPoints(),labels=[];c.font='10px ui-monospace,monospace';
     const u={
       title:(top,parts)=>{let x=PAD_L+4;for(const [text,color] of parts){c.fillStyle=color;c.fillText(text,x,top+10);x+=c.measureText(text).width+10;}},
-      axisLabel:(text,y)=>{c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText(text,PAD_L-4,y+3);c.textAlign='left';},
+      axisLabel:(text,y)=>labels.push([text,y+3]),
       series:(list,value,y,color,steps)=>{c.strokeStyle=color;c.lineWidth=1.5;c.beginPath();let pen=false,last=null;for(const p of list){const v=value(p);if(!Number.isFinite(v)){pen=false;continue;}const x=scrubX(p.i,w),yy=y(v);if(pen&&steps)c.lineTo(x,last);pen?c.lineTo(x,yy):c.moveTo(x,yy);pen=true;last=yy;}c.stroke();},
     };
     c.save();c.beginPath();c.rect(PAD_L-1,0,w-PAD_L-PAD_R+2,height);c.clip();
     let y=7;
     for(const r of rows){c.fillStyle='#0d1520';c.fillRect(PAD_L,y,w-PAD_L-PAD_R,r.h);ROW_DRAW[r.key](c,w,[y,y+r.h],points,u);y+=r.h+5;}
-    if(gameStats?.end_card_ms!=null){const x=tX(gameStats.started_at_unix_ms+gameStats.end_card_ms,w);c.fillStyle='#ffffff0d';c.fillRect(x,0,w-x,height-16);c.fillStyle='#8799af';c.fillText('end card',x+3,height-19);}
+    if(gameStats?.end_card_ms!=null){const x=tX(gameStats.started_at_unix_ms+gameStats.end_card_ms,w);c.fillStyle='#ffffff0d';c.fillRect(x,0,w-x,height-16);c.fillStyle='#8799af';c.fillText('end card',Math.min(x+3,w-PAD_R-c.measureText('end card').width-2),height-19);}
     c.globalAlpha=.7;c.strokeStyle='#ff6b6b';c.lineWidth=1.5;for(let i=0;i<timeline.length;i++)if(timeline[i].kind==='planets'){const x=scrubX(i,w);c.beginPath();c.moveTo(x,0);c.lineTo(x,height-16);c.stroke();}c.globalAlpha=1;
     if($('jump').value!=='all'){c.fillStyle='#ffe27a';for(const i of jumpList)c.fillRect(scrubX(i,w)-.75,0,1.5,5);}
     if(hoverT!=null&&!scrubDrag){const x=tX(hoverT,w);c.strokeStyle='#ffe27a44';c.lineWidth=1;c.beginPath();c.moveTo(x,0);c.lineTo(x,height-16);c.stroke();}
     const h=headIndex();if(h>=0){const x=scrubX(h,w);c.strokeStyle='#ffe27a';c.lineWidth=2;c.beginPath();c.moveTo(x,0);c.lineTo(x,height-16);c.stroke();c.fillStyle='#ffe27a';c.beginPath();c.moveTo(x-5,0);c.lineTo(x+5,0);c.lineTo(x,7);c.fill();}
     c.restore();
+    c.fillStyle='#7d8ea5';c.textAlign='right';for(const [text,ly] of labels)c.fillText(text,PAD_L-4,ly);c.textAlign='left';
     // Time axis: game clock since the capture's first event.
     const [a,b]=tvRange(),span=b-a,stepS=[1,2,5,10,15,30,60,120,300,600].find(s=>s*1000*8>=span)||900;
     c.fillStyle='#7d8ea5';c.textAlign='center';for(let t=Math.ceil((a-tl0)/1000/stepS)*stepS;t*1000+tl0<=b;t+=stepS){const x=tX(tl0+t*1000,w);c.fillRect(x,height-15,1,3);c.fillText(window.statsPages?SP().clockT(t*1000).replace(/\.0$/,''):String(t),x,height-4);}c.textAlign='left';
@@ -799,6 +804,9 @@
   $('latest').addEventListener('click',()=>{pause();position='none';drawScrub();loadSnapshot();writeUrl(false);renderSeek();});
   // ---- Playback: the head advances in game time at the chosen speed; snapshots load as fast as the server answers ----
   let playing=null;
+  // Selects and checkboxes give the keyboard back to the player once changed; open menus close on a click elsewhere.
+  document.querySelector('main').addEventListener('change',e=>{if(e.target.matches('select,input[type=checkbox]'))e.target.blur();});
+  document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.menu[open]'))if(!m.contains(e.target))m.open=false;});
   function pause(){if(playing){cancelAnimationFrame(playing.frame);playing=null;$('play').textContent='▶';}}
   function play(){
     if(playing){pause();return;}if(!timeline.length)return;if(position==='none')goto(0);
@@ -948,7 +956,7 @@
   const handle=$('sideHandle'),main=document.querySelector('main'),setSide=px=>{main.style.setProperty('--side',`${Math.round(Math.max(300,Math.min(900,px)))}px`);};
   if(Number(localStorage.getItem('sideWidth')))setSide(Number(localStorage.getItem('sideWidth')));
   handle.addEventListener('pointerdown',e=>{handle.setPointerCapture(e.pointerId);handle.dataset.drag='1';});
-  handle.addEventListener('pointermove',e=>{if(handle.dataset.drag!=='1')return;setSide(window.innerWidth-e.clientX);render();drawScrub();});
+  handle.addEventListener('pointermove',e=>{if(handle.dataset.drag!=='1')return;setSide(window.innerWidth-e.clientX);drawScrub();});
   handle.addEventListener('pointerup',()=>{handle.dataset.drag='';localStorage.setItem('sideWidth',getComputedStyle(main).getPropertyValue('--side').replace('px',''));});
   // Opens the page the URL names (the Games list by default).
   window.inspector={open,CAUSES,MAP_ERROR_KINDS,causeText};

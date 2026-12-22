@@ -290,7 +290,7 @@
           const p = pooled(list), botsPerGame = Math.max(...list.map(r => G(r).bots || 0));
           const agg = {id: '', started: el('span', {}, collapsed.has(k) ? '▸ ' : '▾ ', new Date(list[0].started_at_unix_ms).toLocaleString(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})), map: `${list.length} maps`, bots: el('span', {title: list[0].name || ''}, String(botsPerGame)), length: clock(p.ms),
             kpm: heat(p.botMin ? p.kills / p.botMin : null, ctx.kpm, v => fmt(v, 1)), kills: String(p.kills), deaths: String(p.deaths), kd: heat(p.deaths ? p.kills / p.deaths : null, ctx.kd, v => fmt(v, 2)), acc: heat(p.shots ? p.hits / p.shots : null, ctx.acc, pct),
-            lost: heat(p.shots ? p.lost / p.shots : null, ctx.lost, pct, true), cap: heat(p.cap, ctx.cap, pct, true), launches: String(p.allShots), planets: el('span', {className: 'muted'}, (list[0].name || '').replaceAll(',', ', ')), rev: COLS.find(c => c[0] === 'rev')[4](list[0]), open: ''};
+            lost: heat(p.shots ? p.lost / p.shots : null, ctx.lost, pct, true), cap: heat(p.cap, ctx.cap, pct, true), launches: String(p.allShots), planets: el('span', {className: 'muted names'}, (list[0].name || '').replaceAll(',', ', ')), rev: COLS.find(c => c[0] === 'rev')[4](list[0]), open: ''};
           out.push({className: 'session-head', cells: COLS.map(c => el('td', {}, agg[c[0]] ?? '')), onclick: () => { collapsed.has(k) ? collapsed.delete(k) : collapsed.add(k); renderSessionTable(shownRows()); }, title: `${list[0].name || ''} · click to ${collapsed.has(k) ? 'expand' : 'collapse'}`});
           if (collapsed.has(k)) continue;
         }
@@ -418,7 +418,7 @@
   }
   function drawLanes() {
     const cv = $('laneChart'); if (!cv || !game?.lanes || !cv.offsetParent) return;
-    const lanes = game.lanes, ROW = 4, GAP = 8, L = 110, R = 10, T = 6, B = 20, dpr = devicePixelRatio || 1, w = cv.getBoundingClientRect().width || 800;
+    const lanes = game.lanes, ROW = 4, GAP = 8, L = 110, R = 10, T = 17, B = 20, dpr = devicePixelRatio || 1, w = cv.getBoundingClientRect().width || 800;
     const h = T + B + lanes.reduce((s, l) => s + l.count * ROW + GAP + 6, 0);
     cv.style.height = `${h}px`; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
     const c = cv.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.font = '10px ui-monospace,monospace';
@@ -444,7 +444,7 @@
       for (const k of game.stats.kills) { if (k[1] !== lane.p.id || k[1] === k[2] || k[0] < a || k[0] > b) continue; const x = X(k[0]); c.fillStyle = '#7de3a1'; c.fillRect(x - .75, y - 3, 1.5, 3); }
       y += height + GAP;
     }
-    if (game.stats.end_card_ms != null && game.stats.end_card_ms >= a && game.stats.end_card_ms <= b) { const x = X(game.stats.end_card_ms); c.fillStyle = '#ffffff10'; c.fillRect(x, T, w - R - x, h - T - B); c.fillStyle = '#8799af'; c.fillText('end card', x + 3, h - B + 12); }
+    if (game.stats.end_card_ms != null && game.stats.end_card_ms >= a && game.stats.end_card_ms <= b) { const x = X(game.stats.end_card_ms); c.fillStyle = '#ffffff10'; c.fillRect(x, T, w - R - x, h - T - B); c.fillStyle = '#8799af'; c.fillText('end card', Math.min(x + 3, w - R - c.measureText('end card').width - 2), 10); }
     c.fillStyle = '#7d8ea5'; c.textAlign = 'center';
     for (let k = 0; k <= 8; k++) { const t = a + (b - a) * k / 8; c.fillText(clock(t), Math.max(L + 14, Math.min(w - R - 14, X(t))), h - 6); }
     c.textAlign = 'left';
@@ -563,7 +563,7 @@
     const panels = [['quarters', ['Q1', 'Q2', 'Q3', 'Q4'], 'Accuracy by quarter (launch time; lost launches count as misses)'], ['by_speed', ['< 10', '10–20', '≥ 20'], 'Accuracy by launch speed'], ['by_flight', ['< 100', '100–300', '≥ 300'], 'Accuracy by flight length (samples ≈ ticks, ended shots)'], ['by_distance', ['< 500', '500–1500', '≥ 1500'], 'Accuracy by flight distance (world units, ended shots)']];
     $('accuracyPanels').replaceChildren(...panels.map(([key, labels, title]) => {
       const rows = labels.map((label, i) => ({cells: [label, ...groups.map(([, list, color]) => { const shots = list.reduce((t, p) => t + (p[key]?.[i]?.shots || 0), 0), hits = list.reduce((t, p) => t + (p[key]?.[i]?.hits || 0), 0); const td = el('td', {title: `${hits} hits of ${shots}`}, shots ? `${pct(hits / shots)} · ${shots}` : '—'); if (shots) td.style.background = `linear-gradient(90deg, ${color}33 ${100 * hits / shots}%, transparent 0)`; return td; })]}));
-      return el('div', {className: 'panel'}, el('h3', {}, title), table(['', ...groups.map(g => g[0])], rows));
+      return el('div', {className: 'panel'}, el('h3', {}, title), el('div', {style: 'overflow-x:auto'}, table(['', ...groups.map(g => g[0])], rows)));
     }));
   }
   function renderMatrix() {
