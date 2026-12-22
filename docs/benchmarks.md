@@ -132,6 +132,38 @@ won all **6 of 6** games.
 | **`Gravitoast` (`18e9acb`, `--threads 5`)** | 41.92 | 34.00 | 45.88 | 29.67 | 46.58 | 60.6 | **0.692** | 15.35 | 4.51 | 17.6 s |
 | **`Dummy` (`--dummy`)** | 2.17 | 2.00 | 2.25 | 2.08 | 2.17 | 58.6 | 0.037 | 5.13 | 0.72 | 0.1 s |
 
+### 16-slot ring-buffer eviction audit and adaptive survival ablation (82 Jolly pairs)
+
+Exact replay of NewtonWars's 16-slot per-player circular projectile buffer
+(`scripts/harness/metrics.py`, `0cc2cd1`) showed that in high-death lobbies
+(`40–50 deaths/min`, where each own death injects 10 debris slots), **`25.7–29.7%`**
+of Einsteinbot's deliberate launches are overwritten mid-air (`91–100%` by repeat
+own-death debris, median eviction age `~91 ticks` vs `1.5–7.9%` in calm `3–12 d/m`
+remote `rate = 2` lobbies). In the 8-player arena above, `Einstein_New` lost `25.7%`
+of deliberate launches to eviction vs `11.3%` for `Gravitoast` (`v = 15.35`), yet led
+`Gravitoast` on **finished-launch conversion** (`0.867` vs `0.790` `kills/finished`).
+Mid-air eviction also explained ~100% of `H1`'s live `kills/launch` drop (`ev%`
+`26.5% → 28.6%`, `kills/finished` unchanged `0.723 → 0.722`) and ~75% of `H3`'s
+(`ev%` `28.5% → 30.7%`).
+
+Three adaptive `own_doom`-conditioned Erlang-2/Poisson ring-survival variants were
+tested live against `wave2_final` (`7866fd2`, 4-player self-play vs 3× `aa35d26`,
+2 focal CPUs, fresh seeds `522200–522215`, `522300–522323`, `522400–522415`):
+
+| Variant vs `7866fd2` | Pairs / regime | `kills/min` Δ | `points/min` Δ | `eviction_rate` Δ | `energy/shot` Δ | `kills/100e` Δ | Outcome |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`ring_s2`** (own-tempo survival + relaxed `> 12` curb, no `100t` floor) | 16 (`r=4`, 40 s) | **−4.88** (4/12) | −1.97 | +1.48 pp | **+0.51** | −0.34 | **Rejected** |
+| **`ring_s5`** (`ring_s4` + pre-launch `wait_ticks` death penalty) | 10 (`r=4`, 40 s) | **−4.80** (`[−9.6, −0.3]`) | **−3.75** | **+5.60 pp** (`+11.1 pp @0–20 s`) | −0.03 | −0.39 | **Rejected** |
+| **`ring_s4`** (lobby-pooled survival + `100t` floor, keeping `> 12` curb) | 40 (`r=4`, 40 s) | +0.23 (`[−3.41, +3.86]`) | −1.05 | −1.80 pp (25 down / 15 up) | **+0.293** (`[+0.088, +0.498]`) | +0.02 | Borderline |
+| **`ring_s4`** (same build, standard energy rate) | 16 (`r=2`, 60 s) | +2.19 (med +4.0, 10/5/1) | +2.69 (11/5) | −0.05 pp (`@0–20 s`: **−8.63 pp**, 13/3) | +0.054 (med −0.114) | +0.13 (`@0–20 s`: **+0.54**) | Borderline |
+| **`ring_s4` pooled** | **56** (`r=4` + `r=2`) | **+0.79** (`[−2.14, +3.71]`, 28/26/2) | **+0.02** (25/27/4) | −1.30 pp (`@0–20 s`: **−4.71 pp**, 38/17) | **+0.225** (`[+0.046, +0.403]`) | +0.05 | **Not defaulted** |
+
+Across all 56 `ring_s4` pairs, opening `@0–20 s` improved cleanly (`ev% −4.71 pp`,
+95% *t* `[−7.98, −1.44]`; `kills/launch +3.19 pp`, `[+0.02, +6.35]`), while `@20–60 s`
+saturated `own_death_rate` near `45–50 d/m`, overpowering the `> 12` curb (`v = 17+`
+share rose in all three batches, `energy/shot +0.31`) and leaving overall scoring flat.
+`7866fd2` (`197aeb6`) remains the simpler default on the live Pareto ridge.
+
 ### Cumulative offline workloads (`7866fd2` vs `aa35d26`, `--release`)
 
 | Hardware | Workload (independent worlds / captures) | Metric | Baseline → Wave-2 | Change |
