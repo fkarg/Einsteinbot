@@ -315,6 +315,7 @@ fn analyse(
         "victim": victim,
         "observed_victim": observed_victim,
         "fin_sequence": after.fin.as_ref().map(|(s, _)| *s),
+        "begin_sequence": after.begin,
         "paths_fitted": fitted,
         "flight_ticks": choice["flight_ticks"],
         "victim_doom": choice["victim_doom"],

@@ -64,7 +64,7 @@
     .cause-legend { display:flex; flex-wrap:wrap; gap:2px 12px; font:10px ui-monospace,monospace; color:#8799af; } .cause-legend span { display:inline-flex; align-items:center; gap:4px; cursor:pointer; } .cause-legend span:hover { color:#e7edf6; } .cause-legend svg { width:11px; height:11px; }
     .pm { border:1px solid #263244; border-radius:6px; padding:9px; font-size:12px; color:#b6c5d8; } .pm .head { display:flex; gap:8px; align-items:flex-start; } .pm .head svg { width:16px; height:16px; flex:none; margin-top:1px; } .pm .head b { color:#e7edf6; font-weight:600; }
     .alt { display:grid; grid-template-columns:1fr; gap:1px; margin:6px 0 2px; font:11px ui-monospace,monospace; color:#9fb0c5; } .alt .bar { height:9px; border-radius:2px; background:#4f9bff; } .alt .bar.doomed { background:transparent; border:1px dashed #4f9bff; } .alt .row { margin-bottom:4px; } .alt .chosen { color:#ffe27a; }
-    .scrubbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; } .scrubbar button { padding:3px 9px; } .scrubbar select { padding:3px 6px; font-size:12px; }
+    .scrubbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; } .scrubbar .clock, #seekClock { font:600 13px ui-monospace,monospace; color:#ffe27a; min-width:118px; text-align:center; } .scrubbar button { padding:3px 9px; } .scrubbar select { padding:3px 6px; font-size:12px; }
     .rowtoggles { display:flex; gap:8px; flex-wrap:wrap; font-size:11px; } .rowtoggles label { font-size:11px; gap:3px; }
     #scrub { width:100%; height:180px; background:#080d13; border:1px solid #263244; border-radius:5px; cursor:ew-resize; touch-action:none; }
     .table { width:100%; border-collapse:collapse; font:11px/1.4 ui-monospace,monospace; color:#b6c5d8; }
@@ -81,7 +81,22 @@
     .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
     canvas.chart { width:100%; height:220px; display:block; cursor:crosshair; }
     .sessions .table td, .sessions .table th { padding:4px 6px; }
+    .gamegrid { display:grid; grid-template-columns:minmax(0,1fr) 470px; gap:14px; align-items:start; }
+    .gamemain { display:flex; flex-direction:column; gap:14px; min-width:0; }
+    .gameside { position:sticky; top:58px; }
+    canvas.lanes { width:100%; display:block; cursor:crosshair; }
+    .livebox .livehead { display:flex; gap:4px; align-items:baseline; flex-wrap:wrap; margin-bottom:6px; } .livebox .livehead label { font-size:11px; }
+    .livebox { overflow-x:auto; } .table.live td, .table.live th { padding:3px 3px; } .table.live td:first-child { max-width:96px; overflow:hidden; text-overflow:ellipsis; } .table.live tr.team td { border-top:1px solid #34445a; color:#d9e5f4; } .table.live td.pos { color:#7de3a1; } .table.live td.neg { color:#ff7a8a; }
+    .liveactions { display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:8px; flex-wrap:wrap; }
+    .shotcard { border:1px solid #34445a; border-radius:6px; padding:8px 10px; margin-top:8px; font-size:12px; color:#b6c5d8; display:flex; flex-direction:column; gap:3px; } .shotcard b { color:#ffe27a; } .shotcard button { margin:4px 6px 0 0; }
+    .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+    .scrollbox { max-height:420px; overflow:auto; } .table.log td:nth-child(2), .table.log td:nth-child(5), .table.log td:nth-child(6), .table.log td:nth-child(9), .table.log th:nth-child(2), .table.log th:nth-child(5), .table.log th:nth-child(6), .table.log th:nth-child(9) { text-align:left; }
+    .heat { padding:1px 5px; border-radius:3px; }
+    .table.games td { padding:3px 6px; } .table.games tr.in-session td:first-child { padding-left:16px; color:#8799af; }
     tr.session-head td { background:#111a27; color:#d9e5f4; font-weight:600; cursor:pointer; border-top:2px solid #263244; }
+    #seekPanel { border:1px solid #263244; border-radius:6px; padding:8px 9px; margin-bottom:6px; }
+    .seekrow { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; } .seekrow button { padding:3px 8px; } .seekrow .clock { font:600 14px ui-monospace,monospace; color:#ffe27a; min-width:120px; }
+    @media(max-width:1300px) { .gamegrid { grid-template-columns:1fr; } .gameside { position:static; } }
     tr.session-head:hover td { background:#17263a; }
     tr.ours td:first-child { box-shadow:inset 3px 0 0 #ffe27a; }
     td.bar { min-width:110px; } .hbar { display:flex; height:12px; border-radius:3px; overflow:hidden; background:#111a27; } .hbar i { display:block; height:100%; }
@@ -117,11 +132,11 @@
     </div>
     <div id="sessionCards" class="cards"></div>
     <div class="panel">
-      <h3>Trend over games <select id="trendMetric"><option value="kpm">kills / min per bot</option><option value="accuracy">accuracy (hits / launches)</option><option value="kd">kills / death</option><option value="dpm">deaths / min per bot</option><option value="missing">missing truth planets at the end</option></select><span class="note">One dot per game, chronological; colour = git revision, size = duration. Click a dot to open the game.</span></h3>
+      <h3>Trend over games <select id="trendMetric"><option value="kpm">kills / min per bot</option><option value="accuracy">accuracy (hits / launches)</option><option value="kd">kills / death</option><option value="dpm">deaths / min per bot</option><option value="lost">lost shots (no end)</option><option value="cap">time at the energy cap</option><option value="missing">missing truth planets at the end</option></select><span class="note">One dot per game, chronological; colour = git revision, size = duration. Click a dot to open the game.</span></h3>
       <canvas id="trend" class="chart" height="220"></canvas>
       <div id="trendLegend" class="stack-legend"></div>
     </div>
-    <div class="panel">
+    <div class="panel" style="overflow:auto">
       <table id="sessionTable" class="table"></table>
     </div>
   </section>
@@ -129,30 +144,50 @@
   <section id="game" class="page" hidden>
     <div class="toolbar" id="gameHeader"></div>
     <div id="gameCards" class="cards"></div>
-    <div class="panel"><h3>Scoreboard <span class="note">Kills are respawns right after a shot ended at the victim (the protocol sends no score). Accuracy = opponent hits / launches. Highlighted rows are our bots. Click a column to sort.</span></h3><div style="overflow:auto"><table id="scoreboard" class="table"></table></div></div>
-    <div class="grid2">
-      <div class="panel"><h3>Kills over time <span class="note">Cumulative per player. Click to open the map at the nearest kill.</span></h3><canvas id="killChart" class="chart"></canvas><div id="killLegend" class="stack-legend"></div></div>
-      <div class="panel"><h3>Map learning <span class="note">Estimated planets and missing truth planets per decision. Click to open that decision.</span></h3><canvas id="learnChart" class="chart"></canvas><div id="learnLegend" class="stack-legend"></div></div>
+    <div class="gamegrid">
+      <div class="gamemain">
+        <div class="panel"><h3>Every shot <span class="note">One lane per player; each launch is a bar from launch to end, coloured by what became of it (hover the legend). Green ticks above a lane: its kills; red below: its deaths. Click a bar for the shot; hover anywhere to move the time cursor.</span><span class="note" id="laneZoom"></span></h3>
+          <canvas id="laneChart" class="lanes"></canvas>
+          <div id="laneLegend" class="stack-legend"></div>
+          <div id="laneSelection"></div>
+        </div>
+        <div class="grid2">
+          <div class="panel"><h3>Kills <select id="killMode"><option value="total">cumulative</option><option value="rate">per minute (trailing window)</option></select></h3><canvas id="killChart" class="chart"></canvas><div id="killLegend" class="stack-legend"></div></div>
+          <div class="panel"><h3>Accuracy <select id="accMode"><option value="acc">hits / shots resolved (trailing window)</option><option value="rate">launches per minute (trailing window)</option></select></h3><canvas id="accChart" class="chart"></canvas><div id="accLegend" class="stack-legend"></div></div>
+        </div>
+        <div class="grid2">
+          <div class="panel"><h3>Launches by fate <select id="shotsWho"><option value="ours">our bots</option><option value="others">other players</option></select><span class="note" id="shotsBin"></span></h3><canvas id="shotsChart" class="chart"></canvas><div id="shotsLegend" class="stack-legend"></div></div>
+          <div class="panel"><h3>Energy <span class="note">Our bots, modelled from the upstream rules and exact at every report of their own energy; per player in the table.</span></h3><canvas id="energyChart" class="chart"></canvas><div id="energyLegend" class="stack-legend"></div></div>
+        </div>
+        <div class="grid2">
+          <div class="panel"><h3>Map learning <span class="note">Estimated and missing truth planets per decision.</span></h3><canvas id="learnChart" class="chart"></canvas><div id="learnLegend" class="stack-legend"></div></div>
+          <div class="panel"><h3>Energy management</h3><div id="energyTable"></div></div>
+        </div>
+      </div>
+      <aside class="gameside"><div class="panel" id="cursorPanel"></div></aside>
     </div>
+    <div class="panel"><h3>Scoreboard <span class="note">Kills are respawns right after a shot ended at the victim (the protocol sends no score). Accuracy = opponent hits / launches. Highlighted rows are our bots. Click a column to sort.</span></h3><div style="overflow:auto"><table id="scoreboard" class="table"></table></div></div>
     <div class="grid2">
       <div class="panel"><h3>Why shots missed <span class="note">Post-mortem cause of every decision, per bot. Click a segment to step through those decisions in the map.</span></h3><div id="causeBars"></div></div>
       <div class="panel"><h3>What each bot decided <span class="note">Recorded targeting decisions: shots by reason, waits by recorded reason.</span></h3><div id="decisionBars"></div></div>
     </div>
-    <div class="grid2">
-      <div class="panel"><h3>Shot outcomes <span class="note">Every deliberate launch (debris excluded). “No end”: evicted from a full shot table or removed when the shooter died.</span></h3><div id="outcomeBars"></div></div>
-      <div class="panel"><h3>Energy <span class="note">Reported energy of our bots; dashed line: the 200 cap.</span></h3><canvas id="energyChart" class="chart"></canvas><div id="energyLegend" class="stack-legend"></div></div>
-    </div>
-    <div class="grid3" id="accuracyPanels"></div>
+    <div class="panel"><h3>Shot outcomes</h3><div id="outcomeBars"></div></div>
+    <div class="grid4" id="accuracyPanels"></div>
+    <div class="panel"><h3>Shot log <select id="logWho"></select><select id="logFate"><option value="all">all fates</option><option value="hits">hits</option><option value="misses">misses that ended</option><option value="lost">lost (no end)</option><option value="6">lost: shooter died</option><option value="5">evicted</option><option value="7">end card</option></select><span class="note">Click a row to show it in the lanes above.</span></h3><div id="shotLog" class="scrollbox"></div></div>
     <div class="panel"><h3>Who killed whom <span class="note">Rows: killer, columns: victim.</span></h3><div id="killMatrix" style="overflow:auto"></div></div>
   </section>
 
   <main hidden>
     <section class="map-area">
       <div class="scrubbar">
-        <button id="prevDecision" title="Previous match of the jump filter (Shift+←)">⏮</button><button id="prevEvent" title="Previous event (←)">◀</button><button id="nextEvent" title="Next event (→)">▶</button><button id="nextDecision" title="Next match of the jump filter (Shift+→)">⏭</button><button id="latest" title="Latest state (End)">Latest</button>
+        <button id="play" title="Play / pause (Space)">▶</button><select id="speed" title="Playback speed (game time per real time)"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option></select>
+        <button id="back5" title="Back 5 s (,)">−5s</button><button id="prevEvent" title="Previous event (←)">◀</button><button id="nextEvent" title="Next event (→)">▶</button><button id="fwd5" title="Forward 5 s (.)">+5s</button>
+        <span id="seekClock" class="clock"></span>
+        <button id="prevDecision" title="Previous match of “Jump to” (Shift+←)">⏮</button>
         <label title="What ⏮/⏭ and Shift+arrows step to">Jump to <select id="jump">
           <option value="all">any decision</option><option value="misses">missed predicted hits</option><option value="map_error">map errors</option><option value="early_blind">early-map blind</option><option value="target_gone">target already gone</option><option value="timing">timing mismatches</option><option value="hits">hits</option><option value="lost">shots lost / not fired</option><option value="waits">waits</option><option value="kills">kills (by the bot filter)</option><option value="deaths">deaths (of the bot filter)</option><option value="worst">worst predicted beliefs</option>
-        </select></label><span id="jumpCount" class="note"></span>
+        </select></label><button id="nextDecision" title="Next match of “Jump to” (Shift+→)">⏭</button><span id="jumpCount" class="note"></span>
+        <button id="latest" title="Latest state (End)">Latest</button>
         <span id="decisionLabel"></span>
       </div>
       <canvas id="scrub" aria-label="Capture timeline"></canvas>
@@ -165,6 +200,7 @@
           <div class="lg"><small>Versus truth</small><div class="layers"><button type="button" class="layer" data-layer="error" id="errorLayer">Belief error</button></div></div>
         </div>
         <label title="Paths of the current map epoch up to this point, coloured by their inferred outcome; the selected shot and the decision's own shot are always drawn">Paths <select id="paths"><option value="none">none</option><option value="15" selected>last 15</option><option value="50">last 50</option><option value="200">last 200</option><option value="all">all</option></select></label>
+        <label title="Shots in the air at this moment: the part flown solid with the projectile as a dot, the recorded rest of the path dashed"><input type="checkbox" id="flyingShots" checked> Shots in flight</label>
         <label><input type="checkbox" id="beliefPlanets" checked> Estimated planets</label>
         <label id="actualPlanetsLabel"><input type="checkbox" id="actualPlanets" checked> Truth planets</label>
         <label><input type="checkbox" id="contacts"> Contacts</label>
@@ -183,7 +219,7 @@
       <details class="explain"><summary>Keys and reading guide</summary>
         <ul>
           <li>Hover anything for numbers; click to pin it in the sidebar. Scroll zooms, Shift+drag pans, double-click shows the full map.</li>
-          <li>←/→ step events; Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; Home/End jump to the start or the latest state. The URL always points at the current view, so it can be shared or bookmarked.</li>
+          <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
           <li>Timeline rows can be switched on under the timeline. Kills: ▲ a kill by the bot filter (or by any of our bots), ▼ its death, grey dots other kills.</li>
           <li>Outcomes, matches and repairs compare against truth for diagnosis only; distance is not cause.</li>
         </ul>
@@ -191,6 +227,7 @@
     </section>
     <div id="sideHandle" title="Drag to resize the sidebar"></div>
     <aside>
+      <div id="seekPanel"></div>
       <div id="decisionPanel" hidden>
         <h2>Why it turned out this way</h2>
         <div id="postmortem" class="pm"></div>

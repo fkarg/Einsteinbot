@@ -22,22 +22,77 @@ const TRACE_LIMIT: i64 = 2000;
 const DEBRIS_SPEED: f64 = 3.0;
 /// Upstream default energy `limit`.
 const ENERGY_CAP: f64 = 200.0;
-/// Energy samples kept per bot for the chart.
-const ENERGY_POINTS: usize = 600;
 
 fn is_debris(angle: f64, velocity: f64) -> bool {
     velocity == DEBRIS_SPEED && angle.fract() != 0.0
 }
 
-/// Shot outcome codes in `shots` rows.
+/// What became of a deliberate launch (`shots[*][SHOT_FATE]`, `FATE_KEYS` for the names).
+///
+/// The fates without an end follow upstream `simulation.c`: each player's 16 shot slots form a
+/// ring that every launch, debris included, advances (`currentShot`), so a launch silently ends
+/// the shooter's 16th-latest shot (`Evicted`). A killed player's 10 debris particles are
+/// launched into the victim's own ring, so dying takes the next 10 slots and ends the oldest of
+/// its shots still in flight (`LostOnDeath`). The end card stops the simulation (`simulate()` runs only while playing) and
+/// the next map clears every slot, so shots in flight at the end card, and launches made on it,
+/// never end (`EndCard`). A leaving player's shots stop (`Left`); a capture that stopped while
+/// shots flew leaves them `InFlight`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Outcome {
+pub enum Fate {
     Hit = 0,
     SelfHit = 1,
     Planet = 2,
     Escaped = 3,
     Limit = 4,
+    Evicted = 5,
+    LostOnDeath = 6,
+    EndCard = 7,
+    Left = 8,
+    InFlight = 9,
 }
+
+pub const FATE_KEYS: [&str; 10] = [
+    "hits",
+    "self_hits",
+    "planet",
+    "escaped",
+    "limit",
+    "evicted",
+    "lost_on_death",
+    "end_card",
+    "left",
+    "in_flight",
+];
+
+impl Fate {
+    fn finished(self) -> bool {
+        (self as u8) <= Fate::Limit as u8
+    }
+}
+
+/// Upstream `numShots`: the shot slots per player.
+const SHOT_SLOTS: u64 = 16;
+/// Upstream spawn energy, and the default regeneration until measured (energy per second).
+const SPAWN_ENERGY: f64 = 20.0;
+const DEFAULT_RATE: f64 = 2.5;
+/// Energy samples per player kept for the chart (the step grows with the game's length).
+const ENERGY_SAMPLES: i64 = 800;
+
+/// Columns of a `shots` row.
+const SHOT_COLUMNS: [&str; 11] = [
+    "launch_ms",
+    // The end, or for a launch without one, when it stopped existing.
+    "end_ms",
+    "player",
+    "velocity",
+    "angle",
+    "fate",
+    "samples",
+    "begin_seq",
+    "fin_seq",
+    "victim",
+    "energy_before",
+];
 
 #[derive(Default, Clone, Copy)]
 struct Bin {
@@ -58,17 +113,14 @@ struct Player {
     last_ms: Option<i64>,
     spawn_ms: Option<i64>,
     shots: u32,
-    finished: u32,
-    hits: u32,
-    self_hits: u32,
-    planet: u32,
-    escaped: u32,
-    limit: u32,
+    fates: [u32; 10],
     debris_kills: u32,
     kills: u32,
     deaths: u32,
     self_kills: u32,
     energy_spent: f64,
+    energy_before_sum: f64,
+    energy_before_n: u32,
     distance: f64,
     lives: Vec<i64>,
     first_kill_ms: Option<i64>,
@@ -81,27 +133,26 @@ struct Player {
     victims: BTreeMap<u32, u32>,
 }
 
-struct Flight {
+/// One launch (debris included: it advances the shot ring and can kill).
+struct Launch {
     player: u32,
     angle: f64,
     velocity: f64,
-    begin_ms: i64,
-}
-
-struct Fin {
-    sequence: i64,
-    player: u32,
-    begin_ms: Option<i64>,
-    end_ms: i64,
-    velocity: f64,
     debris: bool,
+    begin_ms: Option<i64>,
+    begin_seq: Option<i64>,
+    end_ms: Option<i64>,
+    fin_seq: Option<i64>,
     end: Option<(f64, f64)>,
     samples: i64,
     distance: Option<f64>,
-    outcome: Option<Outcome>,
+    fate: Option<Fate>,
     victim: Option<u32>,
     /// Another player within `HIT_DISTANCE` of the endpoint when the shot ended.
     near_player: bool,
+    energy_before: Option<f64>,
+    /// When a launch without an end stopped existing (evicted, lost, end card, left).
+    gone_ms: Option<i64>,
 }
 
 /// One inbound event as the stats need it (no path points unless `detailed`).
@@ -177,6 +228,46 @@ fn read_rows(connection: &Connection, capture_id: i64, detailed: bool) -> Result
         .map_err(|error| error.to_string())
 }
 
+/// When the end card began: the latest `board_mode` entry our client recorded that no later
+/// exit cancelled. `None` when none was recorded.
+fn end_card_start(connection: &Connection, capture_id: i64) -> Result<Option<i64>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT timestamp_unix_ms, json_extract(data_json,'$.active') FROM diagnostics
+             WHERE capture_id=?1 AND kind='board_mode' ORDER BY sequence",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut start = None;
+    let rows = statement
+        .query_map([capture_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<bool>>(1)?))
+        })
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        match row.map_err(|error| error.to_string())? {
+            (ms, Some(true)) => {
+                start.get_or_insert(ms);
+            }
+            (_, _) => start = None,
+        }
+    }
+    Ok(start)
+}
+
+/// The regeneration rate our bots measured, from the last decision's ledger (`None` when absent).
+fn bot_rate(connection: &Connection, capture_id: i64) -> Result<Option<f64>, String> {
+    connection
+        .query_row(
+            "SELECT json_extract(data_json,'$.bot_state.players.rate_per_s') FROM diagnostics
+             WHERE capture_id=?1 AND kind='target_decision' ORDER BY sequence DESC LIMIT 1",
+            [capture_id],
+            |row| row.get::<_, Option<f64>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(|error| error.to_string())
+}
+
 /// Per-bot counts of the recorded decisions: shot reasons and wait reasons.
 fn decision_mix(connection: &Connection, capture_id: i64) -> Result<Value, String> {
     let mut statement = connection
@@ -222,6 +313,140 @@ fn median(values: &mut [i64]) -> Option<f64> {
     Some((values[(n - 1) / 2] + values[n / 2]) as f64 / 2.0)
 }
 
+/// Energy regeneration per second measured from our bots' reports: the median over pairs of
+/// consecutive reports of one player with nothing but regeneration between them (no own launch,
+/// finish or respawn, both below the cap). `None` without such a pair.
+fn measured_rate(rows: &[Row]) -> Option<f64> {
+    let mut last: BTreeMap<u32, (f64, i64, bool)> = BTreeMap::new();
+    let mut samples = Vec::new();
+    for row in rows {
+        let Some(id) = row.player else { continue };
+        match row.kind.as_str() {
+            "own_energy" => {
+                let Some(energy) = row.energy else { continue };
+                if let Some((previous, at, false)) = last.get(&id).copied()
+                    && row.ms - at >= 500
+                    && energy >= previous
+                    && energy < ENERGY_CAP - 1.0
+                {
+                    samples.push((energy - previous) / ((row.ms - at) as f64 / 1000.0));
+                }
+                last.insert(id, (energy, row.ms, false));
+            }
+            "shot_begin" | "shot_fin" | "player_position" => {
+                if let Some(entry) = last.get_mut(&id) {
+                    entry.2 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    samples.get(samples.len() / 2).copied()
+}
+
+/// Every player's energy, modelled from the upstream rules (spawn 20, a launch costs its
+/// velocity, a killer gains half the victim's energy, regeneration clamped at the cap after every
+/// step) and reset to the exact value at each of our reports. Unknown until a spawn is seen.
+struct Energy {
+    rate: f64,
+    state: BTreeMap<u32, (f64, i64)>,
+    wasted: BTreeMap<u32, f64>,
+    capped_ms: BTreeMap<u32, i64>,
+    known_ms: BTreeMap<u32, i64>,
+    integral: BTreeMap<u32, f64>,
+    earned: BTreeMap<u32, f64>,
+    samples: usize,
+    series: BTreeMap<u32, Vec<Option<f32>>>,
+}
+
+impl Energy {
+    fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            state: BTreeMap::new(),
+            wasted: BTreeMap::new(),
+            capped_ms: BTreeMap::new(),
+            known_ms: BTreeMap::new(),
+            integral: BTreeMap::new(),
+            earned: BTreeMap::new(),
+            samples: 0,
+            series: BTreeMap::new(),
+        }
+    }
+
+    fn advance(&mut self, id: u32, to: i64) {
+        let Some((energy, at)) = self.state.get_mut(&id) else {
+            return;
+        };
+        let dt = to - *at;
+        if dt <= 0 {
+            return;
+        }
+        let gain = self.rate * dt as f64 / 1000.0;
+        let before = *energy;
+        let after = before + gain;
+        let mut capped = 0;
+        if after > ENERGY_CAP {
+            *self.wasted.entry(id).or_default() += after - ENERGY_CAP;
+            capped = if before >= ENERGY_CAP || gain <= 0.0 {
+                dt
+            } else {
+                (dt as f64 * (after - ENERGY_CAP) / gain) as i64
+            };
+        }
+        let end = after.min(ENERGY_CAP);
+        *self.capped_ms.entry(id).or_default() += capped;
+        *self.known_ms.entry(id).or_default() += dt;
+        *self.integral.entry(id).or_default() += (before.min(ENERGY_CAP) + end) / 2.0 * dt as f64;
+        *energy = end;
+        *at = to;
+    }
+
+    fn get(&mut self, id: u32, at: i64) -> Option<f64> {
+        self.advance(id, at);
+        self.state.get(&id).map(|s| s.0)
+    }
+
+    fn set(&mut self, id: u32, energy: f64, at: i64) {
+        self.advance(id, at);
+        self.state.insert(id, (energy, at));
+    }
+
+    fn spend(&mut self, id: u32, velocity: f64, at: i64) {
+        if let Some(energy) = self.get(id, at) {
+            // The server fires only with enough energy: an underestimate is corrected.
+            self.state.insert(id, (energy.max(velocity) - velocity, at));
+        }
+    }
+
+    fn earn(&mut self, id: u32, amount: f64, at: i64) {
+        if let Some(energy) = self.get(id, at) {
+            self.state.insert(id, (energy + amount, at));
+            *self.earned.entry(id).or_default() += amount;
+        }
+    }
+
+    fn sample(&mut self, at: i64) {
+        let ids: Vec<u32> = self
+            .state
+            .keys()
+            .chain(self.series.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            let value = self.get(id, at).map(|e| (e * 10.0).round() as f32 / 10.0);
+            let series = self.series.entry(id).or_default();
+            if series.len() == self.samples + 1 {
+                continue;
+            }
+            series.resize(self.samples, None);
+            series.push(value);
+        }
+        self.samples += 1;
+    }
+}
+
 /// Computes the statistics of one capture.
 pub fn compute(
     connection: &Connection,
@@ -235,25 +460,69 @@ pub fn compute(
         .as_str()
         .filter(|names| !names.contains(','))
         .map(str::to_owned);
+    // A capture that began at a map boundary saw every player spawn; one that began on connect
+    // joined a running map, so other players' energy is unknown until they respawn.
+    let joined_running = metadata["map"]["started_by"] == "connect";
     let start_ms = rows.first().map_or(0, |row| row.ms);
     let end_ms = rows.last().map_or(start_ms, |row| row.ms);
     let duration = (end_ms - start_ms).max(1);
+    let board_start = end_card_start(connection, capture_id)?.or_else(|| {
+        // Before board-mode diagnostics: a map that ended at a boundary had its end card after
+        // the last finished shot.
+        (metadata["map"]["ended_by"] == "boundary")
+            .then(|| {
+                rows.iter()
+                    .rev()
+                    .find(|row| row.kind == "shot_fin")
+                    .map(|row| row.ms)
+            })
+            .flatten()
+    });
+    let rate = measured_rate(&rows).or(bot_rate(connection, capture_id)?);
+    let mut energy = Energy::new(rate.unwrap_or(DEFAULT_RATE));
+    let step_ms = ((duration / ENERGY_SAMPLES).max(250) + 249) / 250 * 250;
+    let mut next_sample = start_ms;
     let mut players: BTreeMap<u32, Player> = BTreeMap::new();
     let mut positions: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
-    let mut flights: Vec<Flight> = Vec::new();
-    let mut fins: Vec<Fin> = Vec::new();
-    // Index into `fins` of the finished shots since each player's latest position report.
+    let mut launches: Vec<Launch> = Vec::new();
+    // Per player: launches counted (the ring position) and the slots in use (ordinal -> launch).
+    let mut rings: BTreeMap<u32, (u64, BTreeMap<u64, usize>)> = BTreeMap::new();
+    // Finished launches since each player's latest position report (kill candidates).
     let mut recent_fins: Vec<usize> = Vec::new();
     let mut kills: Vec<Value> = Vec::new();
     let mut bots: BTreeMap<String, u32> = BTreeMap::new();
-    let mut energy: BTreeMap<String, Vec<(i64, f64)>> = BTreeMap::new();
     let mut truth = false;
     let mut last_sequence = 0;
+    // Ends every shot in `ring` that has no end yet with `fate`.
+    fn end_all(launches: &mut [Launch], ring: &BTreeMap<u64, usize>, fate: Fate, at: i64) {
+        for &index in ring.values() {
+            if launches[index].fate.is_none() && launches[index].end_ms.is_none() {
+                launches[index].fate = Some(fate);
+                launches[index].gone_ms = Some(at);
+            }
+        }
+    }
     for row in &rows {
         last_sequence = row.sequence;
+        while detailed && next_sample <= row.ms {
+            energy.sample(next_sample);
+            next_sample += step_ms;
+        }
         let bot = row.bot.clone().or_else(|| single_bot.clone());
         match row.kind.as_str() {
-            "planets" => truth = true,
+            "planets" => {
+                truth = true;
+                // A new map clears every slot after the end card.
+                for (_, ring) in rings.values() {
+                    end_all(
+                        &mut launches,
+                        ring,
+                        Fate::EndCard,
+                        board_start.unwrap_or(row.ms),
+                    );
+                }
+                rings.clear();
+            }
             "own_id" => {
                 if let (Some(bot), Some(id)) = (bot, row.player) {
                     bots.insert(bot.clone(), id);
@@ -261,11 +530,8 @@ pub fn compute(
                 }
             }
             "own_energy" => {
-                if let (Some(bot), Some(value)) = (bot, row.energy) {
-                    energy
-                        .entry(bot)
-                        .or_default()
-                        .push((row.ms - start_ms, value));
+                if let (Some(id), Some(value)) = (row.player, row.energy) {
+                    energy.set(id, value, row.ms);
                 }
             }
             "player_position" => {
@@ -277,40 +543,56 @@ pub fn compute(
                 player.last_ms = Some(row.ms);
                 let old = positions.insert(id, (x, y));
                 let Some(old) = old.filter(|old| (old.0 - x).hypot(old.1 - y) > 0.5) else {
-                    player.spawn_ms.get_or_insert(row.ms);
+                    if old.is_none() {
+                        player.spawn_ms.get_or_insert(row.ms);
+                        // Joining a running map lists the players already there: energy unknown.
+                        if !joined_running || row.ms - start_ms > 2000 {
+                            energy.set(id, SPAWN_ENERGY, row.ms);
+                        }
+                    }
                     continue;
                 };
                 // A respawn: the latest finished shot ending at the old position killed them.
                 let killer = recent_fins.iter().rev().copied().find(|&index| {
-                    fins[index]
+                    launches[index]
                         .end
                         .is_some_and(|end| (end.0 - old.0).hypot(end.1 - old.1) <= KILL_RADIUS)
                 });
-                recent_fins.retain(|&index| fins[index].player != id);
+                recent_fins.retain(|&index| launches[index].player != id);
                 let Some(index) = killer else {
-                    // A new map or a reposition without a kill: a fresh life, not a death.
+                    // A new map without a disclosed planet list: a fresh life and a cleared ring.
                     player.spawn_ms = Some(row.ms);
+                    if let Some((_, ring)) = rings.remove(&id) {
+                        end_all(
+                            &mut launches,
+                            &ring,
+                            Fate::EndCard,
+                            board_start.unwrap_or(row.ms),
+                        );
+                    }
+                    energy.set(id, SPAWN_ENERGY, row.ms);
                     continue;
                 };
                 recent_fins.retain(|&other| other != index);
-                let fin = &mut fins[index];
-                let shooter = fin.player;
-                fin.victim = Some(id);
-                if !fin.debris {
-                    fin.outcome = Some(if shooter == id {
-                        Outcome::SelfHit
+                let shot = &mut launches[index];
+                let shooter = shot.player;
+                shot.victim = Some(id);
+                if !shot.debris {
+                    shot.fate = Some(if shooter == id {
+                        Fate::SelfHit
                     } else {
-                        Outcome::Hit
+                        Fate::Hit
                     });
                 }
-                let fin_sequence = fin.sequence;
-                let debris = fin.debris;
+                let (fin_sequence, debris) = (shot.fin_seq, shot.debris);
                 let victim = players.entry(id).or_default();
                 victim.deaths += 1;
                 victim.streak = 0;
                 if let Some(spawn) = victim.spawn_ms.replace(row.ms) {
                     victim.lives.push(row.ms - spawn);
                 }
+                let victim_energy = energy.get(id, row.ms);
+                energy.set(id, SPAWN_ENERGY, row.ms);
                 let killer = players.entry(shooter).or_default();
                 if shooter == id {
                     killer.self_kills += 1;
@@ -321,6 +603,13 @@ pub fn compute(
                     killer.streak += 1;
                     killer.best_streak = killer.best_streak.max(killer.streak);
                     *killer.victims.entry(id).or_default() += 1;
+                    match victim_energy {
+                        Some(value) => energy.earn(shooter, value / 2.0, row.ms),
+                        // Unknown victim energy: the killer's energy is unknown too.
+                        None => {
+                            energy.state.remove(&shooter);
+                        }
+                    }
                 }
                 kills.push(json!([
                     row.ms - start_ms,
@@ -334,6 +623,10 @@ pub fn compute(
                 if let Some(id) = row.player {
                     positions.remove(&id);
                     players.entry(id).or_default().last_ms = Some(row.ms);
+                    if let Some((_, ring)) = rings.remove(&id) {
+                        end_all(&mut launches, &ring, Fate::Left, row.ms);
+                    }
+                    energy.state.remove(&id);
                 }
             }
             "shot_begin" => {
@@ -341,18 +634,53 @@ pub fn compute(
                 else {
                     continue;
                 };
-                if is_debris(angle, velocity) {
-                    continue;
+                let debris = is_debris(angle, velocity);
+                let index = launches.len();
+                let (count, slots) = rings.entry(id).or_default();
+                *count += 1;
+                if let Some(old) = count
+                    .checked_sub(SHOT_SLOTS)
+                    .and_then(|ordinal| slots.remove(&ordinal))
+                    && launches[old].end_ms.is_none()
+                    && launches[old].fate.is_none()
+                {
+                    launches[old].fate = Some(if debris {
+                        Fate::LostOnDeath
+                    } else {
+                        Fate::Evicted
+                    });
+                    launches[old].gone_ms = Some(row.ms);
                 }
-                let player = players.entry(id).or_default();
-                player.shots += 1;
-                player.energy_spent += velocity;
-                player.last_ms = Some(row.ms);
-                flights.push(Flight {
+                slots.insert(*count, index);
+                let energy_before = (!debris).then(|| energy.get(id, row.ms)).flatten();
+                if !debris {
+                    let player = players.entry(id).or_default();
+                    player.shots += 1;
+                    player.energy_spent += velocity;
+                    player.last_ms = Some(row.ms);
+                    if let Some(value) = energy_before {
+                        player.energy_before_sum += value;
+                        player.energy_before_n += 1;
+                    }
+                    energy.spend(id, velocity, row.ms);
+                }
+                launches.push(Launch {
                     player: id,
                     angle,
                     velocity,
-                    begin_ms: row.ms,
+                    debris,
+                    begin_ms: Some(row.ms),
+                    begin_seq: Some(row.sequence),
+                    end_ms: None,
+                    fin_seq: None,
+                    end: None,
+                    samples: 0,
+                    distance: None,
+                    fate: None,
+                    victim: None,
+                    near_player: false,
+                    energy_before,
+                    gone_ms: None,
                 });
             }
             "shot_fin" => {
@@ -361,33 +689,57 @@ pub fn compute(
                     continue;
                 };
                 let debris = is_debris(angle, velocity);
-                let begin_ms = (!debris)
-                    .then(|| {
-                        flights.iter().position(|f| {
-                            f.player == id && f.angle == angle && f.velocity == velocity
+                // The oldest slot in use with this shot's velocity and angle.
+                let slot = rings.get(&id).and_then(|(_, slots)| {
+                    slots
+                        .iter()
+                        .find(|(_, index)| {
+                            let l = &launches[**index];
+                            l.end_ms.is_none() && l.angle == angle && l.velocity == velocity
                         })
-                    })
-                    .flatten()
-                    .map(|index| flights.remove(index).begin_ms);
-                fins.push(Fin {
-                    sequence: row.sequence,
-                    player: id,
-                    begin_ms,
-                    end_ms: row.ms,
-                    velocity,
-                    debris,
-                    end: row.end,
-                    samples: row.samples,
-                    distance: row.distance,
-                    outcome: None,
-                    victim: None,
-                    near_player: row.end.is_some_and(|(x, y)| {
-                        positions.iter().any(|(other, p)| {
-                            *other != id && (p.0 - x).hypot(p.1 - y) <= HIT_DISTANCE
-                        })
-                    }),
+                        .map(|(ordinal, index)| (*ordinal, *index))
                 });
-                recent_fins.push(fins.len() - 1);
+                let index = match slot {
+                    Some((ordinal, index)) => {
+                        rings.get_mut(&id).map(|(_, slots)| slots.remove(&ordinal));
+                        index
+                    }
+                    None => {
+                        // Begun before the capture started.
+                        players.entry(id).or_default().shots += u32::from(!debris);
+                        launches.push(Launch {
+                            player: id,
+                            angle,
+                            velocity,
+                            debris,
+                            begin_ms: None,
+                            begin_seq: None,
+                            end_ms: None,
+                            fin_seq: None,
+                            end: None,
+                            samples: 0,
+                            distance: None,
+                            fate: None,
+                            victim: None,
+                            near_player: false,
+                            energy_before: None,
+                            gone_ms: None,
+                        });
+                        launches.len() - 1
+                    }
+                };
+                let shot = &mut launches[index];
+                shot.end_ms = Some(row.ms);
+                shot.fin_seq = Some(row.sequence);
+                shot.end = row.end;
+                shot.samples = row.samples;
+                shot.distance = row.distance;
+                shot.near_player = row.end.is_some_and(|(x, y)| {
+                    positions
+                        .iter()
+                        .any(|(other, p)| *other != id && (p.0 - x).hypot(p.1 - y) <= HIT_DISTANCE)
+                });
+                recent_fins.push(index);
                 // Hits are decided by the victim's respawn; keep the window short.
                 if recent_fins.len() > 64 {
                     recent_fins.remove(0);
@@ -396,114 +748,132 @@ pub fn compute(
             _ => {}
         }
     }
-    // Shots without an observed respawn: classify the endpoint.
-    for fin in fins
-        .iter_mut()
-        .filter(|fin| fin.outcome.is_none() && !fin.debris)
-    {
-        let Some((x, y)) = fin.end else {
-            fin.outcome = Some(Outcome::Planet);
+    if detailed {
+        while next_sample <= end_ms {
+            energy.sample(next_sample);
+            next_sample += step_ms;
+        }
+    }
+    let unended = if board_start.is_some() {
+        Fate::EndCard
+    } else {
+        Fate::InFlight
+    };
+    for shot in launches.iter_mut().filter(|s| s.fate.is_none()) {
+        if shot.end_ms.is_none() {
+            shot.fate = Some(unended);
+            shot.gone_ms = Some(board_start.unwrap_or(end_ms));
+            continue;
+        }
+        let Some((x, y)) = shot.end else {
+            shot.fate = Some(Fate::Planet);
             continue;
         };
-        fin.outcome = Some(if fin.near_player {
-            Outcome::Hit
+        shot.fate = Some(if shot.near_player {
+            Fate::Hit
         } else if x <= -world.margin + 30.0
             || y <= -world.margin + 30.0
             || x >= world.battlefield_width + world.margin - 30.0
             || y >= world.battlefield_height + world.margin - 30.0
         {
-            Outcome::Escaped
-        } else if fin.samples >= TRACE_LIMIT {
-            Outcome::Limit
+            Fate::Escaped
+        } else if shot.samples >= TRACE_LIMIT {
+            Fate::Limit
         } else {
-            Outcome::Planet
+            Fate::Planet
         });
     }
     let mut shots = Vec::new();
-    for fin in fins.iter().filter(|fin| !fin.debris) {
-        let outcome = fin.outcome.unwrap_or(Outcome::Planet);
-        let player = players.entry(fin.player).or_default();
-        player.finished += 1;
-        match outcome {
-            Outcome::Hit => {
-                // Kills were counted on the respawn; an endpoint hit without one still counts.
-                player.hits += 1;
-            }
-            Outcome::SelfHit => player.self_hits += 1,
-            Outcome::Planet => player.planet += 1,
-            Outcome::Escaped => player.escaped += 1,
-            Outcome::Limit => player.limit += 1,
-        }
-        if let Some(distance) = fin.distance {
+    for shot in launches.iter().filter(|s| !s.debris) {
+        let fate = shot.fate.unwrap_or(Fate::InFlight);
+        let player = players.entry(shot.player).or_default();
+        player.fates[fate as usize] += 1;
+        if let Some(distance) = shot.distance {
             player.distance += distance;
         }
-        let launch = fin.begin_ms.unwrap_or(fin.end_ms);
-        let hit = outcome == Outcome::Hit;
+        let launch = shot
+            .begin_ms
+            .or_else(|| shot.end_ms.map(|end| end - shot.samples * 1000 / 60))
+            .unwrap_or(start_ms);
+        let hit = u32::from(fate == Fate::Hit);
         let quarter = (((launch - start_ms) * 4 / duration).clamp(0, 3)) as usize;
-        let speed = [10.0, 20.0].partition_point(|&n| n <= fin.velocity);
-        let flight = [100, 300].partition_point(|&n| n <= fin.samples);
-        let mut bins = vec![
-            &mut player.quarters[quarter],
-            &mut player.by_speed[speed],
-            &mut player.by_flight[flight],
-        ];
-        let distance_bin = fin
-            .distance
-            .map(|d| [500.0, 1500.0].partition_point(|&n| n <= d));
-        if let Some(bin) = distance_bin {
-            bins.push(&mut player.by_distance[bin]);
-        }
-        for bin in bins {
+        let speed = [10.0, 20.0].partition_point(|&n| n <= shot.velocity);
+        for bin in [&mut player.quarters[quarter], &mut player.by_speed[speed]] {
             bin.shots += 1;
-            bin.hits += u32::from(hit);
+            bin.hits += hit;
         }
-        shots.push(json!([
-            launch - start_ms,
-            fin.player,
-            fin.velocity,
-            outcome as u8,
-            fin.samples,
-            fin.sequence,
-            fin.victim,
-        ]));
+        if fate.finished() {
+            let flight = [100, 300].partition_point(|&n| n <= shot.samples);
+            player.by_flight[flight].shots += 1;
+            player.by_flight[flight].hits += hit;
+            if let Some(d) = shot.distance {
+                let bin = &mut player.by_distance[[500.0, 1500.0].partition_point(|&n| n <= d)];
+                bin.shots += 1;
+                bin.hits += hit;
+            }
+        }
+        if detailed {
+            shots.push(json!([
+                launch - start_ms,
+                shot.end_ms.or(shot.gone_ms).map(|end| end - start_ms),
+                shot.player,
+                shot.velocity,
+                shot.angle,
+                fate as u8,
+                shot.samples,
+                shot.begin_seq,
+                shot.fin_seq,
+                shot.victim,
+                shot.energy_before.map(|e| (e * 10.0).round() / 10.0),
+            ]));
+        }
     }
-    // Launches without an observed end: replaced in a full shot slot table, or in flight when the
-    // capture ended (the protocol does not tell the two apart).
+    shots.sort_by(|a, b| a[0].as_i64().cmp(&b[0].as_i64()));
     let players_json = players
         .iter_mut()
         .map(|(id, p)| {
-            let present_ms = match (p.first_ms, p.last_ms) {
-                (Some(first), _) => {
-                    let last = if positions.contains_key(id) { end_ms } else { p.last_ms.unwrap_or(end_ms) };
+            let present_ms = match p.first_ms {
+                Some(first) => {
+                    let last = if positions.contains_key(id) {
+                        end_ms
+                    } else {
+                        p.last_ms.unwrap_or(end_ms)
+                    };
                     (last - first).max(1)
                 }
-                _ => duration,
+                None => duration,
             };
             let per_min = |n: u32| f64::from(n) * 60_000.0 / present_ms as f64;
             let mean_life = (!p.lives.is_empty())
                 .then(|| p.lives.iter().sum::<i64>() as f64 / p.lives.len() as f64);
-            json!({
+            let finished: u32 = p.fates[..=Fate::Limit as usize].iter().sum();
+            let hits = p.fates[Fate::Hit as usize];
+            let known = energy.known_ms.get(id).copied().unwrap_or(0);
+            let mut out = json!({
                 "id": id,
                 "name": p.name,
                 "ours": p.name.is_some(),
                 "present_ms": present_ms,
+                "first_ms": p.first_ms.map(|ms| ms - start_ms),
                 "shots": p.shots,
-                "finished": p.finished,
-                "no_end": p.shots.saturating_sub(p.finished),
-                "hits": p.hits,
-                "self_hits": p.self_hits,
-                "planet": p.planet,
-                "escaped": p.escaped,
-                "limit": p.limit,
+                "finished": finished,
+                "no_end": p.shots.saturating_sub(finished),
                 "kills": p.kills,
                 "debris_kills": p.debris_kills,
                 "deaths": p.deaths,
                 "self_kills": p.self_kills,
                 "kills_per_min": per_min(p.kills),
                 "deaths_per_min": per_min(p.deaths),
-                "accuracy": (p.shots > 0).then(|| f64::from(p.hits) / f64::from(p.shots)),
-                "finished_accuracy": (p.finished > 0).then(|| f64::from(p.hits) / f64::from(p.finished)),
+                "accuracy": (p.shots > 0).then(|| f64::from(hits) / f64::from(p.shots)),
+                "finished_accuracy": (finished > 0).then(|| f64::from(hits) / f64::from(finished)),
                 "energy_spent": p.energy_spent,
+                "energy_wasted": energy.wasted.get(id).copied().unwrap_or(0.0),
+                "energy_earned": energy.earned.get(id).copied().unwrap_or(0.0),
+                "energy_mean": (known > 0).then(|| energy.integral.get(id).copied().unwrap_or(0.0) / known as f64),
+                "cap_share": (known > 0).then(|| energy.capped_ms.get(id).copied().unwrap_or(0) as f64 / known as f64),
+                "energy_known_ms": known,
+                "energy_at_launch": (p.energy_before_n > 0).then(|| p.energy_before_sum / f64::from(p.energy_before_n)),
+                "mean_velocity": (p.shots > 0).then(|| p.energy_spent / f64::from(p.shots)),
                 "distance": detailed.then_some(p.distance),
                 "mean_life_ms": mean_life,
                 "median_life_ms": median(&mut p.lives),
@@ -514,33 +884,13 @@ pub fn compute(
                 "by_flight": p.by_flight.map(Bin::json),
                 "by_distance": detailed.then(|| p.by_distance.map(Bin::json)),
                 "victims": p.victims.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
-            })
+            });
+            for (key, count) in FATE_KEYS.iter().zip(p.fates) {
+                out[*key] = json!(count);
+            }
+            out
         })
         .collect::<Vec<_>>();
-    let energy_json = energy
-        .iter()
-        .map(|(bot, samples)| {
-            // Time at the cap: the share of time between reports that started at the cap.
-            let capped: i64 = samples
-                .windows(2)
-                .filter(|w| w[0].1 >= ENERGY_CAP - 0.5)
-                .map(|w| w[1].0 - w[0].0)
-                .sum();
-            let span = samples.last().map_or(0, |s| s.0) - samples.first().map_or(0, |s| s.0);
-            let stride = samples.len().div_ceil(ENERGY_POINTS).max(1);
-            let points: Vec<Value> = samples
-                .iter()
-                .step_by(stride)
-                .map(|(t, e)| json!([t, (e * 10.0).round() / 10.0]))
-                .collect();
-            let mean = (!samples.is_empty())
-                .then(|| samples.iter().map(|s| s.1).sum::<f64>() / samples.len() as f64);
-            (
-                bot.clone(),
-                json!({"points": points, "cap_share": (span > 0).then(|| capped as f64 / span as f64), "mean": mean}),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
     Ok(json!({
         "capture_id": capture_id,
         "detailed": detailed,
@@ -548,11 +898,20 @@ pub fn compute(
         "duration_ms": end_ms - start_ms,
         "last_sequence": last_sequence,
         "truth": truth,
+        "end_card_ms": board_start.map(|ms| ms - start_ms),
         "bots": bots,
         "players": players_json,
         "kills": kills,
+        "fates": FATE_KEYS,
+        "shot_columns": SHOT_COLUMNS,
         "shots": detailed.then_some(shots),
-        "energy": energy_json,
+        "energy": {
+            "rate": energy.rate,
+            "rate_source": if rate.is_some() { "measured" } else { "default" },
+            "cap": ENERGY_CAP,
+            "step_ms": step_ms,
+            "series": detailed.then(|| energy.series.iter().map(|(id, s)| (id.to_string(), json!(s))).collect::<serde_json::Map<_, _>>()),
+        },
         "decisions": decision_mix(connection, capture_id)?,
     }))
 }
@@ -645,6 +1004,13 @@ pub fn summary(stats: &Value) -> Value {
         .fold(None, |best: Option<f64>, v| {
             Some(best.map_or(v, |b| b.max(v)))
         });
+    let known = sum(&ours, "energy_known_ms");
+    let cap_share = (known > 0.0).then(|| {
+        ours.iter()
+            .filter_map(|p| Some(p["cap_share"].as_f64()? * p["energy_known_ms"].as_f64()?))
+            .sum::<f64>()
+            / known
+    });
     json!({
         "duration_ms": stats["duration_ms"],
         "bots": ours.len(),
@@ -659,6 +1025,13 @@ pub fn summary(stats: &Value) -> Value {
         "kills_per_min_per_bot": (minutes > 0.0 && !ours.is_empty()).then(|| kills / minutes / ours.len() as f64),
         "best_opponent_kills_per_min": best_opponent,
         "opponent_kills": sum(&opponents, "kills") + 0.0,
+        "lost_on_death": sum(&ours, "lost_on_death"),
+        "evicted": sum(&ours, "evicted"),
+        "end_card": sum(&ours, "end_card"),
+        "no_end": sum(&ours, "no_end"),
+        "energy_wasted": sum(&ours, "energy_wasted"),
+        "cap_share": cap_share,
+        "names": players.iter().filter(|p| p["ours"] == true).filter_map(|p| p["name"].as_str()).collect::<Vec<_>>(),
         "truth": stats["truth"],
     })
 }
@@ -764,6 +1137,63 @@ mod tests {
             (team["kills"].as_f64(), team["bots"].as_u64()),
             (Some(1.0), Some(1))
         );
+    }
+
+    #[test]
+    fn launches_without_an_end_are_evicted_lost_on_death_or_stopped_by_the_end_card() {
+        let begin = |id: u32, angle: f64, velocity: f64| {
+            (
+                "shot_begin",
+                None,
+                json!({"type": "shot_begin", "player_id": id, "angle": angle, "velocity": velocity}),
+            )
+        };
+        let pos = |id: u32, x: f64, y: f64| {
+            (
+                "player_position",
+                None,
+                json!({"type": "player_position", "player_id": id, "x": x, "y": y}),
+            )
+        };
+        let mut events = vec![pos(0, 100.0, 100.0), pos(1, 900.0, 900.0)];
+        // Player 0: 17 launches, the 17th takes the 1st one's slot.
+        for k in 0..17 {
+            events.push(begin(0, f64::from(k), 5.0));
+        }
+        // Player 1: two shots, then killed by player 0's 17th shot; its debris overwrites them.
+        events.push(begin(1, 10.0, 6.0));
+        events.push(begin(1, 20.0, 6.0));
+        for k in 0..14 {
+            events.push(begin(1, 30.0 + f64::from(k), 7.0));
+        }
+        events.push((
+            "shot_fin",
+            None,
+            json!({"type": "shot_fin", "player_id": 0, "angle": 16.0, "velocity": 5.0,
+                "points": [{"x": 100.0, "y": 100.0}, {"x": 900.0, "y": 900.0}]}),
+        ));
+        for k in 0..10 {
+            events.push(begin(1, 0.5 + f64::from(k), 3.0));
+        }
+        events.push(pos(1, 300.0, 300.0));
+        let connection = store(&events);
+        let stats = compute(
+            &connection,
+            1,
+            &json!({"map": {"ended_by": "boundary"}}),
+            true,
+        )
+        .unwrap();
+        let (p0, p1) = (&stats["players"][0], &stats["players"][1]);
+        assert_eq!(p0["evicted"], 1);
+        assert_eq!(p0["hits"], 1);
+        // 16 shots left without an end on 0; 15 still flew when the end card began.
+        assert_eq!(p0["end_card"], 15);
+        assert_eq!(p1["lost_on_death"], 10);
+        assert_eq!(p1["end_card"], 6);
+        assert_eq!(p1["deaths"], 1);
+        let fates = stats["shots"].as_array().unwrap();
+        assert_eq!(fates.len(), 33);
     }
 
     #[test]
