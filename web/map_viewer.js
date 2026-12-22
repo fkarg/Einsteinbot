@@ -2,7 +2,7 @@
   const W=1885.618,H=1060.66;
   const $=id=>document.getElementById(id);
   const canvas=$('map'),ctx=canvas.getContext('2d');
-  let captureId=null, decisions=[], snapshot=null, simulations=[],timeline=[],sel=null,selScope=null,snapshotRequest=0;
+  let captureId=null, decisions=[], decisionIndex=new Map(), snapshot=null, simulations=[],timeline=[],sel=null,selScope=null,snapshotRequest=0;
   let position='none',layer='gravity',botNames=new Map();
   const LAYER_NAMES={gravity:'Gravity belief',uncertainty:'Fit uncertainty',fog:'Unseen planets',error:'Belief error'};
   // Perceptual sequential colour maps (matplotlib viridis and magma, 9 stops each) as 256-entry RGB tables.
@@ -33,7 +33,10 @@
     else if(shape==='square'){c.fillRect(x-r*.7,y-r*.7,r*1.4,r*1.4);}
     else{c.fillRect(x-.5,y+r*.2,1.5,r*.9);}}
   function glyphSvg(shape,color){const cv=document.createElement('canvas');cv.width=cv.height=22;const c=cv.getContext('2d');causeGlyph(c,shape,color,11,11,7);const img=document.createElement('img');img.src=cv.toDataURL();img.width=img.height=14;return img;}
-  async function loadPostmortems(){postmortems=new Map();pmByFin=new Map();try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);}drawScrub();renderCauseLegend();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
+  async function loadPostmortems(){postmortems=new Map();pmByFin=new Map();try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);}renderCauseLegend();updateJumpCount();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
+  // Inferred kills of the whole game (the Game stats endpoint): [ms, killer, victim, debris, fin sequence].
+  let gameKills=[],killsByFin=new Map();
+  async function loadKills(){gameKills=[];killsByFin=new Map();killsLoaded=false;try{const id=captureId,data=await api(`/api/game-stats?id=${id}`);if(id!==captureId)return;gameKills=data.kills||[];killsByFin=new Map(gameKills.map(k=>[k[4],k]));}catch(e){/* the kill row stays empty */}killsLoaded=true;updateJumpCount();}
   async function loadPmDetail(sequence){if(pmDetailLoading===sequence)return;pmDetailLoading=sequence;const id=captureId;try{const data=await api(`/api/postmortem?id=${id}&seq=${sequence}`);if(id!==captureId)return;pmDetail=data;}catch(e){pmDetail={sequence,error:e.message};}pmDetailLoading=null;render();}
   function causeText(r){
     if(!r)return 'Not analysed yet.';
@@ -55,15 +58,16 @@
       default:return r.error?`Not analysable: ${r.error}`:'Not analysable.';
     }
   }
-  function drawCauses(c,w,points){
-    if(!postmortems.size){c.fillStyle='#6e7d91';c.fillText('causes: loading or none',PAD_L+4,CAUSE_Y+4);return;}
-    c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText('cause',PAD_L-4,CAUSE_Y+3);c.textAlign='left';
-    for(const p of points){const r=postmortems.get(p.d.sequence);if(!r)continue;const k=CAUSES[r.class]||CAUSES.unknown;causeGlyph(c,causeShape(r),k.color,scrubX(p.i,w),CAUSE_Y+(r.class==='wait'?4:0),r.class==='wait'?6:4.5);}
+  function drawCauses(c,w,points,mid){
+    if(!postmortems.size){c.fillStyle='#6e7d91';c.fillText('causes: loading…',PAD_L+4,mid+4);return;}
+    c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText('cause',PAD_L-4,mid+3);c.textAlign='left';
+    for(const p of points){const r=postmortems.get(p.d.sequence);if(!r||r.class==='wait')continue;const k=CAUSES[r.class]||CAUSES.unknown;causeGlyph(c,causeShape(r),k.color,scrubX(p.i,w),mid,3.5);}
   }
+  // Legend with counts for the visible bots; clicking an entry sets the jump filter to that cause.
   function renderCauseLegend(){
     const el=$('causeLegend');el.replaceChildren();const counts=new Map();
     for(const r of postmortems.values()){if(!botVisible(decisionAt(r.sequence)))continue;const key=r.class==='map_error'?`map_error:${r.cause?.kind||'?'}`:r.class;counts.set(key,(counts.get(key)||0)+1);}
-    for(const [key,n] of [...counts].sort((a,b)=>b[1]-a[1])){const [cls,kind]=key.split(':'),k=CAUSES[cls]||CAUSES.unknown,shape=causeShape({class:cls,cause:{kind}}),span=document.createElement('span');span.append(glyphSvg(shape,k.color),`${kind?`map error: ${(MAP_ERROR_KINDS[kind]||kind).replace('a planet ','planet ')}`:k.label} ${n}`);span.title='Decisions of the visible bots with this cause (truth only scores; waits use the recorded reason when there is one).';el.append(span);}
+    for(const [key,n] of [...counts].sort((a,b)=>(a[0]==='wait')-(b[0]==='wait')||b[1]-a[1])){const [cls,kind]=key.split(':'),k=CAUSES[cls]||CAUSES.unknown,shape=causeShape({class:cls,cause:{kind}}),span=document.createElement('span');span.append(glyphSvg(shape,k.color),`${kind?`map error: ${(MAP_ERROR_KINDS[kind]||kind).replace('a planet ','planet ')}`:k.label} ${n}`);span.title='Click to step through these decisions with ⏮/⏭ (Shift+←/→).';span.addEventListener('click',()=>{setJump(`class:${key}`);stepDecision(1);writeUrl(false);});el.append(span);}
   }
   // The card: cause glyph and sentence, then the alternatives the bot ranked (recorded since P24).
   function renderPostmortem(){
@@ -109,12 +113,12 @@
     setStatus('');return true;
   }
   async function loadDecisions(preferredBot=null){
-    captureId=Number($('capture').value);timeline=[];drawScrub(); const id=captureId,data=await api(`/api/decisions?id=${id}`); if(id!==captureId)return; decisions=data.decisions;botNames=new Map(decisions.filter(d=>d.own_id!=null&&d.bot_name!=='scenario').map(d=>[String(d.own_id),d.bot_name]));
+    captureId=Number($('capture').value);timeline=[];timelineIndex=new Map();pointCache=null;drawScrub(); const id=captureId,data=await api(`/api/decisions?id=${id}`); if(id!==captureId)return; decisions=data.decisions;decisionIndex=new Map(decisions.map(d=>[d.sequence,d]));botNames=new Map(decisions.filter(d=>d.own_id!=null&&d.bot_name!=='scenario').map(d=>[String(d.own_id),d.bot_name]));
     const bots=[...new Set(decisions.map(d=>d.bot_name))]; const bot=$('bot');const old=preferredBot||bot.value;bot.replaceChildren();
     for(const name of ['all',...bots]){const op=document.createElement('option');op.value=name;op.textContent=name==='all'?'All bots':name;bot.append(op);}
     bot.value=bots.includes(old)?old:'all'; fillDecisionList();
   }
-  function fillDecisionList(){position='none';selScope=null;review=null;degrade=null;pmDetail=null;loadSnapshot();loadTimeline();loadPredictive();loadPostmortems();}
+  function fillDecisionList(){position='none';selScope=null;review=null;degrade=null;pmDetail=null;predictive=new Map();postmortems=new Map();pmByFin=new Map();fogTimeline=new Map();fogEpochs=[];const opts=pendingOpen;pendingOpen=null;if(!opts?.seq)loadSnapshot();loadTimeline(opts);loadPredictive();loadPostmortems();loadKills();renderCauseLegend();}
   // Field channels arrive as base64 little-endian f32 (NaN = unavailable; null = no value anywhere).
   function f32(b64){if(!b64)return null;const bin=atob(b64),bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);return new Float32Array(bytes.buffer);}
   async function loadSnapshot(){
@@ -123,7 +127,7 @@
     try{const step=gridStepForView(),params=`id=${requestCapture}&seq=${requestDecision}&step=${step}&x=${requestView.x}&y=${requestView.y}&width=${requestView.width}&height=${requestView.height}${$('pathResiduals').checked?'&residuals=1':''}`;const result=await api(`/api/snapshot?${params}`);if(request!==snapshotRequest||requestCapture!==captureId||requestDecision!==position||requestView.x!==view.x||requestView.y!==view.y||requestView.width!==view.width||requestView.height!==view.height)return;snapshot=result;heatCache=null;pathCache=null;const scope=`${captureId}|${requestDecision}`;if(scope!==selScope){selScope=scope;sel=snapshot.selected_shot?{kind:'shot',sequence:snapshot.selected_shot.sequence}:null;degrade=null;loadReview();}const g=snapshot.field_grid;for(const k of ['gravity_x','gravity_y','truth_x','truth_y','sigma'])g[k]=f32(g[k]);g.carried={};const fg=snapshot.fog_grid;if(fg){fg.risk=f32(fg.risk);fg.pull=f32(fg.pull);}fogCache=null;const c=currentDecision().choice||{};$('velocity').value=c.velocity||8;$('angle').value=c.angle_degrees||0;setStatus('');render();carryForward(request,requestCapture,requestDecision,params);}
     catch(e){setStatus(e.message);}
   }
-  async function loadTimeline(){try{const id=captureId,data=await api(`/api/timeline?id=${id}`);if(id!==captureId)return;timeline=data.timeline;drawScrub();}catch(e){setStatus(e.message);}loadFogTimeline();}
+  async function loadTimeline(opts){try{const id=captureId,data=await api(`/api/timeline?id=${id}`);if(id!==captureId)return;timeline=data.timeline;timelineIndex=new Map(timeline.map((item,i)=>[item.sequence,i]));pointCache=null;if(!opts?.jump)$('jump').value='all';updateJumpCount();applyOpen(opts);}catch(e){setStatus(e.message);}loadFogTimeline();}
   // What each path taught (bits; planet found vs space ruled out) and the entropy left, per map epoch.
   async function loadFogTimeline(){fogTimeline=new Map();fogEpochs=[];try{const id=captureId,data=await api(`/api/fog-timeline?id=${id}`);if(id!==captureId)return;fogEpochs=data.epochs;for(const e of data.epochs)for(const p of e.paths)fogTimeline.set(p.sequence,{...p,epoch:e});drawScrub();if(snapshot)render();}catch(e){/* the strip simply stays empty */}}
   async function loadPathInfo(sequence){
@@ -141,7 +145,7 @@
   // A path's information as one bar: green = a planet found, blue = space ruled out (width ∝ bits, 40 bits full).
   function infoBar(info,full=40){const wrap=document.createElement('div'),bar=document.createElement('div');bar.className='infobar';for(const [key,bits] of [['found',info.found_bits],['ruled_out',info.ruled_out_bits]]){if(!(bits>0))continue;const seg=document.createElement('div');seg.style.width=`${Math.min(100,100*bits/full)}%`;seg.style.background=INFO_COLORS[key];seg.title=`${key==='found'?'planet found':'space ruled out'}: ${fmt(bits,1)} bits`;bar.append(seg);}
     const legend=document.createElement('div');legend.className='infolegend';legend.textContent=`+${fmt(info.bits,1)} bits · planet found ${fmt(info.found_bits,1)} · space ruled out ${fmt(info.ruled_out_bits,1)} · ${fmt(info.entropy_bits,0)} bits left (≈${fmt(info.expected_unseen,1)} unseen)`;wrap.append(bar,legend);return wrap;}
-  function currentDecision(){return decisions.find(d=>d.sequence===selected())||{};}
+  function currentDecision(){return decisionIndex.get(selected())||{};}
   // About one field sample per three screen pixels: coarse at full view, finer when zoomed in.
   function gridStepForView(){const px=canvas.getBoundingClientRect().width||1200;return Math.max(1,Math.min(25,Math.ceil(view.width/(px/3))));}
   // The field at the grid sample nearest (x, y): belief pull, truth pull, their difference and σ.
@@ -246,7 +250,7 @@
   function render(){
     const dpr=window.devicePixelRatio||1,rect=canvas.getBoundingClientRect();if(rect.width){canvas.width=Math.round(rect.width*dpr);canvas.height=Math.round(rect.width*H/W*dpr);}const sx=canvas.width/view.width,sy=canvas.height/view.height,px=dpr/sx;ctx.setTransform(sx,0,0,sy,-view.x*sx,-view.y*sy);ctx.fillStyle='#080d13';ctx.fillRect(view.x,view.y,view.width,view.height);
     if(!snapshot){return;}
-    const hasDecision=snapshot.selection_kind==='decision';for(const id of ['simulate','compare','audit'])$(id).disabled=!hasDecision;$('decisionPanel').hidden=!hasDecision;
+    const hasDecision=snapshot.selection_kind==='decision';for(const id of ['simulate','compare','audit'])$(id).disabled=!hasDecision;$('decisionPanel').hidden=!hasDecision;$('experiments').hidden=!hasDecision;
     const g=snapshot.field_grid||{},l=shownLayer(),heat=heatLayer();
     const carried=carriedBanner(l),banner=carried;
     if(heat.canvas){ctx.save();ctx.globalAlpha=carried?.5:l==='fog'?.7:.85;ctx.imageSmoothingEnabled=true;ctx.drawImage(heat.canvas,g.origin_x-g.step/2,g.origin_y-g.step/2,g.columns*g.step,g.rows*g.step);ctx.restore();}
@@ -263,7 +267,7 @@
     if(l==='fog'&&!snapshot.fog_grid)overlay(()=>{ctx.fillStyle='#ffc66d';ctx.font=`${14*dpr}px system-ui`;ctx.fillText('Fog unavailable: no belief recorded at this point.',16*dpr,48*dpr);});
     {const want=footprintPath();if(want!=null&&pathInfo?.sequence!==want)loadPathInfo(want);}
     if($('pathResiduals').checked){const residuals=(snapshot.paths||[]).flatMap(e=>e.residual_samples||[]),mags=residuals.map(r=>Math.hypot(r[2],r[3])).sort((a,b)=>a-b),cap=mags.length?mags[Math.floor((mags.length-1)*.95)]:null;$('pathScale').style.display=residuals.length?'grid':'none';$('pathMax').textContent=Number.isFinite(cap)?fmt(cap,4):'no data';$('pathScaleBar').title=`Path residual magnitude, colours clip at the 95th percentile (${fmt(cap,6)})`;const lut=LUTS.magma;for(const r of residuals){const k=Math.round(255*Math.max(0,Math.min(1,Math.hypot(r[2],r[3])/(cap||1))))*3;ctx.beginPath();ctx.arc(r[0],r[1],1.7*px,0,Math.PI*2);ctx.fillStyle=`rgb(${lut[k]},${lut[k+1]},${lut[k+2]})`;ctx.fill();}}else $('pathScale').style.display='none';
-    if($('paths').checked)drawPaths(px);
+    if($('paths').value!=='none')drawPaths(px);
     if($('contacts').checked){ctx.fillStyle='#6ef0d0';for(const p of snapshot.diagnostic?.map_belief?.contact_points||[]){ctx.beginPath();ctx.arc(p.x,p.y,2.5*px,0,Math.PI*2);ctx.fill();}}
     drawPlanets(px);
     if($('spawns').checked){
@@ -286,13 +290,15 @@
     const decision=currentDecision(),choice=decision.choice||{};$('decisionLabel').textContent=snapshot.selection_kind==='decision'?`Decision #${decision.sequence} · ${decision.bot_name} · ${new Date(decision.timestamp_unix_ms||0).toLocaleTimeString()} · belief ${lagText(decision)||(decision.map_updating?'stale (map updating)':decision.map_updating===false?'up to date':'lag not recorded')}`:snapshot.selection_kind==='timeline_event'?`Event #${snapshot.sequence} · belief as of decision snapshot #${snapshot.diagnostic_sequence??'unavailable'}${newerPathsNote()}`:`Latest state · events through #${snapshot.sequence} · belief snapshot #${snapshot.diagnostic_sequence??'unavailable'}${newerPathsNote()}`;
     renderMetrics(decision);renderChoice(choice);renderSelection();renderDegrade();syncLayerButtons();if(hasDecision)renderPostmortem();
   }
-  // All paths of the map epoch: coloured by inferred outcome, older ones fainter, the selected bot's on top, paths the belief has not seen dashed.
+  // Paths shown: the last N of the map epoch up to this point ("Paths" select), coloured by inferred outcome, newer ones brighter,
+  // the selected bot's on top, paths the belief has not seen dashed. The selected trajectory is always drawn.
+  function shownPaths(){const list=paths(),v=$('paths').value;if(v==='none')return [];if(v==='all')return list;return list.slice(-Number(v));}
   function drawPaths(px){
-    const list=paths(),n=list.length,bot=$('bot').value,botId=bot==='all'?null:[...botNames].find(([,name])=>name===bot)?.[0];
+    const list=shownPaths(),n=list.length,bot=$('bot').value,botId=bot==='all'?null:[...botNames].find(([,name])=>name===bot)?.[0];
     const order=list.map((p,i)=>({p,i,mine:botId!=null&&String(p.player_id)===botId})).sort((a,b)=>a.mine-b.mine||a.i-b.i);
     ctx.save();ctx.lineCap='round';ctx.lineJoin='round';
     for(const {p,i,mine} of order){
-      const age=n>1?i/(n-1):1,alpha=(p.label==='trial'?1:p.label?.startsWith('training')?.35:.15+.6*age)*(botId!=null&&!mine?.35:1);
+      const age=n>1?i/(n-1):1,alpha=(p.label==='trial'?1:p.label?.startsWith('training')?.35:(n>60?.12:.3)+.65*age)*(botId!=null&&!mine?.35:1);
       ctx.globalAlpha=alpha;ctx.strokeStyle=OUTCOME_COLORS[p.outcome]||OUTCOME_COLORS.unknown;ctx.lineWidth=(p.label==='trial'||mine?2:1.2)*px;
       ctx.setLineDash(newerThanBelief(p)?[5*px,4*px]:[]);ctx.stroke(p.path2d);
     }
@@ -312,7 +318,7 @@
     if($('beliefPlanets').checked){ctx.strokeStyle='#f4f7ff';ctx.lineWidth=1.5*px;for(const p of snapshot.diagnostic?.map_belief?.planets||[]){ctx.beginPath();ctx.arc(p.x,p.y,Math.max(3*px,p.radius||3),0,Math.PI*2);ctx.stroke();}}
   }
   // A path the recorded belief has not seen: it ended after the belief's snapshot (or no belief exists yet).
-  function newerPathsNote(){const n=(snapshot.paths||[]).filter(newerThanBelief).length;return n?` · ${n} path${n===1?'':'s'} newer than the belief (dashed)`:'';}
+  function newerPathsNote(){const n=(snapshot.paths||[]).filter(newerThanBelief).length;return n?` · ${n} path${n===1?'':'s'} newer than the belief`:'';}
   const newerThanBelief=item=>item.sequence>(snapshot.diagnostic_sequence??-1);
   function fmtSig(v){if(!Number.isFinite(v))return '—';const a=Math.abs(v);return a>=100?v.toFixed(0):a>=1?v.toFixed(2):v.toPrecision(2);}
   function kv(el,rows){el.replaceChildren();for(const [a,b,hint] of rows){if(b===null){const h=document.createElement('b');h.className='wide';h.textContent=a;el.append(h);continue;}const x=document.createElement('span');x.textContent=a;if(hint)x.title=hint;const y=document.createElement('b');y.textContent=b;el.append(x,y);}}
@@ -381,59 +387,56 @@
       setStatus('Green: belief · orange: recorded shot on actual map · yellow: current policy on actual map');render();
     }catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
   async function audit(){const d=currentDecision();try{setStatus('Replaying observed paths…');const result=await api(`/api/physics-audit?id=${captureId}&seq=${d.sequence}`);simulations=[{data:{points:result.worst_observed_points},color:'#d7e2ff'},{data:{points:result.worst_rust_points},color:'#ff4da6'}];kv($('comparison'),[['Audited shots',String(result.audited_shots)],['Planets in map',String(result.map_planets)],['Timed samples',String(result.timed_samples)],['Coordinate RMSE',fmt(result.coordinate_rmse)],['Median / p95 / max position error',`${fmt(result.median_position_error)} / ${fmt(result.p95_position_error)} / ${fmt(result.max_position_error)}`],['Worst shot',(w=>w?`event #${w.shot_sequence} · player ${w.player_id} · v${fmt(w.velocity,0)} @ ${fmt(w.angle,1)}° · RMSE ${fmt(w.coordinate_rmse)} · max ${fmt(w.max_position_error)} · Rust: ${String(w.rust_termination?.kind||'—').replaceAll('_',' ')}`:'—')(result.worst_shot)],...(result.note?[[result.note,null]]:[])]);setStatus(`Rust path replay: coordinate RMSE ${fmt(result.coordinate_rmse)} units · worst shot overlaid`);render();}catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
-  $('capture').addEventListener('change',()=>{showCaptureView();resetView();loadDecisions();});$('bot').addEventListener('change',()=>{drawScrub();renderCauseLegend();render();});$('refresh').addEventListener('click',()=>{if(!$('overview').hidden)loadOverview();else loadDecisions($('bot').value);});for(const id of ['paths','beliefPlanets','actualPlanets','contacts','spawns'])$(id).addEventListener('change',render);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{render();drawScrub();});
+  $('capture').addEventListener('change',()=>{open(currentView==='sessions'?'game':currentView,$('capture').value);});$('bot').addEventListener('change',()=>{pointCache=null;updateJumpCount();renderCauseLegend();render();writeUrl(false);});$('refresh').addEventListener('click',()=>{if(currentView==='sessions')window.statsPages?.renderSessions(true);else if(currentView==='game')window.statsPages?.renderGame(Number($('capture').value));else{const keep=position;pendingOpen={seq:keep==='none'?undefined:keep,jump:$('jump').value};loadDecisions($('bot').value);}});for(const id of ['paths','beliefPlanets','actualPlanets','contacts','spawns'])$(id).addEventListener('change',render);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{if(currentView==='map'){render();drawScrub();}});
   let viewportTimer=null;function refreshViewport(){clearTimeout(viewportTimer);viewportTimer=setTimeout(loadSnapshot,120);}
   function zoomAt(factor,px=W/2,py=H/2){const width=Math.max(40,Math.min(W,view.width*factor)),height=width*H/W,cx=view.x+px/W*view.width,cy=view.y+py/H*view.height;view={x:Math.max(0,Math.min(W-width,cx-px/W*width)),y:Math.max(0,Math.min(H-height,cy-py/H*height)),width,height};render();refreshViewport();}
-  function resetView(){view={x:0,y:0,width:W,height:H};loadSnapshot();}
-  $('resetView').addEventListener('click',resetView);
+  function resetView(load=true){view={x:0,y:0,width:W,height:H};if(load)loadSnapshot();}
+  $('resetView').addEventListener('click',()=>resetView());
   // Wheel zooms about the cursor.
   canvas.addEventListener('wheel',e=>{e.preventDefault();const rect=canvas.getBoundingClientRect();zoomAt(Math.exp(e.deltaY*.0015),(e.clientX-rect.left)/rect.width*W,(e.clientY-rect.top)/rect.height*H);},{passive:false});
-  canvas.addEventListener('dblclick',resetView);
+  canvas.addEventListener('dblclick',()=>resetView());
   canvas.addEventListener('pointerdown',e=>{panned=false;if(!e.shiftKey&&e.button!==1)return;const rect=canvas.getBoundingClientRect();viewDrag={clientX:e.clientX,clientY:e.clientY,rect,view:{...view}};canvas.setPointerCapture(e.pointerId);});
   canvas.addEventListener('pointermove',e=>{if(!viewDrag)return;const dx=(e.clientX-viewDrag.clientX)/viewDrag.rect.width*viewDrag.view.width,dy=(e.clientY-viewDrag.clientY)/viewDrag.rect.height*viewDrag.view.height;view={...viewDrag.view,x:Math.max(0,Math.min(W-viewDrag.view.width,viewDrag.view.x-dx)),y:Math.max(0,Math.min(H-viewDrag.view.height,viewDrag.view.y-dy))};render();});canvas.addEventListener('pointerup',()=>{if(viewDrag){viewDrag=null;panned=true;refreshViewport();}});
-  // ---- Captures overview: the landing table, one row per capture, sortable, with global metrics ----
-  let overviewRows=[],overviewSort={key:'id',dir:-1};
-  const overviewValue={
-    id:r=>r.id,kind:r=>r.kind,name:r=>r.name,map:r=>r.session?.map_index,decisions:r=>r.decisions,shots:r=>r.shots,
-    estimated:r=>r.last?.planets,disclosed:r=>r.last?.accuracy?.actual_planets,missing:r=>r.last?.accuracy?.missing_planets,
-    missingShare:r=>r.last?.accuracy?r.last.accuracy.missing_planets/Math.max(1,r.last.accuracy.actual_planets):null,
-    centerError:r=>r.last?.accuracy?.median_center_error,search:r=>r.last?.search_state,
-  };
-  const overviewColumns=[['id','#'],['kind','kind'],['name','name'],['map','map'],['decisions','decisions'],['shots','shots'],['estimated','est. planets'],['disclosed','truth'],['missing','missing'],['missingShare','missing %'],['centerError','median center err'],['search','search']];
+  // ---- Views and routing: Games list, Game stats and the Map inspector, all addressed by the URL ----
+  // ?view=sessions | ?view=game&id=N | ?view=map&id=N[&seq=S|event:S][&bot=B][&jump=J]
   function middle(values){const a=values.filter(Number.isFinite).sort((x,y)=>x-y);if(!a.length)return null;const m=a.length>>1;return a.length%2?a[m]:(a[m-1]+a[m])/2;}
-  async function loadOverview(){try{overviewRows=(await api('/api/overview')).captures;renderOverview();}catch(e){setStatus(e.message);}}
-  function renderOverview(){
-    const kind=$('overviewKind').value,rows=overviewRows.filter(r=>kind==='history'?r.kind==='scenario':r.latest_revision&&(kind==='all'||r.kind===kind));
-    const sortValue=overviewValue[overviewSort.key];
-    rows.sort((a,b)=>{const x=sortValue(a),y=sortValue(b);if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;return (x<y?-1:x>y?1:0)*overviewSort.dir;});
-    const withTruth=rows.filter(r=>r.last?.accuracy);
-    const pct=v=>Number.isFinite(v)?`${fmt(v*100,0)}%`:'—',units=v=>Number.isFinite(v)?`${fmt(v)} units`:'—';
-    kv($('globalMetrics'),[
-      ['Captures shown',`${rows.length} · ${rows.filter(r=>r.kind==='live').length} live, ${rows.filter(r=>r.kind==='scenario').length} scenario`],
-      ['Shots · decisions',`${rows.reduce((s,r)=>s+r.shots,0)} · ${rows.reduce((s,r)=>s+r.decisions,0)}`],
-      ['With a truth map and a decision',String(withTruth.length)],
-      ['Median final missing share',pct(middle(withTruth.map(overviewValue.missingShare)))],
-      ['Median final center error',units(middle(withTruth.map(overviewValue.centerError)))],
-    ]);
-    const table=$('overviewTable');table.replaceChildren();
-    const head=document.createElement('tr');
-    for(const [key,label] of overviewColumns){const th=document.createElement('th');th.textContent=label+(overviewSort.key===key?(overviewSort.dir>0?' ▲':' ▼'):'');th.addEventListener('click',()=>{overviewSort={key,dir:overviewSort.key===key?-overviewSort.dir:-1};renderOverview();});head.append(th);}
-    table.append(head);
-    for(const r of rows){
-      const a=r.last?.accuracy,tr=document.createElement('tr');tr.className='row';
-      tr.title=`${new Date(r.started_at_unix_ms).toLocaleString()}${r.session?` · session ${r.session.id}`:''}${r.revision?` · ${r.revision.slice(0,8)}`:''}${r.last?.stage?` · ${r.last.stage}`:''}`;
-      const cells=[r.id,r.kind,r.name,r.session?.map_index??'—',r.decisions,r.shots,r.last?.planets??'—',a?.actual_planets??'—',a?.missing_planets??'—',a?pct(a.missing_planets/Math.max(1,a.actual_planets)):'—',a&&a.median_center_error!=null?fmt(a.median_center_error,1):'—',r.last?.search_state?.replaceAll('_',' ')??'—'];
-      for(const c of cells){const td=document.createElement('td');td.textContent=String(c);tr.append(td);}
-      tr.addEventListener('click',()=>openCapture(r.id));table.append(tr);
+  let currentView='sessions';
+  function setView(view){
+    currentView=view;$('sessions').hidden=view!=='sessions';$('game').hidden=view!=='game';document.querySelector('main').hidden=view!=='map';
+    $('botLabel').style.visibility=view==='map'?'':'hidden';
+    for(const b of document.querySelectorAll('.tabs button')){b.setAttribute('aria-current',b.dataset.view===view?'page':'false');b.disabled=b.dataset.view!=='sessions'&&captureId==null&&!$('capture').value;}
+    tip.style.display='none';
+  }
+  function writeUrl(push){
+    const p=new URLSearchParams();p.set('view',currentView);
+    const id=currentView==='sessions'?null:$('capture').value;if(id)p.set('id',id);
+    if(currentView==='map'){if(position!=='none')p.set('seq',position);if($('bot').value!=='all')p.set('bot',$('bot').value);if($('jump').value!=='all')p.set('jump',$('jump').value);}
+    const url=`?${p}`;if(url!==location.search)history[push?'pushState':'replaceState'](null,'',url);
+  }
+  // Opens a view; for the map, optional {seq, bot, jump} select the point in time, bot filter and jump filter.
+  async function open(view,id,opts={},push=true){
+    if(id!=null){if(![...$('capture').options].some(o=>o.value===String(id)))await fillCaptureSelect();$('capture').value=String(id);}
+    const cid=Number($('capture').value)||null;
+    setView(view);
+    if(view==='sessions')window.statsPages?.renderSessions();
+    if(view==='game'&&cid!=null)window.statsPages?.renderGame(cid);
+    if(view==='map'&&cid!=null){
+      if(opts.jump)setJump(opts.jump);
+      if(cid!==captureId||opts.bot!==undefined){pendingOpen=opts;resetView(false);await loadDecisions(opts.bot);}
+      else applyOpen(opts);
+      render();drawScrub();
     }
+    writeUrl(push);
   }
-  async function openCapture(id){
-    if(![...$('capture').options].some(o=>o.value===String(id)))await fillCaptureSelect();
-    $('capture').value=String(id);showCaptureView();resetView();loadDecisions();
+  let pendingOpen=null;
+  // Applies seq/jump once the timeline is loaded.
+  function applyOpen(opts){
+    if(!opts)return;if(opts.jump)setJump(opts.jump);
+    if(opts.seq!=null&&opts.seq!==''){position=String(opts.seq);if(!position.startsWith('event:')&&!decisionAt(Number(position)))position=`event:${opts.seq}`;loadSnapshot();drawScrub();}
   }
-  function showCaptureView(){$('overview').hidden=true;document.querySelector('main').hidden=false;}
-  $('overviewBtn').addEventListener('click',()=>{if($('overview').hidden){$('overview').hidden=false;document.querySelector('main').hidden=true;loadOverview();}else if(captureId!==null){showCaptureView();render();drawScrub();}});
-  $('overviewKind').addEventListener('change',renderOverview);
+  function readUrl(){const p=new URLSearchParams(location.search);return {view:p.get('view')||(p.get('id')?'map':'sessions'),id:p.get('id'),opts:{seq:p.get('seq')??undefined,bot:p.get('bot')??undefined,jump:p.get('jump')??undefined}};}
+  window.addEventListener('popstate',()=>{const u=readUrl();open(u.view,u.id,u.opts,false);});
+  for(const b of document.querySelectorAll('.tabs button'))b.addEventListener('click',()=>open(b.dataset.view,b.dataset.view==='sessions'?null:$('capture').value||null));
 
   // ---- Shot review: what the recorded belief predicted for the chosen shot versus what happened ----
   let review=null,reviewRequest=0,reviewVisible=new Set(),predictive=new Map(),predictiveHorizon=5;
@@ -555,7 +558,7 @@
   // Held-out belief quality: each decision's belief scored on the next observed shots (needs no truth map).
   async function loadPredictive(){
     const id=captureId;predictive=new Map();
-    try{const data=await api(`/api/predictive?id=${id}`);if(id!==captureId)return;predictive=new Map(data.decisions.map(d=>[d.sequence,d]));predictiveHorizon=data.horizon_shots;drawScrub();if(snapshot)render();}catch(e){/* the strip simply lacks the line */}
+    try{const data=await api(`/api/predictive?id=${id}`);if(id!==captureId)return;predictive=new Map(data.decisions.map(d=>[d.sequence,d]));predictiveHorizon=data.horizon_shots;const v=[...predictive.values()].map(p=>p.median_rmse).filter(Number.isFinite).sort((a,b)=>a-b);worstThreshold=v.length?v[Math.floor(v.length*.95)]:Infinity;updateJumpCount();if(snapshot)render();}catch(e){/* the strip simply lacks the line */}
   }
   function predictiveRows(){
     const p=predictive.get(selected());if(!p)return [];
@@ -563,10 +566,6 @@
     return [[`Next ${predictiveHorizon} observed shots`,p.status==='scored'?`median path error ${fmt(p.median_rmse,1)} · worst ${fmt(p.max_rmse,1)} (${p.shots} shots)`:(why[p.status]||'unavailable')]];
   }
 
-  $('worstPrediction').addEventListener('click',()=>{
-    let worst=null;for(const [sequence,p] of predictive)if(p.shots>=1&&Number.isFinite(p.median_rmse)&&botVisible(decisionAt(sequence))&&(!worst||p.median_rmse>worst.median_rmse))worst={sequence,median_rmse:p.median_rmse};
-    if(!worst)return;const i=timeline.findIndex(item=>item.sequence===worst.sequence);if(i>=0)goto(i);
-  });
 
   // ---- Layers: Gravity, Uncertainty and Error are self-contained modes; the client derives every vector from the per-sample fields ----
   function syncLayerButtons(){
@@ -586,16 +585,31 @@
   for(const b of document.querySelectorAll('.layer'))b.addEventListener('click',()=>{layer=b.dataset.layer;render();});
   syncLayerButtons();
   // ---- Time navigation: one scrubber over every event and decision in the capture ----
-  // Rows of the timeline canvas (CSS pixels): two trend panels with their own axes, event ticks, then per-decision strips.
-  const scrub=$('scrub'),scrubCtx=scrub.getContext('2d'),SCRUB_H=236,PAD_L=40,PAD_R=8,PANEL_A=[4,40],PANEL_B=[46,80],TICKS=[86,112],LAG_Y=115,COV_Y=120,WORK=[125,158],INFO=[163,203],CAUSE_Y=219;
-  let scrubDrag=false;
-  const decisionAt=seq=>decisions.find(d=>d.sequence===seq);
+  // Rows are switchable (remembered in this browser); each has its own axis. Map resets are red lines across all rows,
+  // matches of the "Jump to" filter yellow marks along the top.
+  const scrub=$('scrub'),scrubCtx=scrub.getContext('2d'),PAD_L=46,PAD_R=8;
+  const ROWS=[
+    {key:'planets',label:'planets',h:38,on:true,help:'Estimated planets and, with a truth map, missing truth planets at each decision'},
+    {key:'prediction',label:'prediction error',h:36,on:true,help:'Each belief scored on the next observed shots (median path error, log axis); needs no truth map'},
+    {key:'kills',label:'kills',h:18,on:true,help:'▲ a kill by the bot filter (all our bots when “All bots”), ▼ its death, grey: other kills'},
+    {key:'causes',label:'causes',h:16,on:true,help:'Post-mortem cause of each decision (legend below; click a legend item to step through it)'},
+    {key:'decisions',label:'decisions',h:12,on:false,help:'One tick per decision, coloured by bot'},
+    {key:'lag',label:'lag / σ',h:12,on:false,help:'Belief lag (pink: one path behind dim, two or more bright) and fit covariance (gold: recorded, dim: not computed yet)'},
+    {key:'work',label:'estimator time',h:32,on:false,help:'Phase wall time of the estimator update behind each belief (sqrt height; red cap: a part exceeded its ceiling, orange: time cut)'},
+    {key:'info',label:'information',h:40,on:false,help:'What each path taught in bits (green: planet found, blue: space ruled out) and the location entropy left (white)'}];
+  const rowOn=Object.assign(Object.fromEntries(ROWS.map(r=>[r.key,r.on])),JSON.parse(localStorage.getItem('timelineRows')||'{}'));
+  function renderRowToggles(){const box=$('rowToggles');box.replaceChildren(Object.assign(document.createElement('span'),{className:'note',textContent:'Timeline rows:'}));for(const r of ROWS){const l=document.createElement('label');l.title=r.help;const c=document.createElement('input');c.type='checkbox';c.checked=rowOn[r.key];c.addEventListener('change',()=>{rowOn[r.key]=c.checked;localStorage.setItem('timelineRows',JSON.stringify(rowOn));drawScrub();});l.append(c,r.label);box.append(l);}}
+  renderRowToggles();
+  let scrubDrag=false,timelineIndex=new Map(),pointCache=null,jumpSet=new Set(),jumpList=[],killsLoaded=false;
+  const decisionAt=seq=>decisionIndex.get(seq);
   const botVisible=d=>$('bot').value==='all'||d?.bot_name===$('bot').value;
   const positionFor=item=>item.kind==='decision'&&decisionAt(item.sequence)?String(item.sequence):`event:${item.sequence}`;
+  // Player ids the kill row and the kill/death jumps follow: the bot filter's bot, or every bot of ours.
+  function focusIds(){const bot=$('bot').value;return new Set([...botNames].filter(([,n])=>bot==='all'||n===bot).map(([id])=>id));}
   function headIndex(){
     if(position==='none')return timeline.length-1;
     const seq=Number(position.replace('event:',''));
-    return timeline.findIndex(item=>item.sequence===seq);
+    return timelineIndex.get(seq)??-1;
   }
   const scrubX=(i,w)=>PAD_L+(i+.5)/Math.max(1,timeline.length)*(w-PAD_L-PAD_R);
   function scrubIndexAt(clientX){
@@ -604,85 +618,121 @@
   }
   function goto(target){
     position=target==='none'?'none':positionFor(timeline[target]);
-    drawScrub();refreshViewport();
+    drawScrub();refreshViewport();writeUrl(false);
   }
   function stepEvent(dir){if(!timeline.length)return;const i=headIndex()+dir;if(i>=0&&i<timeline.length)goto(i);}
+  // Shift+arrows and ⏮/⏭ step to the next timeline item matching the "Jump to" filter; from the latest state ⏭ starts at the first match.
   function stepDecision(dir){
-    for(let i=headIndex()+dir;i>=0&&i<timeline.length;i+=dir)
-      if(timeline[i].kind==='decision'&&botVisible(decisionAt(timeline[i].sequence))){goto(i);return;}
+    if(!jumpList.length)return;if(position==='none'&&dir>0){goto(jumpList[0]);return;}const h=headIndex();
+    let lo=0,hi=jumpList.length;while(lo<hi){const m=(lo+hi)>>1;if(jumpList[m]<=h)lo=m+1;else hi=m;}
+    const k=dir>0?lo:(jumpList[lo-1]===h?lo-2:lo-1);if(k>=0&&k<jumpList.length)goto(jumpList[k]);
   }
-  function drawScrub(){
-    const dpr=window.devicePixelRatio||1,rect=scrub.getBoundingClientRect(),w=rect.width;
-    scrub.width=Math.round(w*dpr);scrub.height=Math.round(SCRUB_H*dpr);
-    const c=scrubCtx;c.setTransform(dpr,0,0,dpr,0,0);c.fillStyle='#080d13';c.fillRect(0,0,w,SCRUB_H);
-    if(!timeline.length){c.fillStyle='#8799af';c.font='12px system-ui';c.fillText('No events in this capture',PAD_L,SCRUB_H/2);return;}
-    const bots=[...new Set(decisions.map(d=>d.bot_name))];
-    const points=timeline.map((item,i)=>({item,i,d:item.kind==='decision'?decisionAt(item.sequence):null})).filter(p=>p.d&&botVisible(p.d));
-    c.font='10px ui-monospace,monospace';
-    const panel=([top,bottom],title)=>{c.fillStyle='#0d1520';c.fillRect(PAD_L,top,w-PAD_L-PAD_R,bottom-top);let x=PAD_L+4;for(const [text,color] of title){c.fillStyle=color;c.fillText(text,x,top+10);x+=c.measureText(text).width+10;}};
-    const axisLabel=(text,y)=>{c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText(text,PAD_L-4,y+3);c.textAlign='left';};
-    const series=(list,value,y,color,steps)=>{c.strokeStyle=color;c.lineWidth=1.5;c.beginPath();let pen=false,last=null;for(const p of list){const v=value(p);if(!Number.isFinite(v)){pen=false;continue;}const x=scrubX(p.i,w),yy=y(v);if(pen&&steps)c.lineTo(x,last);pen?c.lineTo(x,yy):c.moveTo(x,yy);pen=true;last=yy;}c.stroke();};
-    // Panel A: map quality, linear count axis shared by estimated planets and missing truth planets.
-    const withTruth=points.filter(p=>p.d.accuracy),maxPlanets=Math.max(1,...points.map(p=>Math.max(p.d.map_planets||0,p.d.accuracy?.actual_planets||0)));
-    const yA=v=>PANEL_A[1]-2-v/maxPlanets*(PANEL_A[1]-PANEL_A[0]-14);
-    panel(PANEL_A,[['planets: estimated','#ffc45b'],...(withTruth.length?[['missing truth','#ff4d6a']]:[])]);axisLabel(String(maxPlanets),yA(maxPlanets));axisLabel('0',yA(0));
-    series(points,p=>p.d.map_planets||0,yA,'#ffc45b',true);
-    if(withTruth.length)series(withTruth,p=>p.d.accuracy.missing_planets,yA,'#ff4d6a',true);
-    // Panel B: prediction, next-shot median path error on a log axis with decade gridlines.
-    const scored=points.filter(p=>predictive.get(p.d.sequence)?.median_rmse>0),pv=p=>predictive.get(p.d.sequence).median_rmse;
-    panel(PANEL_B,[[`next-${predictiveHorizon}-shot median path error (log)`,'#7de3a1']]);
-    if(scored.length){
-      const vals=scored.map(pv),lo=Math.floor(Math.log10(Math.min(...vals))),hi=Math.max(lo+1,Math.ceil(Math.log10(Math.max(...vals))));
-      const yB=v=>PANEL_B[1]-2-(Math.log10(v)-lo)/(hi-lo)*(PANEL_B[1]-PANEL_B[0]-14);
-      for(let k=lo;k<=hi;k++){const y=yB(10**k);c.strokeStyle='#1c2735';c.lineWidth=1;c.beginPath();c.moveTo(PAD_L,y);c.lineTo(w-PAD_R,y);c.stroke();if(k===lo||k===hi)axisLabel(10**k>=1000?`${10**(k-3)}k`:String(10**k),y);}
-      series(scored,pv,yB,'#7de3a1',false);
-      c.fillStyle='#7de3a1';for(const p of scored){c.beginPath();c.arc(scrubX(p.i,w),yB(pv(p)),1.8,0,Math.PI*2);c.fill();}
-    }else{c.fillStyle='#6e7d91';c.fillText('no scored decisions',PAD_L+4,PANEL_B[1]-6);}
-    // Event ticks: decisions tall and coloured by bot, shot ends medium, map resets red across the trends, everything else faint.
-    for(let i=0;i<timeline.length;i++){
-      const item=timeline[i],x=scrubX(i,w);let top=TICKS[0]+16,color='#2c3a4d';
-      if(item.kind==='decision'){const d=decisionAt(item.sequence);top=TICKS[0];color=colors[Math.max(0,bots.indexOf(d?.bot_name))%colors.length]+(botVisible(d)?'':'44');}
-      else if(item.kind==='shot_fin'){top=TICKS[0]+8;color='#7a8ea8';}
-      else if(item.kind==='planets'){top=PANEL_A[0];color='#ff6b6b';}
-      c.strokeStyle=color;c.lineWidth=item.kind==='decision'||item.kind==='planets'?2:1;c.beginPath();c.moveTo(x,top);c.lineTo(x,TICKS[1]);c.stroke();
-    }
-    // Per-decision strips: belief lag, covariance, and a mini stacked column of the update's phase wall time (sqrt height; red cap: a part exceeded its ceiling; orange cap: time cut).
-    axisLabel('lag σ',(LAG_Y+COV_Y)/2+1);axisLabel('update',(WORK[0]+WORK[1])/2);
-    const maxPhase=Math.max(1e-9,...points.map(p=>p.d.update?.phase_ms||0)),workH=WORK[1]-WORK[0]-3;
-    for(const p of points){
-      const d=p.d,x=scrubX(p.i,w),lag=d.lag?.paths;
-      c.fillStyle=lag>=2?'#ff5cc8':lag===1?'#8a3a76':'#1c2735';c.fillRect(x-1,LAG_Y-1,2,4);
-      c.fillStyle=d.covariance?'#e8b84a':d.covariance_reason==='not_computed'?'#8a6d2a':'#1c2735';c.fillRect(x-1,COV_Y-1,2,4);
-      const u=d.update;if(!u?.phase_ms)continue;
-      const height=Math.sqrt(u.phase_ms/maxPhase)*workH;let y=WORK[1];
-      for(const part of u.parts){if(!part.phase||!(part.total_ms>0))continue;const h=height*part.total_ms/u.phase_ms;c.fillStyle=PART_COLORS[part.part]||'#8799af';c.fillRect(x-1,y-h,2,h);y-=h;}
-      if(u.violations?.length||d.search_state==='time_budget'){c.fillStyle=u.violations?.length?'#ff2d55':'#ff9d4d';c.fillRect(x-1.5,y-3,3,3);}
-    }
-    // Information per path (P26): bars at each path's end, sqrt height (40 bits full); green a planet found, blue space ruled out
-    // (below the axis when a planet was lost). White line: location entropy left, per map epoch, on its own axis.
-    panel(INFO,[['bits per path: ','#7d8ea5'],['planet found','#2fbf8f'],['space ruled out','#4f8fe8'],['bits left','#e7edf6']]);
-    if(fogTimeline.size){
-      const index=new Map(timeline.map((item,i)=>[item.sequence,i])),base=INFO[1]-6,hgt=INFO[1]-INFO[0]-18,bh=b=>Math.sqrt(Math.min(1,Math.abs(b)/40))*hgt;
-      axisLabel('40 b',base-hgt);axisLabel('0',base);
-      for(const [seq,p] of fogTimeline){const i=index.get(seq);if(i===undefined)continue;const x=scrubX(i,w);let y=base;
+  const PM_GROUPS={misses:['map_error','early_blind','target_gone','timing_mismatch','miss_no_truth','launch_moved','hit_other'],map_error:['map_error'],early_blind:['early_blind'],target_gone:['target_gone'],timing:['timing_mismatch','launch_moved'],hits:['hit'],lost:['we_died','no_fin','not_fired'],waits:['wait']};
+  const causeKey=r=>r.class==='map_error'?`map_error:${r.cause?.kind||'?'}`:r.class;
+  let worstThreshold=Infinity;
+  function jumpMatches(item){
+    const j=$('jump').value;
+    if(j==='kills'||j==='deaths'){if(item.kind!=='shot_fin')return false;const k=killsByFin.get(item.sequence);if(!k)return false;const f=focusIds();return j==='kills'?f.has(String(k[1]))&&k[1]!==k[2]:f.has(String(k[2]));}
+    if(item.kind!=='decision')return false;const d=decisionAt(item.sequence);if(!d||!botVisible(d))return false;
+    if(j==='all')return true;
+    if(j==='worst')return predictive.get(item.sequence)?.median_rmse>=worstThreshold;
+    const r=postmortems.get(item.sequence);if(!r)return false;
+    if(j.startsWith('class:'))return causeKey(r)===j.slice(6);
+    return (PM_GROUPS[j]||[]).includes(r.class);
+  }
+  function updateJumpCount(){
+    jumpList=[];timeline.forEach((item,i)=>{if(jumpMatches(item))jumpList.push(i);});jumpSet=new Set(jumpList);
+    const j=$('jump').value,needs=j==='kills'||j==='deaths'?killsLoaded:j==='all'||j==='worst'?true:postmortems.size>0;
+    $('jumpCount').textContent=timeline.length?(needs?`${jumpList.length} match${jumpList.length===1?'':'es'}`:'loading…'):'';
+    drawScrub();
+  }
+  function setJump(value){
+    const select=$('jump');if(![...select.options].some(o=>o.value===value)){if(!value.startsWith('class:'))return;const [cls,kind]=value.slice(6).split(':');select.append(new Option(`cause: ${kind?`map error, ${(MAP_ERROR_KINDS[kind]||kind).replace('a planet ','planet ')}`:(CAUSES[cls]||CAUSES.unknown).label}`,value));}
+    select.value=value;updateJumpCount();
+  }
+  $('jump').addEventListener('change',()=>{updateJumpCount();writeUrl(false);});
+  function scrubPoints(){
+    const key=`${captureId}|${timeline.length}|${decisions.length}|${$('bot').value}`;if(pointCache?.key===key)return pointCache.points;
+    const points=[];timeline.forEach((item,i)=>{if(item.kind!=='decision')return;const d=decisionAt(item.sequence);if(d&&botVisible(d))points.push({item,i,d});});
+    pointCache={key,points};return points;
+  }
+  const ROW_DRAW={
+    planets(c,w,[top,bot],points,u){
+      const withTruth=points.filter(p=>p.d.accuracy);let max=1;for(const p of points)max=Math.max(max,p.d.map_planets||0,p.d.accuracy?.actual_planets||0);
+      const y=v=>bot-2-v/max*(bot-top-14);u.title(top,[['planets: estimated','#ffc45b'],...(withTruth.length?[['missing truth','#ff4d6a']]:[])]);u.axisLabel(String(max),y(max));u.axisLabel('0',y(0));
+      u.series(points,p=>p.d.map_planets||0,y,'#ffc45b',true);if(withTruth.length)u.series(withTruth,p=>p.d.accuracy.missing_planets,y,'#ff4d6a',true);
+    },
+    prediction(c,w,[top,bot],points,u){
+      const scored=points.filter(p=>predictive.get(p.d.sequence)?.median_rmse>0),pv=p=>predictive.get(p.d.sequence).median_rmse;
+      u.title(top,[[`next-${predictiveHorizon}-shot median path error (log)`,'#7de3a1']]);
+      if(!scored.length){c.fillStyle='#6e7d91';c.fillText(predictive.size?'no scored decisions':'loading…',PAD_L+4,bot-4);return;}
+      let mn=Infinity,mx=0;for(const p of scored){const v=pv(p);mn=Math.min(mn,v);mx=Math.max(mx,v);}
+      const lo=Math.floor(Math.log10(mn)),hi=Math.max(lo+1,Math.ceil(Math.log10(mx))),y=v=>bot-2-(Math.log10(v)-lo)/(hi-lo)*(bot-top-14);
+      for(let k=lo;k<=hi;k++){const yy=y(10**k);c.strokeStyle='#1c2735';c.lineWidth=1;c.beginPath();c.moveTo(PAD_L,yy);c.lineTo(w-PAD_R,yy);c.stroke();if(k===lo||k===hi)u.axisLabel(10**k>=1000?`${10**(k-3)}k`:String(10**k),yy);}
+      u.series(scored,pv,y,'#7de3a1',false);
+    },
+    kills(c,w,[top,bot],points,u){
+      u.axisLabel('kills',(top+bot)/2);
+      if(!gameKills.length){c.fillStyle='#6e7d91';c.fillText(killsLoaded?'no kills inferred':'loading…',PAD_L+4,bot-4);return;}
+      const f=focusIds(),mid=(top+bot)/2;
+      for(const k of gameKills){const i=timelineIndex.get(k[4]);if(i===undefined)continue;const x=scrubX(i,w),killer=String(k[1]),victim=String(k[2]);
+        if(f.has(killer)&&killer!==victim){c.fillStyle='#7de3a1';c.beginPath();c.moveTo(x,top+1);c.lineTo(x+3,mid-.5);c.lineTo(x-3,mid-.5);c.fill();}
+        else if(f.has(victim)){c.fillStyle=killer===victim?'#ff9dcf':'#ff4d6a';c.beginPath();c.moveTo(x,bot-1);c.lineTo(x+3,mid+.5);c.lineTo(x-3,mid+.5);c.fill();}
+        else{c.fillStyle='#3a4a60';c.fillRect(x-.5,mid-1,1.2,2);}}
+    },
+    causes(c,w,[top,bot],points){drawCauses(c,w,points,(top+bot)/2);},
+    decisions(c,w,[top,bot],points,u){u.axisLabel('dec',(top+bot)/2);const bots=[...new Set(decisions.map(d=>d.bot_name))];for(const p of points){c.fillStyle=colors[Math.max(0,bots.indexOf(p.d.bot_name))%colors.length];c.fillRect(scrubX(p.i,w)-.6,top+1,1.2,bot-top-2);}},
+    lag(c,w,[top,bot],points,u){
+      u.axisLabel('lag σ',(top+bot)/2);const m=(top+bot)/2;
+      for(const p of points){const d=p.d,x=scrubX(p.i,w),lag=d.lag?.paths;c.fillStyle=lag>=2?'#ff5cc8':lag===1?'#8a3a76':'#1c2735';c.fillRect(x-1,top+1,2,m-top-1);c.fillStyle=d.covariance?'#e8b84a':d.covariance_reason==='not_computed'?'#8a6d2a':'#1c2735';c.fillRect(x-1,m+1,2,bot-m-2);}
+    },
+    work(c,w,[top,bot],points,u){
+      u.axisLabel('update',(top+bot)/2);let maxPhase=1e-9;for(const p of points)maxPhase=Math.max(maxPhase,p.d.update?.phase_ms||0);const workH=bot-top-4;
+      for(const p of points){const d=p.d,x=scrubX(p.i,w),up=d.update;if(!up?.phase_ms)continue;const height=Math.sqrt(up.phase_ms/maxPhase)*workH;let y=bot;
+        for(const part of up.parts){if(!part.phase||!(part.total_ms>0))continue;const h=height*part.total_ms/up.phase_ms;c.fillStyle=PART_COLORS[part.part]||'#8799af';c.fillRect(x-1,y-h,2,h);y-=h;}
+        if(up.violations?.length||d.search_state==='time_budget'){c.fillStyle=up.violations?.length?'#ff2d55':'#ff9d4d';c.fillRect(x-1.5,y-3,3,3);}}
+    },
+    info(c,w,[top,bot],points,u){
+      u.title(top,[['bits per path: ','#7d8ea5'],['planet found','#2fbf8f'],['space ruled out','#4f8fe8'],['bits left','#e7edf6']]);
+      if(!fogTimeline.size){c.fillStyle='#6e7d91';c.fillText('no paths',PAD_L+4,bot-4);return;}
+      const base=bot-6,hgt=bot-top-18,bh=b=>Math.sqrt(Math.min(1,Math.abs(b)/40))*hgt;u.axisLabel('40 b',base-hgt);u.axisLabel('0',base);
+      for(const [seq,p] of fogTimeline){const i=timelineIndex.get(seq);if(i===undefined)continue;const x=scrubX(i,w);let y=base;
         for(const [key,b] of [['ruled_out',p.ruled_out_bits],['found',p.found_bits]]){if(!(b>0))continue;const hh=Math.max(1,bh(b));c.fillStyle=INFO_COLORS[key];c.fillRect(x-1,y-hh,2.5,hh);y-=hh;}
         if(p.bits<0){c.fillStyle='#ff6b6b';c.fillRect(x-1,base,2.5,Math.min(5,1+bh(p.bits)));}}
-      for(const e of fogEpochs){const first=e.paths[0],max=Math.max(1,e.start_entropy_bits),yE=v=>base-v/max*hgt;c.strokeStyle='#e7edf6';c.lineWidth=1;c.beginPath();let pen=false;
-        const i0=index.get(first?.sequence);if(i0!==undefined){c.moveTo(scrubX(i0,w)-2,yE(e.start_entropy_bits));pen=true;}
-        for(const p of e.paths){const i=index.get(p.sequence);if(i===undefined)continue;const x=scrubX(i,w),y=yE(p.entropy_bits);pen?c.lineTo(x,y):c.moveTo(x,y);pen=true;}c.stroke();}
-    }else{c.fillStyle='#6e7d91';c.fillText('no paths',PAD_L+4,INFO[1]-6);}
-    if(typeof drawCauses==='function')drawCauses(c,w,points);
-    const h=headIndex();if(h>=0){const x=scrubX(h,w);c.strokeStyle='#ffe27a';c.lineWidth=2;c.beginPath();c.moveTo(x,0);c.lineTo(x,SCRUB_H);c.stroke();c.fillStyle='#ffe27a';c.beginPath();c.moveTo(x-5,0);c.lineTo(x+5,0);c.lineTo(x,7);c.fill();}
+      for(const e of fogEpochs){const max=Math.max(1,e.start_entropy_bits),yE=v=>base-v/max*hgt;c.strokeStyle='#e7edf6';c.lineWidth=1;c.beginPath();let pen=false;
+        const i0=timelineIndex.get(e.paths[0]?.sequence);if(i0!==undefined){c.moveTo(scrubX(i0,w)-2,yE(e.start_entropy_bits));pen=true;}
+        for(const p of e.paths){const i=timelineIndex.get(p.sequence);if(i===undefined)continue;const x=scrubX(i,w),y=yE(p.entropy_bits);pen?c.lineTo(x,y):c.moveTo(x,y);pen=true;}c.stroke();}
+    },
+  };
+  function drawScrub(){
+    const rows=ROWS.filter(r=>rowOn[r.key]),height=10+rows.reduce((s,r)=>s+r.h+5,0);scrub.style.height=`${height}px`;
+    const dpr=window.devicePixelRatio||1,w=scrub.getBoundingClientRect().width;if(!w)return;
+    scrub.width=Math.round(w*dpr);scrub.height=Math.round(height*dpr);
+    const c=scrubCtx;c.setTransform(dpr,0,0,dpr,0,0);c.fillStyle='#080d13';c.fillRect(0,0,w,height);
+    if(!timeline.length){c.fillStyle='#8799af';c.font='12px system-ui';c.fillText('Loading timeline…',PAD_L,height/2);return;}
+    const points=scrubPoints();c.font='10px ui-monospace,monospace';
+    const u={
+      title:(top,parts)=>{let x=PAD_L+4;for(const [text,color] of parts){c.fillStyle=color;c.fillText(text,x,top+10);x+=c.measureText(text).width+10;}},
+      axisLabel:(text,y)=>{c.fillStyle='#7d8ea5';c.textAlign='right';c.fillText(text,PAD_L-4,y+3);c.textAlign='left';},
+      series:(list,value,y,color,steps)=>{c.strokeStyle=color;c.lineWidth=1.5;c.beginPath();let pen=false,last=null;for(const p of list){const v=value(p);if(!Number.isFinite(v)){pen=false;continue;}const x=scrubX(p.i,w),yy=y(v);if(pen&&steps)c.lineTo(x,last);pen?c.lineTo(x,yy):c.moveTo(x,yy);pen=true;last=yy;}c.stroke();},
+    };
+    let y=7;
+    for(const r of rows){c.fillStyle='#0d1520';c.fillRect(PAD_L,y,w-PAD_L-PAD_R,r.h);ROW_DRAW[r.key](c,w,[y,y+r.h],points,u);y+=r.h+5;}
+    c.globalAlpha=.7;c.strokeStyle='#ff6b6b';c.lineWidth=1.5;for(let i=0;i<timeline.length;i++)if(timeline[i].kind==='planets'){const x=scrubX(i,w);c.beginPath();c.moveTo(x,0);c.lineTo(x,height);c.stroke();}c.globalAlpha=1;
+    if($('jump').value!=='all'){c.fillStyle='#ffe27a';for(const i of jumpList)c.fillRect(scrubX(i,w)-.75,0,1.5,5);}
+    const h=headIndex();if(h>=0){const x=scrubX(h,w);c.strokeStyle='#ffe27a';c.lineWidth=2;c.beginPath();c.moveTo(x,0);c.lineTo(x,height);c.stroke();c.fillStyle='#ffe27a';c.beginPath();c.moveTo(x-5,0);c.lineTo(x+5,0);c.lineTo(x,7);c.fill();}
   }
   function scrubTip(i){
     const item=timeline[i],d=item.kind==='decision'?decisionAt(item.sequence):null;
     const lines=[`#${item.sequence} ${item.kind} · ${item.detail.replace(/player (\d+)/g,(m,id)=>`player ${pname(id)}`)}`,new Date(item.timestamp_unix_ms).toLocaleTimeString()];
-    if(d)lines.push(`${d.bot_name} · ${d.map_planets} planets`,`fit covariance: ${d.covariance?'recorded':(COVARIANCE_REASONS[d.covariance_reason]||'not recorded')}`,`planet search: ${searchText(d.search_state)}`,`belief: ${lagText(d)||'lag not recorded'}`);
-    if(d?.update)lines.push(`update: ${d.update.evaluations} evaluations · phases ${fmt(d.update.phase_ms,0)} ms (${d.update.parts.filter(p=>p.phase&&p.total_ms>0).map(p=>`${PART_LABELS[p.part]||p.part} ${fmt(p.total_ms,0)}`).join(', ')})${d.update.violations?.length?` · ceiling exceeded: ${d.update.violations.map(v=>`${PART_LABELS[v.part]||v.part} ${fmt(v.observed_ms,0)}/${fmt(v.ceiling_ms,0)} ms`).join(', ')}`:''}`);
     const pm=d&&postmortems.get(d.sequence);if(pm)lines.push(`cause: ${causeText(pm)}`);
-    const fi=fogTimeline.get(item.sequence);if(fi)lines.push(`path ${fi.index}: +${fmt(fi.bits,1)} bits (planet found ${fmt(fi.found_bits,1)}, space ruled out ${fmt(fi.ruled_out_bits,1)}) · ${fmt(fi.entropy_bits,0)} bits left · ≈${fmt(fi.expected_unseen,1)} unseen`);
+    const k=killsByFin.get(item.sequence);if(k)lines.push(k[1]===k[2]?`kill: player ${pname(k[2])} killed itself`:`kill: player ${pname(k[1])} killed player ${pname(k[2])}${k[3]?' (debris)':''}`);
+    if(d)lines.push(`${d.bot_name} · ${d.map_planets} planets · belief ${lagText(d)||'lag not recorded'}`);
     const pr=d&&predictive.get(d.sequence);if(pr?.shots)lines.push(`next ${predictiveHorizon} shots: median path error ${fmt(pr.median_rmse,1)} (${pr.shots} observed)`);
     if(d?.accuracy)lines.push(`${d.accuracy.missing_planets} of ${d.accuracy.actual_planets} truth planets missing · median center error ${fmt(d.accuracy.median_center_error,1)}`);
+    if(d&&rowOn.lag)lines.push(`fit covariance: ${d.covariance?'recorded':(COVARIANCE_REASONS[d.covariance_reason]||'not recorded')} · planet search: ${searchText(d.search_state)}`);
+    if(d?.update&&rowOn.work)lines.push(`update: ${d.update.evaluations} evaluations · phases ${fmt(d.update.phase_ms,0)} ms (${d.update.parts.filter(p=>p.phase&&p.total_ms>0).map(p=>`${PART_LABELS[p.part]||p.part} ${fmt(p.total_ms,0)}`).join(', ')})${d.update.violations?.length?` · ceiling exceeded: ${d.update.violations.map(v=>`${PART_LABELS[v.part]||v.part} ${fmt(v.observed_ms,0)}/${fmt(v.ceiling_ms,0)} ms`).join(', ')}`:''}`);
+    const fi=fogTimeline.get(item.sequence);if(fi&&rowOn.info)lines.push(`path ${fi.index}: +${fmt(fi.bits,1)} bits (planet found ${fmt(fi.found_bits,1)}, space ruled out ${fmt(fi.ruled_out_bits,1)}) · ${fmt(fi.entropy_bits,0)} bits left · ≈${fmt(fi.expected_unseen,1)} unseen`);
     return lines;
   }
   scrub.addEventListener('pointerdown',e=>{if(!timeline.length)return;scrubDrag=true;scrub.setPointerCapture(e.pointerId);goto(scrubIndexAt(e.clientX));});
@@ -690,18 +740,18 @@
     if(!timeline.length)return;const i=scrubIndexAt(e.clientX);
     if(scrubDrag&&i!==headIndex())goto(i);
     tip.replaceChildren(...scrubTip(i).map((t,k)=>{const d=document.createElement('div');if(!k)d.style.fontWeight='600';d.textContent=t;return d;}));
-    tip.style.display='block';tip.style.left=`${Math.min(e.clientX+14,window.innerWidth-340)}px`;tip.style.top=`${e.clientY+16}px`;
+    tip.style.display='block';tip.style.left=`${Math.min(e.clientX+14,window.innerWidth-350)}px`;tip.style.top=`${e.clientY+16}px`;
   });
   for(const type of ['pointerup','pointercancel','lostpointercapture'])scrub.addEventListener(type,()=>{scrubDrag=false;});
   scrub.addEventListener('mouseleave',()=>{tip.style.display='none';});
   $('prevDecision').addEventListener('click',()=>stepDecision(-1));$('nextDecision').addEventListener('click',()=>stepDecision(1));
   $('prevEvent').addEventListener('click',()=>stepEvent(-1));$('nextEvent').addEventListener('click',()=>stepEvent(1));
-  $('latest').addEventListener('click',()=>{position='none';drawScrub();loadSnapshot();});
+  $('latest').addEventListener('click',()=>{position='none';drawScrub();loadSnapshot();writeUrl(false);});
   document.addEventListener('keydown',e=>{
-    if(!$('overview').hidden||['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName)||e.metaKey||e.ctrlKey||e.altKey)return;
+    if(currentView!=='map'||['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName)||e.metaKey||e.ctrlKey||e.altKey)return;
     if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();(e.shiftKey?stepDecision:stepEvent)(e.key==='ArrowLeft'?-1:1);}
     else if(e.key==='Home'&&timeline.length){e.preventDefault();goto(0);}
-    else if(e.key==='End'){e.preventDefault();position='none';drawScrub();loadSnapshot();}
+    else if(e.key==='End'){e.preventDefault();position='none';drawScrub();loadSnapshot();writeUrl(false);}
   });
   // ---- Object inspection: hit testing, tooltip, pinned selection, planet list ----
   const tip=$('tip');
@@ -724,9 +774,9 @@
     if($('contacts').checked){const index=(belief.contact_points||[]).findIndex(p=>Math.hypot(x-p.x,y-p.y)<=3+tol);if(index>=0)return {kind:'contact',index};}
     if($('beliefPlanets').checked){const index=nearestPlanetIndex(x,y,tol,belief.planets||[]);if(index>=0)return {kind:'planet',index};}
     if($('actualPlanets').checked){const index=nearestPlanetIndex(x,y,tol,snapshot.actual_planets||[]);if(index>=0)return {kind:'actual',index};}
-    if($('paths').checked){
+    if($('paths').value!=='none'){
       let best=null;
-      for(const p of snapshot.paths||[]){const pts=p.points;let dist=Infinity;for(let i=2;i<pts.length;i+=2)dist=Math.min(dist,segmentDistance(x,y,{x:pts[i-2],y:pts[i-1]},{x:pts[i],y:pts[i+1]}));if(dist<=tol&&(!best||dist<best.dist||(dist===best.dist&&p.sequence>best.sequence)))best={dist,sequence:p.sequence};}
+      for(const p of shownPaths()){const pts=p.points;let dist=Infinity;for(let i=2;i<pts.length;i+=2)dist=Math.min(dist,segmentDistance(x,y,{x:pts[i-2],y:pts[i-1]},{x:pts[i],y:pts[i+1]}));if(dist<=tol&&(!best||dist<best.dist||(dist===best.dist&&p.sequence>best.sequence)))best={dist,sequence:p.sequence};}
       if(best)return {kind:'shot',sequence:best.sequence};
     }
     return null;
@@ -823,6 +873,8 @@
   handle.addEventListener('pointerdown',e=>{handle.setPointerCapture(e.pointerId);handle.dataset.drag='1';});
   handle.addEventListener('pointermove',e=>{if(handle.dataset.drag!=='1')return;setSide(window.innerWidth-e.clientX);render();drawScrub();});
   handle.addEventListener('pointerup',()=>{handle.dataset.drag='';localStorage.setItem('sideWidth',getComputedStyle(main).getPropertyValue('--side').replace('px',''));});
-  loadOverview();
-  fillCaptureSelect().catch(e=>setStatus(e.message));
+  // Opens the page the URL names (the Games list by default).
+  window.inspector={open,CAUSES,MAP_ERROR_KINDS};
+  setView('sessions');
+  fillCaptureSelect().then(()=>{const u=readUrl();return open(u.view,u.id,u.opts,false);}).catch(e=>setStatus(e.message));
 })();

@@ -25,9 +25,12 @@ mod postmortem;
 mod review;
 #[path = "map_viewer/scenario.rs"]
 mod scenario;
+#[path = "map_viewer/stats.rs"]
+mod stats;
 
 const PAGE: &str = include_str!("../../web/map_viewer.html");
 const SCRIPT: &str = include_str!("../../web/map_viewer.js");
+const STATS_SCRIPT: &str = include_str!("../../web/game_stats.js");
 const DEFAULT_PORT: u16 = 8765;
 const PLAYER_RADIUS: f64 = 4.0;
 const FIELD_GRID_STEP: usize = 3;
@@ -65,6 +68,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!("Map viewer: http://127.0.0.1:{port} (read-only)");
+    warm_overview(db_path.clone());
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -95,13 +99,22 @@ fn handle(mut stream: TcpStream, db_path: &PathBuf) -> Result<(), Box<dyn Error>
     if method != "GET" {
         return respond(&mut stream, 405, "text/plain", "GET only");
     }
-    if target == "/" || target == "/index.html" {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // The page keeps its state in the query string, so deep links load the page too.
+    if path == "/" || path == "/index.html" {
         return respond(&mut stream, 200, "text/html; charset=utf-8", PAGE);
     }
-    if target == "/map_viewer.js" {
+    if path == "/map_viewer.js" {
         return respond(&mut stream, 200, "text/javascript; charset=utf-8", SCRIPT);
     }
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/game_stats.js" {
+        return respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            STATS_SCRIPT,
+        );
+    }
     let parameters = parse_query(query);
     let result = match path {
         "/api/captures" => list_captures(db_path),
@@ -112,6 +125,7 @@ fn handle(mut stream: TcpStream, db_path: &PathBuf) -> Result<(), Box<dyn Error>
         "/api/fog-timeline" => fog::fog_timeline_request(db_path, &parameters),
         "/api/fog-path" => fog::fog_path_request(db_path, &parameters),
         "/api/postmortem" => postmortem::postmortem_request(db_path, &parameters),
+        "/api/game-stats" => stats::game_stats_request(db_path, &parameters),
         "/api/decisions" => {
             required_id(&parameters, "id").and_then(|id| list_decisions(db_path, id))
         }
@@ -213,21 +227,13 @@ fn list_captures(path: &PathBuf) -> Result<Value, String> {
     Ok(json!({"captures": captures}))
 }
 
-/// One summary row per capture for the landing table. Only each capture's last decision is parsed.
+/// One summary row per capture for the landing table: the final decision's map accuracy and the
+/// game statistics of our bots. Rows are cached per capture (invalidated when it grows) and
+/// computed newest first within a time budget; the rest are reported as `pending` and filled by
+/// the background warmer, so the page can poll.
 fn capture_overview(path: &PathBuf) -> Result<Value, String> {
     let connection = open_database(path)?;
-    let mut shots: BTreeMap<i64, i64> = BTreeMap::new();
-    let mut statement = connection
-        .prepare("SELECT capture_id, COUNT(*) FROM events WHERE event_type='shot_fin' GROUP BY capture_id")
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-        .map_err(|error| error.to_string())?
-    {
-        let (id, count) = row.map_err(|error| error.to_string())?;
-        shots.insert(id, count);
-    }
-    let mut captures = Vec::new();
+    let started = std::time::Instant::now();
     let mut statement = connection
         .prepare("SELECT id, started_at_unix_ms, ended_at_unix_ms, metadata_json FROM captures ORDER BY id DESC")
         .map_err(|error| error.to_string())?;
@@ -240,53 +246,39 @@ fn capture_overview(path: &PathBuf) -> Result<Value, String> {
                 row.get::<_, String>(3)?,
             ))
         })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    for row in rows {
-        let (id, started, ended, metadata) = row.map_err(|error| error.to_string())?;
+    let mut captures = Vec::new();
+    let mut pending = 0;
+    for (id, started_at, ended, metadata) in rows {
         let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
-        let decisions: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM diagnostics WHERE capture_id=?1 AND kind='target_decision'",
-                [id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let last = connection
-            .query_row(
-                "SELECT sequence, data_json FROM diagnostics WHERE capture_id=?1 AND kind='target_decision' ORDER BY sequence DESC LIMIT 1",
-                [id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?
-            .and_then(|(sequence, text)| {
-                let data: Value = serde_json::from_str(&text).ok()?;
-                let belief = &data["map_belief"];
-                let accuracy = disclosed_maps(&connection, id)
-                    .ok()
-                    .and_then(|disclosed| decision_accuracy(&disclosed, sequence, belief));
-                Some(json!({
-                    "sequence": sequence,
-                    "stage": data["scenario"]["stage"],
-                    "planets": belief["planets"].as_array().map(Vec::len),
-                    "fit_rmse": belief["model_position_rmse"],
-                    "search_state": search_state(belief),
-                    "accuracy": accuracy,
-                }))
-            });
-        captures.push(json!({
+        let mut row = json!({
             "id": id,
-            "started_at_unix_ms": started,
+            "started_at_unix_ms": started_at,
             "ended_at_unix_ms": ended,
             "kind": if metadata["host"] == "synthetic-scenario" { "scenario" } else { "live" },
             "name": metadata["client_name"],
             // Per-map live captures (2026-11-27 on) link their session; older ones lack it.
             "session": metadata["session"],
+            "host": metadata["host"],
             "revision": metadata["build"]["git_revision"],
-            "shots": shots.get(&id).copied().unwrap_or(0),
-            "decisions": decisions,
-            "last": last,
-        }));
+            "dirty": metadata["build"]["source_changes"],
+            "ended_by": metadata["map"]["ended_by"],
+        });
+        let budget_left = started.elapsed() < std::time::Duration::from_millis(2500);
+        match overview_row(path, &connection, id, &metadata, budget_left)? {
+            Some(details) => {
+                for (key, value) in details.as_object().into_iter().flatten() {
+                    row[key] = value.clone();
+                }
+            }
+            None => {
+                pending += 1;
+                row["pending"] = json!(true);
+            }
+        }
+        captures.push(row);
     }
     // Synthetic scenarios are regenerated per code revision; only the newest of each name is current.
     let mut newest: BTreeMap<String, i64> = BTreeMap::new();
@@ -308,7 +300,108 @@ fn capture_overview(path: &PathBuf) -> Result<Value, String> {
                 || newest.get(&capture["name"].to_string()) == capture["id"].as_i64().as_ref()
         );
     }
-    Ok(json!({"captures": captures}))
+    Ok(json!({"captures": captures, "pending": pending}))
+}
+
+type RowCache = std::sync::Mutex<std::collections::HashMap<(PathBuf, i64), (i64, Value)>>;
+
+fn row_cache() -> &'static RowCache {
+    static CACHE: std::sync::OnceLock<RowCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The cached details of one overview row, computing them when `compute` is set (else `None` when
+/// not cached or stale).
+fn overview_row(
+    path: &PathBuf,
+    connection: &Connection,
+    id: i64,
+    metadata: &Value,
+    compute: bool,
+) -> Result<Option<Value>, String> {
+    let last = stats::last_sequence(connection, id)?;
+    if let Some((seen, row)) = row_cache()
+        .lock()
+        .map_err(|_| "cache poisoned")?
+        .get(&(path.clone(), id))
+        && *seen == last
+    {
+        return Ok(Some(row.clone()));
+    }
+    if !compute {
+        return Ok(None);
+    }
+    let decisions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM diagnostics WHERE capture_id=?1 AND kind='target_decision'",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let last_decision = connection
+        .query_row(
+            "SELECT sequence, data_json FROM diagnostics WHERE capture_id=?1 AND kind='target_decision' ORDER BY sequence DESC LIMIT 1",
+            [id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .and_then(|(sequence, text)| {
+            let data: Value = serde_json::from_str(&text).ok()?;
+            let belief = &data["map_belief"];
+            let accuracy = disclosed_maps(connection, id)
+                .ok()
+                .and_then(|disclosed| decision_accuracy(&disclosed, sequence, belief));
+            Some(json!({
+                "sequence": sequence,
+                "stage": data["scenario"]["stage"],
+                "planets": belief["planets"].as_array().map(Vec::len),
+                "search_state": search_state(belief),
+                "accuracy": accuracy,
+            }))
+        });
+    let game = stats::cached(path, connection, id, metadata, false)?;
+    let summary = stats::summary(&game);
+    let row = json!({
+        "decisions": decisions,
+        "shots": summary["all_shots"],
+        "last": last_decision,
+        "game": summary,
+    });
+    row_cache()
+        .lock()
+        .map_err(|_| "cache poisoned")?
+        .insert((path.clone(), id), (last, row.clone()));
+    Ok(Some(row))
+}
+
+/// Fills the overview cache in the background, newest capture first, so the landing page is
+/// complete shortly after start without blocking requests.
+fn warm_overview(path: PathBuf) {
+    std::thread::spawn(move || {
+        let Ok(connection) = open_database(&path) else {
+            return;
+        };
+        let Ok(mut statement) =
+            connection.prepare("SELECT id, metadata_json FROM captures ORDER BY id DESC")
+        else {
+            return;
+        };
+        let Ok(rows) = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        else {
+            return;
+        };
+        for (id, metadata) in rows {
+            let metadata = serde_json::from_str(&metadata).unwrap_or(Value::Null);
+            if let Err(error) = overview_row(&path, &connection, id, &metadata, true) {
+                eprintln!("map_viewer: overview of capture {id} failed: {error}");
+            }
+        }
+    });
 }
 
 fn list_decisions(path: &PathBuf, capture_id: i64) -> Result<Value, String> {
@@ -1576,9 +1669,10 @@ mod tests {
     }
 
     #[test]
-    fn page_loads_the_script_the_server_serves() {
+    fn page_loads_the_scripts_the_server_serves() {
         assert!(PAGE.contains(r#"<script src="/map_viewer.js"></script>"#));
-        assert!(!SCRIPT.is_empty());
+        assert!(PAGE.contains(r#"<script src="/game_stats.js"></script>"#));
+        assert!(!SCRIPT.is_empty() && !STATS_SCRIPT.is_empty());
     }
 
     #[test]

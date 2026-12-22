@@ -116,8 +116,8 @@ For the wave candidate pilot, `route_search.cached_candidates` reports per-aim c
 | ID | Item | Status |
 | --- | --- | --- |
 | V-MATCH | one planet matching in `map_viewer.rs` (global nearest-first, ≤ 80 units) shared by `/api/snapshot` (`planet_match`), the decisions list (`accuracy`), metrics, planet lists; per-planet status `close / center off / size off / both / missing` (center > 10 units, radius > 5 units) with the numbers beside it | displayed |
-| V-TREND | error-over-time panels in the timeline, each with its own axis: map quality (estimated planets, missing disclosed planets) and prediction (next-5-shot median path error, log axis); fit RMSE dropped in P16 | displayed |
-| V-TABLE | captures table with global session metrics (missing planets, median center error, scenario/live labels; the fit RMSE column was dropped in P16); no single combined score | displayed (`/api/overview`) |
+| V-TREND | error-over-time rows in the timeline, each with its own axis and switchable: map quality (estimated planets, missing disclosed planets), prediction (next-5-shot median path error, log axis), kills; fit RMSE dropped in P16 | displayed |
+| V-TABLE | Games page (replaces the captures table, 2026-12-22): per-capture game statistics inferred from events in `map_viewer/stats.rs` (kills from respawns after a shot ended at the victim, deaths, accuracy, outcomes, lives, energy, decision mix) beside the final map accuracy (missing planets, median center error); grouped by session, trend chart per game; no single combined score | displayed (`/api/overview`, `/api/game-stats`) |
 | V-LAYERS | layer registry: each layer = one library method + a label + an availability message; adding Q-EV/Q-RU/Q-FU is one row each | proposed |
 
 ## 4. Active claims

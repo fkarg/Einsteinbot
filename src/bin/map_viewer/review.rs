@@ -134,15 +134,32 @@ pub fn used_correction(
     sequence: i64,
     data: &Value,
 ) -> Option<ResidualCorrection> {
+    if data["map_belief"]["residual_correction"].is_null() {
+        return None;
+    }
+    used_correction_with(
+        &super::fog::epoch_paths(events, sequence),
+        feed,
+        sequence,
+        data,
+    )
+}
+
+/// `used_correction` with the decision's map-epoch paths (`fog::epoch_paths`) already at hand.
+pub fn used_correction_with(
+    paths: &[(i64, ShotObservation)],
+    feed: &[(i64, Option<bool>)],
+    sequence: i64,
+    data: &Value,
+) -> Option<ResidualCorrection> {
     let belief = &data["map_belief"];
     if belief["residual_correction"].is_null() {
         return None;
     }
     let model: ResidualModel = serde_json::from_value(belief["residual_model"].clone()).ok()?;
     let planets: Vec<Planet> = serde_json::from_value(belief["planets"].clone()).ok()?;
-    let paths = super::fog::epoch_paths(events, sequence);
     let lag = map_lag(data, feed, sequence);
-    let (fitted, _) = super::fog::fitted_count(&paths, sequence, data, &lag);
+    let (fitted, _) = super::fog::fitted_count(paths, sequence, data, &lag);
     let observations: Vec<ShotObservation> =
         paths[..fitted].iter().map(|(_, o)| o.clone()).collect();
     estimator::residual_correction(&PlanetMap { planets }, &observations, Some(model))

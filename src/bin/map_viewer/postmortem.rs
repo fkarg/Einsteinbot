@@ -210,6 +210,8 @@ fn part_at(a: &[Point], b: &[Point]) -> Option<usize> {
 }
 
 /// Everything known about one decision; `detail` adds the paths and planets for the card.
+/// `epoch` is the decision's map-epoch paths when the caller has them (bulk analysis computes them
+/// once per epoch instead of once per decision).
 fn analyse(
     events: &[(i64, Value)],
     feed: &[(i64, Option<bool>)],
@@ -217,6 +219,7 @@ fn analyse(
     sequence: i64,
     data: &Value,
     detail: bool,
+    epoch: Option<&[(i64, ShotObservation)]>,
 ) -> Result<Value, String> {
     let choice = &data["choice"];
     let alternatives = &data["decision"]["top_hits"];
@@ -294,9 +297,16 @@ fn analyse(
     let truth_hits_victim = truth_path
         .as_ref()
         .map(|t| victim.is_some_and(|v| t.termination == Termination::PlayerCollision(v)));
-    let paths = super::fog::epoch_paths(events, sequence);
+    let owned;
+    let paths = match epoch {
+        Some(paths) => paths,
+        None => {
+            owned = super::fog::epoch_paths(events, sequence);
+            &owned[..]
+        }
+    };
     let lag = map_lag(data, feed, sequence);
-    let (fitted, _) = super::fog::fitted_count(&paths, sequence, data, &lag);
+    let (fitted, _) = super::fog::fitted_count(paths, sequence, data, &lag);
     let class = classify(victim, &after, observed_victim, truth_hits_victim, fitted);
     let mut out = json!({
         "sequence": sequence,
@@ -316,7 +326,7 @@ fn analyse(
     }
     let planets: Vec<Planet> =
         serde_json::from_value(data["map_belief"]["planets"].clone()).unwrap_or_default();
-    let correction = super::review::used_correction(events, feed, sequence, data);
+    let correction = super::review::used_correction_with(paths, feed, sequence, data);
     let predicted: PredictedTrajectory = simulate_corrected_targeting_shot(
         &PlanetMap {
             planets: planets.clone(),
@@ -393,6 +403,17 @@ fn analyse(
     Ok(out)
 }
 
+/// The sequence of the last `planets` event at or before `sequence` (the map epoch boundary that
+/// `fog::epoch_paths` uses), `i64::MIN` without one.
+fn disclosed_boundary(events: &[(i64, Value)], sequence: i64) -> i64 {
+    let end = events.partition_point(|(s, _)| *s <= sequence);
+    events[..end]
+        .iter()
+        .rev()
+        .find(|(_, record)| record["event"]["type"] == "planets")
+        .map_or(i64::MIN, |(s, _)| *s)
+}
+
 /// `GET /api/postmortem?id=[&seq=]`: the cause of every decision of a capture (cached), or one
 /// decision with its predicted, true-map and observed paths.
 pub fn postmortem_request(
@@ -410,7 +431,7 @@ pub fn postmortem_request(
             .parse::<i64>()
             .map_err(|_| "invalid seq".to_owned())?;
         let data = read_decision(&connection, capture_id, sequence)?;
-        return analyse(&events, &feed, &disclosed, sequence, &data, true);
+        return analyse(&events, &feed, &disclosed, sequence, &data, true, None);
     }
     let last_sequence: i64 = connection
         .query_row(
@@ -435,13 +456,33 @@ pub fn postmortem_request(
         })
         .map_err(|error| error.to_string())?;
     let mut decisions = Vec::new();
+    // Map epochs as (first sequence after the boundary, paths); a decision uses the last epoch
+    // starting before it.
+    let mut epochs: Vec<(i64, Vec<(i64, ShotObservation)>)> = Vec::new();
     for row in rows {
         let (sequence, text) = row.map_err(|error| error.to_string())?;
         let Ok(data) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        let boundary = disclosed_boundary(&events, sequence);
+        if epochs.last().is_none_or(|(start, _)| *start != boundary) {
+            epochs.push((boundary, super::fog::epoch_paths(&events, sequence)));
+        }
+        let paths = &epochs
+            .last()
+            .map(|(_, paths)| paths.as_slice())
+            .unwrap_or(&[]);
         decisions.push(
-            analyse(&events, &feed, &disclosed, sequence, &data, false).unwrap_or_else(
+            analyse(
+                &events,
+                &feed,
+                &disclosed,
+                sequence,
+                &data,
+                false,
+                Some(paths),
+            )
+            .unwrap_or_else(
                 |error| json!({"sequence": sequence, "class": "unknown", "error": error}),
             ),
         );
@@ -582,7 +623,7 @@ mod tests {
             wait_reason(&json!({"energy": 1.0})),
             ("low_energy".into(), "inferred")
         );
-        let out = analyse(&[], &[], &[], 3, &recorded, false).unwrap();
+        let out = analyse(&[], &[], &[], 3, &recorded, false, None).unwrap();
         assert_eq!(out["class"], "wait");
         assert_eq!(out["wait_reason"], "all_hits_doomed");
     }
