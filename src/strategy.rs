@@ -849,6 +849,10 @@ pub struct TargetingSettings {
     pub velocity_cost_ticks: f64,
     /// Multiplier for flight time in the ranking score, separate from impact offset.
     pub flight_cost_scale: f64,
+    /// Flight ticks charged per unit of launch velocity above `EXCESS_SPEED_THRESHOLD`.
+    pub excess_speed_ticks: f64,
+    /// Run the sparse opening in every aiming client, not only in a lone one.
+    pub experiment_sparse_clients: bool,
     /// Weight of the victim's inferred bounty (extra score points) when ranking hits; 0 off.
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
@@ -908,6 +912,8 @@ impl Default for TargetingSettings {
             energy_value: 0.0,
             velocity_cost_ticks: 0.0,
             flight_cost_scale: 1.0,
+            excess_speed_ticks: EXCESS_SPEED_TICKS,
+            experiment_sparse_clients: false,
             bounty_value: 0.6,
             residual_correction: true,
             centre_hits: true,
@@ -1593,6 +1599,7 @@ impl TargetingPolicy {
             decision.own_doom,
             decision.round_time_left_ms,
             1000.0 / state.step_rate(),
+            self.settings.excess_speed_ticks,
         );
         let eligible_targets = players
             .iter()
@@ -2691,6 +2698,7 @@ fn contact_before_target(planet: &crate::protocol::Planet, points: &[Point], pas
 #[derive(Clone, Copy, Debug)]
 struct ScoreContext {
     conserve_energy: bool,
+    excess_speed_ticks: f64,
     round_time_left_ms: Option<i64>,
     ms_per_tick: f64,
 }
@@ -2699,6 +2707,7 @@ impl Default for ScoreContext {
     fn default() -> Self {
         Self {
             conserve_energy: true,
+            excess_speed_ticks: EXCESS_SPEED_TICKS,
             round_time_left_ms: None,
             ms_per_tick: 1000.0 / DEFAULT_STEP_RATE,
         }
@@ -2706,14 +2715,28 @@ impl Default for ScoreContext {
 }
 
 impl ScoreContext {
-    fn new(own_doom: Option<f64>, round_time_left_ms: Option<i64>, ms_per_tick: f64) -> Self {
+    fn new(
+        own_doom: Option<f64>,
+        round_time_left_ms: Option<i64>,
+        ms_per_tick: f64,
+        excess_speed_ticks: f64,
+    ) -> Self {
         let doomed_soon = own_doom.is_some_and(|doom| doom >= OWN_DOOM_SPEND_THRESHOLD);
         let round_ending =
             round_time_left_ms.is_some_and(|rem| rem > 0 && rem <= ROUND_END_SPEND_MS);
         Self {
             conserve_energy: !doomed_soon && !round_ending,
+            excess_speed_ticks,
             round_time_left_ms,
             ms_per_tick,
+        }
+    }
+
+    /// No threat, no known round end: energy is conserved.
+    fn calm(settings: &TargetingSettings) -> Self {
+        Self {
+            excess_speed_ticks: settings.excess_speed_ticks,
+            ..Self::default()
         }
     }
 
@@ -2721,7 +2744,7 @@ impl ScoreContext {
         if !self.conserve_energy {
             return 0.0;
         }
-        EXCESS_SPEED_TICKS * f64::from((velocity - EXCESS_SPEED_THRESHOLD).max(0))
+        self.excess_speed_ticks * f64::from((velocity - EXCESS_SPEED_THRESHOLD).max(0))
     }
 
     fn flight_and_speed_penalty(
@@ -2757,7 +2780,7 @@ impl ScoreContext {
 /// kill worth (1 + bounty_value * bounty) points. Flight time and launch energy each have a
 /// separate weight, leaving the impact and reward terms in the same units.
 fn hit_score(choice: &ShotChoice, settings: &TargetingSettings) -> f64 {
-    hit_score_with_context(choice, settings, ScoreContext::default())
+    hit_score_with_context(choice, settings, ScoreContext::calm(settings))
 }
 
 fn hit_score_with_context(
@@ -2822,7 +2845,7 @@ fn compare_hit_quality(
     right: &ShotChoice,
     settings: &TargetingSettings,
 ) -> Ordering {
-    compare_hit_quality_with_context(left, right, settings, ScoreContext::default())
+    compare_hit_quality_with_context(left, right, settings, ScoreContext::calm(settings))
 }
 
 fn compare_hit_quality_with_context(
@@ -4874,6 +4897,17 @@ mod tests {
             normal.velocity <= 16,
             "normal state should curb high-speed dump, got v={}",
             normal.velocity
+        );
+        let steeper = TargetingPolicy::new(TargetingSettings {
+            excess_speed_ticks: 8.0,
+            ..TargetingSettings::default()
+        });
+        let mut far = straight_line_state(&[(2, 0.0, 700.0)]);
+        far.set_map_belief(Some(MapBelief::new(PlanetMap { planets: vec![] }, None)));
+        far.set_clock_ms(1_000);
+        assert!(
+            steeper.choose(&far, 35.0).unwrap().velocity
+                < policy.choose(&far, 35.0).unwrap().velocity
         );
 
         // Imminent lethal shot at us: disable energy conservation and shoot fast before dying.

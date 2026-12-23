@@ -45,7 +45,7 @@ pub struct AppConfig {
 impl AppConfig {
     /// The sparse fitter has no shared publication or configurable planet prior.
     pub fn supports_sparse_opening(&self) -> bool {
-        self.clients == 1
+        (self.clients == 1 || self.targeting_settings.experiment_sparse_clients)
             && self.targeting
             && !self.dummy
             && !self.oracle_map_for_policy
@@ -689,8 +689,11 @@ mod tests {
             else {
                 panic!("expected options")
             };
-            let config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
+            let mut config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
             assert!(!config.supports_sparse_opening());
+            // The experiment lifts only the limit to one client.
+            config.targeting_settings.experiment_sparse_clients = true;
+            assert_eq!(config.supports_sparse_opening(), config.clients == 2);
         }
     }
 
