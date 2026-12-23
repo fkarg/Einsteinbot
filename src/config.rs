@@ -21,6 +21,8 @@ pub struct AppConfig {
     /// An explicit opt-in to legacy Newton preparation or an opt-out of target precompute.
     pub precompute_targets: Option<bool>,
     pub clients: usize,
+    /// Dummy sessions to run beside `clients` (`--dummies`), whatever mode those are in.
+    pub dummies: usize,
     pub db_path: PathBuf,
     /// The known total planet count of the server's maps (its `planets` setting, 1-64), used as
     /// fixed by the estimator; `None`: estimated with a broad prior.
@@ -64,6 +66,7 @@ struct CliOptions {
     oracle_map_for_policy: Option<bool>,
     precompute_targets: Option<bool>,
     clients: Option<String>,
+    dummies: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
     learn_planets: Option<bool>,
@@ -85,6 +88,7 @@ struct FileOptions {
     oracle_map_for_policy: Option<bool>,
     precompute_targets: Option<bool>,
     clients: Option<usize>,
+    dummies: Option<usize>,
     db_path: Option<PathBuf>,
     planets: Option<usize>,
     learn_planets: Option<bool>,
@@ -104,6 +108,7 @@ struct EnvOptions {
     oracle_map_for_policy: Option<String>,
     precompute_targets: Option<String>,
     clients: Option<String>,
+    dummies: Option<String>,
     db_path: Option<PathBuf>,
     planets: Option<String>,
     learn_planets: Option<String>,
@@ -160,6 +165,7 @@ impl EnvOptions {
             oracle_map_for_policy: get("EINSTEINBOT_ORACLE_MAP"),
             precompute_targets: get("EINSTEINBOT_PRECOMPUTE_TARGETS"),
             clients: get("EINSTEINBOT_CLIENTS"),
+            dummies: get("EINSTEINBOT_DUMMIES"),
             db_path: get("EINSTEINBOT_DB_PATH").map(PathBuf::from),
             planets: get("EINSTEINBOT_PLANETS"),
             learn_planets: get("EINSTEINBOT_LEARN_PLANETS"),
@@ -214,6 +220,16 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
     };
     if clients == 0 || clients > 16 {
         return Err("clients must be between 1 and 16".to_owned());
+    }
+    let dummies = if let Some(value) = cli.dummies {
+        parse_count(&value, "--dummies")?
+    } else if let Some(value) = env.dummies {
+        parse_count(&value, "EINSTEINBOT_DUMMIES")?
+    } else {
+        file.dummies.unwrap_or(0)
+    };
+    if dummies > 16 - clients {
+        return Err("clients and dummies together cannot exceed 16".to_owned());
     }
     let planets = if let Some(value) = cli.planets {
         Some(parse_count(&value, "--planets")?)
@@ -287,6 +303,7 @@ fn resolve(cli: CliOptions, env: EnvOptions, file: FileOptions) -> Result<AppCon
             file.precompute_targets
         },
         clients,
+        dummies,
         db_path: cli
             .db_path
             .or(env.db_path)
@@ -358,6 +375,7 @@ where
             "--flex-overtake" => options.flex.overtake = true,
             "--flex-long-goodbye" => options.flex.long_goodbye = true,
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
+            "--dummies" => options.dummies = Some(value(&mut args, &arg)?),
             "--planets" => options.planets = Some(value(&mut args, &arg)?),
             "--learn-planets" => options.learn_planets = Some(true),
             "--no-carry-planets" => options.carry_planets = Some(false),
@@ -432,6 +450,7 @@ fn help_text() -> &'static str {
        --precompute-targets  Use legacy Newton preparation instead of the default wave\n\
        --no-precompute-targets  Use only ordinary trajectory search\n\
        --clients N         Request N bot connections (default: 1, max: 16)\n\
+       --dummies N         Add N dummy connections beside the clients (default: 0)\n\
        --db-path PATH      SQLite file (default: einsteinbot.sqlite3)\n\
        --planets N         Known planet count of the server's maps (fixed; default: estimated)\n\
        --learn-planets     Learn the planet count over the session from 24 (or from --planets N)\n\
@@ -441,7 +460,7 @@ fn help_text() -> &'static str {
        -h, --help          Show this help\n\
      \n\
      Precedence: command line, environment, TOML config, defaults.\n\
-     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _PRECOMPUTE_TARGETS, _CLIENTS, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n",
+     Environment: EINSTEINBOT_CONFIG, _HOST, _PORT, _NAME, _RECORD, _DUMMY, _TARGETING, _ORACLE_MAP, _PRECOMPUTE_TARGETS, _CLIENTS, _DUMMIES, _DB_PATH, _PLANETS, _LEARN_PLANETS, _CARRY_PLANETS, _TUI, _TARGETING_SETTINGS.\n",
         r#"
 Flex rules (off by default)
   --flex                   Enable every flex rule listed below.
@@ -769,6 +788,29 @@ mod tests {
             panic!("expected parsed options");
         };
         assert!(resolve(cli, EnvOptions::default(), FileOptions::default()).is_err());
+    }
+
+    #[test]
+    fn dummies_join_beside_the_clients_within_the_shared_cap() {
+        let config = |args: &[&str]| {
+            let ParsedCli::Options(cli) =
+                parse_args(args.iter().map(|arg| (*arg).to_owned())).unwrap()
+            else {
+                panic!("expected parsed options");
+            };
+            resolve(cli, EnvOptions::default(), FileOptions::default())
+        };
+        assert_eq!(config(&[]).unwrap().dummies, 0);
+        let mixed = config(&["--clients", "3", "--dummies", "4"]).unwrap();
+        assert_eq!((mixed.clients, mixed.dummies, mixed.dummy), (3, 4, false));
+        // One real client keeps its solo opening, however many dummies join it.
+        assert!(
+            config(&["--dummies", "4"])
+                .unwrap()
+                .supports_sparse_opening()
+        );
+        assert!(config(&["--clients", "12", "--dummies", "4"]).is_ok());
+        assert!(config(&["--clients", "12", "--dummies", "5"]).is_err());
     }
 
     #[test]

@@ -89,8 +89,9 @@ pub fn run_with_route_preparation(
     config: &AppConfig,
     prepare: Option<RoutePreparation>,
 ) -> ClientResult<()> {
-    let remote_spacing = (config.clients > 1 && !crate::config::is_loopback_host(&config.host))
-        .then_some(REMOTE_CLIENT_SPACING);
+    let remote_spacing = (config.clients + config.dummies > 1
+        && !crate::config::is_loopback_host(&config.host))
+    .then_some(REMOTE_CLIENT_SPACING);
     run_with_startup(config, prepare, remote_spacing)
 }
 
@@ -106,12 +107,10 @@ fn run_with_startup(
             "Targeting fits a live map from completed trajectories; early shots use a flat field until the first fit lands."
         );
     }
-    let names = (0..config.clients)
-        .map(|index| client_name(config, index))
-        .collect::<Vec<_>>();
+    let names = session_names(config);
     eprintln!(
         "Connecting {} client(s) to {}:{} as {}",
-        config.clients,
+        names.len(),
         config.host,
         config.port,
         names.join(", ")
@@ -124,7 +123,7 @@ fn run_with_startup(
                 process_id: std::process::id(),
                 host: config.host.clone(),
                 port: config.port,
-                client_name: names.join(","),
+                client_name: names[..config.clients].join(","),
                 protocol_version: PROTOCOL_VERSION,
             },
         )?)
@@ -270,6 +269,10 @@ fn run_with_startup(
             ready
         });
         let mut config = config.clone();
+        // Added dummies come after the clients, so the first client stays the one that records
+        // world events and feeds the map. They are opponents to the capture: not recorded as ours.
+        let added_dummy = index >= config.clients;
+        config.dummy |= added_dummy;
         if config.supports_sparse_opening() {
             config
                 .targeting_settings
@@ -278,10 +281,10 @@ fn run_with_startup(
         } else {
             config.targeting_settings.sparse_policy = None;
         }
-        let target_pool = target_pool.clone();
-        let routes = routes.clone();
+        let target_pool = target_pool.clone().filter(|_| !config.dummy);
+        let routes = routes.clone().filter(|_| !config.dummy);
         let running = Arc::clone(&running);
-        let event_log = event_log.clone();
+        let event_log = event_log.clone().filter(|_| !added_dummy);
         let map_feed = map_feed.clone();
         let tally = Arc::clone(&tallies[index]);
         let stops = Arc::clone(&stops);
@@ -402,6 +405,14 @@ fn connection_lost(error: &(dyn Error + Send + Sync + 'static)) -> bool {
                 | io::ErrorKind::UnexpectedEof
         )
     })
+}
+
+/// The clients' names, then the added dummies'.
+fn session_names(config: &AppConfig) -> Vec<String> {
+    (0..config.clients)
+        .map(|index| client_name(config, index))
+        .chain((1..=config.dummies).map(|index| format!("Dummy{index}")))
+        .collect()
 }
 
 fn client_name(config: &AppConfig, index: usize) -> String {
@@ -3564,6 +3575,7 @@ mod tests {
             targeting: true,
             oracle_map_for_policy: false,
             clients: 3,
+            dummies: 2,
             db_path: "unused.sqlite".into(),
             planets: None,
             learn_planets: false,
@@ -3571,13 +3583,10 @@ mod tests {
             tui: false,
             targeting_settings: TargetingSettings::default(),
         };
-        let names = (0..config.clients)
-            .map(|index| client_name(&config, index))
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(names.len(), 3);
-        assert!(names.contains("Einstein"));
-        assert!(names.contains("Curie"));
-        assert!(names.contains("Galilei"));
+        assert_eq!(
+            session_names(&config),
+            ["Einstein", "Curie", "Galilei", "Dummy1", "Dummy2"]
+        );
     }
 }
 

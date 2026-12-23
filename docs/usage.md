@@ -90,6 +90,8 @@ Defaults:
 
 **Several clients.** By default one invocation starts one session. `--clients N` requests up to 16 sessions. Loopback sessions start concurrently. For remote hosts, the first session starts immediately and the manager waits 22 seconds after each confirmed join before trying the next. This allows for NewtonWars' 600-step connection cooldown at both 60 and roughly 30 steps per second. A server that still restricts active connections to one per IP will refuse the next bot. The manager then stops trying to add bots and keeps the sessions already admitted. The clients use the same targeting policy with 8°, 10° and 12° angle-step variants.
 
+**Clients and dummies together.** `--dummies N` adds N dummy sessions, named `Dummy1`, `Dummy2` and so on, beside the clients. `--clients 3 --dummies 4` starts three aiming bots and four dummies. Clients and dummies together are limited to 16. Dummies join last, never feed the map, and take no computing threads from the clients. The capture treats them like any other opponent, so they don't count towards the bots' own statistics.
+
 **macOS connection failures.** If the initial TCP connection fails, the bot prints a startup network report to stderr with the OS version, bot PID, and code-signing details. For a numeric destination, it shows the route, the IPv4 address on the route's interface when available, and two TCP probes with `/usr/bin/nc`. One uses Apple's `connectx` default and the other uses `connect` via `-O`, the same socket call as the bot. Each probe has a three-second timeout and sends no game commands. The bot still reports its original connection error.
 
 **Rate limits.** Remote servers limit the number of bytes each connection can
@@ -117,6 +119,7 @@ targeting = true
 oracle_map_for_policy = false
 precompute_targets = false
 clients = 1
+dummies = 0
 # planets = 24   # known planet count of the server's maps; omit to estimate
 # learn_planets = true   # learn the count over the session (from planets when given)
 # carry_planets = false  # with learn_planets: start every map afresh (servers whose count varies)
@@ -139,6 +142,7 @@ cargo run -- --config einsteinbot.toml
 | oracle map | `--oracle-map`, `--no-oracle-map` | `EINSTEINBOT_ORACLE_MAP` | off |
 | background target preparation | `--precompute-targets` selects legacy Newton preparation, `--no-precompute-targets` turns preparation off | `EINSTEINBOT_PRECOMPUTE_TARGETS` | progressive wave with ordinary online targeting |
 | clients | `--clients N` | `EINSTEINBOT_CLIENTS` | 1 |
+| added dummies | `--dummies N` | `EINSTEINBOT_DUMMIES` | 0 |
 | planet count | `--planets N` | `EINSTEINBOT_PLANETS` | estimated |
 | learn planet count | `--learn-planets` | `EINSTEINBOT_LEARN_PLANETS` | off |
 | carry the learned count to the next map | `--no-carry-planets` | `EINSTEINBOT_CARRY_PLANETS` | on |
