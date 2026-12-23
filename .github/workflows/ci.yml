@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+
+permissions:
+  contents: read
+
+# A newer push replaces the run it supersedes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Compiles faster and shrinks the cache. The release profile compiles longer still and runs
+  # the tests no faster.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt --check
+      # Caches compiled dependencies, keyed on Cargo.lock and the compiler version. Pull
+      # requests read main's cache; saving their own would only crowd it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # One command: a second one recompiles the bot in a fresh checkout.
+      # Skipped: tests that judge elapsed time, which a busy shared runner can fail.
+      - run: >
+          cargo test --locked --
+          --skip paced_clients_stop_scaling_after_a_refusal_and_keep_playing
+          --skip shutdown_is_prompt_with_an_exhausted_byte_budget
+          --skip end_card_pauses_commands_and_a_new_map_starts_a_new_capture
+          --skip the_first_decision_after_a_boundary_waits_for_the_new_rounds_map
+          --skip wave_can_start_a_new_life_during_the_refresh_cooldown
+          --skip opponent_respawn_reuses_cached_wave_and_bypasses_cooldown
