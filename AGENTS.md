@@ -18,6 +18,7 @@ Optimization targets: kills/min, and by proxy map accuracy (for the estimator), 
 ## Verification
 
 - Use the normal dev profile for local runs and scenarios. Run `cargo fmt --check` and `cargo test` for Rust changes.
+- CI runs the same two on Linux, minus the six tests that judge elapsed time. Those only run locally.
 - Before committing a runtime performance change, measure an optimized build against the baseline on a representative workload. Record the workload, builds, results, and limitations.
 - Update the README performance section when a landed change alters measured results. Identify the build and the independent games, counting duplicates once.
 - For local client checks, reuse an existing NewtonWars listener on port 3490.
