@@ -145,11 +145,13 @@
     <div class="toolbar">
       <label>Show <select id="sessionKind"><option value="live">live games</option><option value="all">live games and current scenarios</option><option value="scenario">synthetic scenarios (latest revision)</option><option value="history">scenario history (every revision)</option></select></label>
       <label>Revision <select id="sessionRevision"><option value="">all</option></select></label>
+      <label title="Our bots, rivals (hit with at least a tenth of their shots) and targets (never fire, or at random)">Kind of game <select id="sessionGame"><option value="">every kind</option></select></label>
       <label title="Hide captures shorter than 20 s or with fewer than 10 shots (aborted starts, reconnects)"><input type="checkbox" id="hideShort" checked> hide stubs</label>
       <label>Group by <select id="groupBy"><option value="session">session</option><option value="revision">revision</option><option value="none">nothing (sortable)</option></select></label>
       <span id="sessionPending" class="note"></span>
     </div>
     <div id="sessionCards" class="cards"></div>
+    <div class="panel" id="kindTable" style="overflow:auto" hidden></div>
     <div class="panel">
       <h3>Trend over games <select id="trendMetric"><option value="kpm">kills / min per bot</option><option value="accuracy">accuracy (hits / launches)</option><option value="kd">kills / death</option><option value="dpm">deaths / min per bot</option><option value="lost">lost shots (no end)</option><option value="cap">time at the energy cap</option><option value="missing">missing truth planets at the end</option></select><span class="note">One dot per game, chronological; colour = git revision, size = duration. Click a dot to open the game.</span></h3>
       <canvas id="trend" class="chart" height="220"></canvas>

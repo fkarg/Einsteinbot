@@ -184,12 +184,24 @@
   const isStub = r => !r.pending && (G(r).duration_ms == null || G(r).duration_ms < 20000 || (G(r).all_shots ?? 0) < 10);
   const kpm = r => G(r).kills_per_min_per_bot;
   const dpm = r => minutes(r) > 0 && G(r).bots ? G(r).deaths / minutes(r) / G(r).bots : null;
-  const kd = r => G(r).deaths > 0 ? G(r).kills / G(r).deaths : null;
+  // The kind of game: how many of our bots, rivals (players that aim) and targets (never fire, or at random) were in it.
+  // Kill rate, accuracy and losses depend on it far more than on how well a bot played, so only games of one kind compare.
+  const many = n => n > 3 ? '4+' : n ? '1–3' : '';
+  // Servers regenerate energy at about 2 to 3 or at 4 per second; the fast ones allow far more shots.
+  const kindOf = r => !r.game ? '' : `${G(r).bots} ${G(r).shots && !G(r).aiming ? 'not aiming' : 'ours'}${G(r).rivals ? `, ${G(r).rivals} rival${G(r).rivals === 1 ? '' : 's'}` : ''}${G(r).targets ? `, ${many(G(r).targets)} targets` : ''}${G(r).rivals || G(r).targets ? '' : ' alone'}${G(r).energy_rate > 3.25 ? ', fast energy' : ''}`;
+  const alone = r => !G(r).rivals && !G(r).targets;
+  // Among our own bots every kill is also a death of ours: K/D is about 1 whatever they do.
+  const kd = r => G(r).deaths > 0 && !alone(r) ? G(r).kills / G(r).deaths : null;
+  const rivalKpm = r => G(r).rivals && minutes(r) ? G(r).rival_kills / minutes(r) / G(r).rivals : null;
   const lostShare = r => G(r).shots ? G(r).no_end / G(r).shots : null;
   const missing = r => r.last?.accuracy?.missing_planets;
   const TREND = {kpm: [kpm, v => fmt(v, 1)], accuracy: [r => G(r).accuracy, pct], kd: [kd, v => fmt(v, 2)], dpm: [dpm, v => fmt(v, 1)], lost: [lostShare, pct], cap: [r => G(r).cap_share, pct], missing: [missing, v => fmt(v, 0)]};
 
   function shownRows() {
+    const game = $('sessionGame').value; return scopedRows().filter(r => !game || kindOf(r) === game);
+  }
+  // The shown games before the filter on the kind of game: colours compare against these.
+  function scopedRows() {
     const kind = $('sessionKind').value, rev = $('sessionRevision').value;
     return overview.filter(r => (kind === 'history' ? r.kind === 'scenario' : r.latest_revision && (kind === 'all' || r.kind === kind))
       && (!rev || short(r.revision) === rev) && !($('hideShort').checked && isStub(r)));
@@ -215,26 +227,40 @@
   function pooled(rows) {
     const gm = rows.filter(r => r.game), sum = f => gm.reduce((s, r) => s + (f(r) || 0), 0);
     const botMin = sum(r => minutes(r) * (G(r).bots || 0)), shots = sum(r => G(r).shots);
-    return {games: gm.length, ms: sum(r => G(r).duration_ms), botMin, kills: sum(r => G(r).kills), deaths: sum(r => G(r).deaths), shots, hits: sum(r => G(r).hits), allShots: sum(r => G(r).all_shots),
+    return {games: gm.length, ms: sum(r => G(r).duration_ms), botMin, kills: sum(r => G(r).kills), deaths: sum(r => G(r).deaths), alone: gm.every(alone), rivalMin: sum(r => minutes(r) * (G(r).rivals || 0)), rivalKills: sum(r => G(r).rival_kills), shots, hits: sum(r => G(r).hits), allShots: sum(r => G(r).all_shots),
       lost: sum(r => G(r).no_end), lostDeath: sum(r => G(r).lost_on_death), evicted: sum(r => G(r).evicted), endCard: sum(r => G(r).end_card), wasted: sum(r => G(r).energy_wasted),
       cap: (() => { const w = gm.filter(r => num(G(r).cap_share)); const m = w.reduce((s, r) => s + minutes(r) * G(r).bots, 0); return m ? w.reduce((s, r) => s + G(r).cap_share * minutes(r) * G(r).bots, 0) / m : null; })()};
   }
   function renderSessions() {
     const rows = shownRows(), p = pooled(rows);
     const truth = rows.filter(r => r.last?.accuracy), mid = a => { const s = a.filter(num).sort((x, y) => x - y); return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : null; };
-    const opponents = rows.filter(r => G(r).opponents > 0);
-    fill($('sessionCards'),
+    fillKinds(); const kinds = new Set(rows.filter(r => r.game).map(kindOf));
+    $('kindTable').hidden = kinds.size < 2; $('sessionCards').hidden = kinds.size > 1;
+    if (kinds.size > 1) renderKinds(rows);
+    else fill($('sessionCards'),
       card('Games', String(rows.length), `${clock(p.ms)} played${rows.length - p.games ? ` · ${rows.length - p.games} pending` : ''}`),
       card('Kills / min per bot', fmt(p.botMin ? p.kills / p.botMin : null, 1), `${p.kills} kills in ${fmt(p.botMin, 0)} bot-minutes`, 'good', 'Pooled over the shown games: our kills divided by bot-minutes played.'),
       card('Accuracy', pct(p.shots ? p.hits / p.shots : null), `${p.hits} hits of ${p.shots} launches`, '', 'Opponent hits divided by every deliberate launch (lost shots count as misses).'),
-      card('K/D', fmt(p.deaths ? p.kills / p.deaths : null, 2), `${fmt(p.botMin ? p.deaths / p.botMin : null, 1)} deaths / min per bot`),
+      card('K/D', p.alone ? '—' : fmt(p.deaths ? p.kills / p.deaths : null, 2), `${fmt(p.botMin ? p.deaths / p.botMin : null, 1)} deaths / min per bot`),
       card('Lost shots', pct(p.shots ? p.lost / p.shots : null), `${pct(p.shots ? p.lostDeath / p.shots : null)} shooter died · ${pct(p.shots ? p.evicted / p.shots : null)} evicted · ${pct(p.shots ? p.endCard / p.shots : null)} end card`, p.shots && p.lost / p.shots > .15 ? 'bad' : '', 'Launches that never ended: the energy was spent for nothing.'),
       card('Energy at cap', pct(p.cap), `${fmt(p.wasted, 0)} energy wasted`, p.cap > .02 ? 'bad' : '', 'Share of bot time spent at the 200 energy cap (regeneration thrown away), modelled from the upstream rules.'),
-      opponents.length ? card('Opponent kills / min', fmt(opponents.reduce((s, r) => s + (G(r).opponent_kills || 0), 0) / Math.max(1e-9, opponents.reduce((s, r) => s + minutes(r), 0)), 1), `${opponents.length} games with other players`) : null,
+      p.rivalMin ? card('Rival kills / min', fmt(p.rivalKills / p.rivalMin, 1), 'per rival', '', 'Rivals are players that hit with at least a tenth of their shots.') : null,
       truth.length ? card('Missing planets (end)', fmt(mid(truth.map(missing)), 0), `median over ${truth.length} games with a truth map · centre err ${fmt(mid(truth.map(r => r.last.accuracy.median_center_error)), 2)}`) : null,
     );
     renderTrend(rows);
     renderSessionTable(rows);
+  }
+  function fillKinds() {
+    const select = $('sessionGame'), old = select.value, count = new Map(); for (const r of scopedRows()) if (r.game) count.set(kindOf(r), (count.get(kindOf(r)) || 0) + 1);
+    if (old && !count.has(old)) count.set(old, 0);
+    select.replaceChildren(el('option', {value: ''}, 'every kind'), ...[...count].sort((a, b) => b[1] - a[1]).map(([k, n]) => el('option', {value: k}, `${k} · ${n} game${n === 1 ? '' : 's'}`))); select.value = old;
+  }
+  // One line per kind of game instead of averages over all of them.
+  function renderKinds(rows) {
+    const groups = new Map(); for (const r of rows) if (r.game) { const k = kindOf(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+    fill($('kindTable'), el('h3', {}, 'By kind of game', el('span', {className: 'note'}, 'Averages only make sense within one kind. Click a line to show only its games; the filter above lists the rarer kinds too.')),
+      table([['kind', 'Our bots, rivals (hit with at least a tenth of their shots) and targets (never fire, or at random); fast energy: more than 3.25 per second'], 'games', 'played', ['kills/min/bot', 'Our kills per minute per bot'], ['rival kills/min', 'Per rival'], ['deaths/min/bot', 'Our deaths per minute per bot'], ['K/D', 'Not shown when only our bots played: each kill is then also our death'], 'accuracy', 'lost'],
+        [...groups].sort((a, b) => b[1].length - a[1].length).slice(0, 10).map(([k, list]) => { const p = pooled(list); return {onclick: () => { $('sessionGame').value = k; renderSessions(); }, cells: [k, String(list.length), clock(p.ms), fmt(p.botMin ? p.kills / p.botMin : null, 1), p.rivalMin ? fmt(p.rivalKills / p.rivalMin, 1) : '—', fmt(p.botMin ? p.deaths / p.botMin : null, 1), p.alone ? '—' : fmt(p.deaths ? p.kills / p.deaths : null, 2), pct(p.shots ? p.hits / p.shots : null), pct(p.shots ? p.lost / p.shots : null)]}; })));
   }
   function renderTrend(rows) {
     const [value, f] = TREND[$('trendMetric').value], chrono = rows.filter(r => r.game).sort((a, b) => a.started_at_unix_ms - b.started_at_unix_ms);
@@ -242,7 +268,7 @@
     const points = chrono.map((r, i) => [i, value(r), revColor(r.revision), 2 + 4 * Math.sqrt(minutes(r) / maxMin), r]).filter(p => num(p[1]));
     const nearest = x => points.reduce((b, p) => !b || Math.abs(p[0] - x) < Math.abs(b[0] - x) ? p : b, null);
     chart($('trend'), {series: [{label: 'games', dots: true, points}], yMin: 0, yFmt: f, xFmt: v => chrono[Math.round(v)] ? date(chrono[Math.round(v)].started_at_unix_ms) : '', empty: 'no games with statistics yet',
-      readout: x => { const p = nearest(x); if (!p) return []; const r = p[4]; return [`Game #${r.id} · ${date(r.started_at_unix_ms)}`, `${$('trendMetric').selectedOptions[0].text}: ${f(p[1])}`, `${G(r).bots} bots · ${clock(G(r).duration_ms)} · rev ${short(r.revision)}`, String(r.name || '')]; },
+      readout: x => { const p = nearest(x); if (!p) return []; const r = p[4]; return [`Game #${r.id} · ${date(r.started_at_unix_ms)}`, `${$('trendMetric').selectedOptions[0].text}: ${f(p[1])}`, `${kindOf(r)} · ${clock(G(r).duration_ms)} · rev ${short(r.revision)}`, String(r.name || '')]; },
       onClick: x => { const p = nearest(x); if (p) I().open('game', p[4].id); }});
     const revs = [...new Set(chrono.map(r => short(r.revision)))].reverse();
     legend($('trendLegend'), revs.slice(0, 14).map(rv => [rv, revColor(rv)]));
@@ -252,12 +278,12 @@
     ['id', '#', 'Capture id', r => r.id],
     ['started', 'started', 'Local start time', r => r.started_at_unix_ms, r => new Date(r.started_at_unix_ms).toLocaleString(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})],
     ['map', 'map', 'Map index within its client session', r => r.session?.map_index, r => r.session ? String(r.session.map_index) : '—'],
-    ['bots', 'bots', 'Our bots + other players that fired', r => G(r).bots, r => G(r).bots != null ? el('span', {title: (G(r).names || []).join(', ')}, `${G(r).bots}${G(r).opponents ? ` + ${G(r).opponents}` : ''}`) : '—'],
+    ['bots', 'players', 'Our bots, rivals (hit with at least a tenth of their shots) and targets (never fire, or at random); fast energy: more than 3.25 per second', kindOf, r => r.game ? el('span', {title: `${(G(r).names || []).join(', ')}${G(r).targets ? ` · ${G(r).targets} targets` : ''}${rivalKpm(r) != null ? ` · ${fmt(rivalKpm(r), 1)} kills/min per rival` : ''}`}, kindOf(r)) : '—'],
     ['length', 'length', 'From the first to the last recorded event', r => G(r).duration_ms, r => clock(G(r).duration_ms)],
     ['kpm', 'kills/min/bot', 'Our kills per minute per bot', kpm, (r, x) => heat(kpm(r), x.kpm, v => fmt(v, 1))],
     ['kills', 'kills', 'Our kills', r => G(r).kills, r => fmt(G(r).kills, 0)],
     ['deaths', 'deaths', 'Our deaths (self-kills included)', r => G(r).deaths, r => fmt(G(r).deaths, 0)],
-    ['kd', 'K/D', 'Our kills per death', kd, (r, x) => heat(kd(r), x.kd, v => fmt(v, 2))],
+    ['kd', 'K/D', 'Our kills per death; not shown when only our bots played, since each kill is then also our death', kd, (r, x) => heat(kd(r), x.kd, v => fmt(v, 2))],
     ['acc', 'accuracy', 'Our opponent hits / launches', r => G(r).accuracy, (r, x) => heat(G(r).accuracy, x.acc, pct)],
     ['lost', 'lost', 'Our launches that never ended (hover for the split)', lostShare, (r, x) => G(r).shots ? el('span', {title: `shooter died ${G(r).lost_on_death} · evicted ${G(r).evicted} · end card ${G(r).end_card} of ${G(r).shots} launches`}, heat(lostShare(r), x.lost, pct, true)) : '—'],
     ['cap', 'at cap', 'Share of bot time at the energy cap (modelled)', r => G(r).cap_share, (r, x) => heat(G(r).cap_share, x.cap, pct, true)],
@@ -266,14 +292,14 @@
     ['rev', 'rev', 'Git revision (click to filter)', r => r.revision, r => r.revision ? el('span', {className: 'linkish', title: `filter to ${short(r.revision)}${r.dirty ? ' (built with uncommitted changes)' : ''}`, onclick: e => { e.stopPropagation(); $('sessionRevision').value = short(r.revision); renderSessions(); }}, el('i', {className: 'dot', style: `background:${revColor(r.revision)}`}), short(r.revision), r.dirty ? '*' : '') : '—'],
     ['open', '', '', () => 0, r => el('span', {className: 'linkish', title: 'Open the map inspector', onclick: e => { e.stopPropagation(); I().open('map', r.id); }}, 'map ›')],
   ];
-  // A value tinted by where it sits between the shown rows' 10th and 90th percentile (green good, red bad).
+  // A value tinted by where it sits between the 10th and 90th percentile of its kind of game (green good, red bad).
   function heat(v, range, f, lowIsGood = false) {
     if (!num(v)) return '—'; const span = el('span', {className: 'heat'}, f(v));
     if (range && range[1] > range[0]) { let q = Math.max(0, Math.min(1, (v - range[0]) / (range[1] - range[0]))); if (lowIsGood) q = 1 - q; span.style.background = `rgba(${q < .5 ? '255,90,110' : '90,220,150'},${(Math.abs(q - .5) * .5).toFixed(2)})`; }
     return span;
   }
   function ranges(rows) {
-    const r = f => { const v = rows.map(f).filter(num).sort((a, b) => a - b); return v.length > 2 ? [v[Math.floor(v.length * .1)], v[Math.floor(v.length * .9)]] : null; };
+    const r = f => { const v = rows.map(f).filter(num).sort((a, b) => a - b); return v.length > 4 ? [v[Math.floor(v.length * .1)], v[Math.floor(v.length * .9)]] : null; };
     return {kpm: r(kpm), kd: r(kd), acc: r(x => G(x).accuracy), lost: r(lostShare), cap: r(x => G(x).cap_share)};
   }
   // Two-sided 95% t quantiles for 1..30 degrees of freedom; 1.96 beyond.
@@ -283,43 +309,44 @@
   function sampled(list, f = kpm) { const v = list.map(f).filter(num), n = v.length, mean = v.reduce((a, x) => a + x, 0) / n; return {n, mean, se2: n > 1 ? v.reduce((a, x) => a + (x - mean) ** 2, 0) / (n - 1) / n : null}; }
   // Welch's interval for the difference of two groups' means; null when either has fewer than 3 games.
   function difference(a, b) { if (a.n < 3 || b.n < 3) return null; const v = a.se2 + b.se2, df = v ? v * v / (a.se2 ** 2 / (a.n - 1) + b.se2 ** 2 / (b.n - 1)) : 1; return {d: a.mean - b.mean, half: t95(df) * Math.sqrt(v)}; }
-  // Games are comparable when the same number of our bots met the same number of opponents.
-  const formatOf = r => `${G(r).bots ?? '?'} bot${G(r).bots === 1 ? '' : 's'}${G(r).opponents ? ` vs ${G(r).opponents}` : ', no opponents'}`;
   function renderSessionTable(rows) {
     const by = $('groupBy').value;
-    const ctx = ranges(rows), out = [], cellsOf = r => COLS.map(c => el('td', {}, c[4] ? c[4](r, ctx) : String(c[3](r) ?? '—')));
+    // Colours compare a game with the others of its kind (at least five), never across kinds.
+    const byKind = new Map(); for (const r of scopedRows()) if (r.game) { const k = kindOf(r); if (!byKind.has(k)) byKind.set(k, []); byKind.get(k).push(r); }
+    for (const [k, list] of byKind) byKind.set(k, ranges(list));
+    const out = [], cellsOf = r => COLS.map(c => el('td', {}, c[4] ? c[4](r, byKind.get(kindOf(r)) || {}) : String(c[3](r) ?? '—')));
     const open = r => () => I().open('game', r.id);
     const title = r => `${r.name || ''}${r.host ? ` · ${r.host}` : ''}${r.ended_by ? ` · ended by ${r.ended_by}` : ''}${r.pending ? ' · statistics pending' : ''}`;
     let node;
     if (by !== 'none') {
       const byRev = by === 'revision', groups = new Map();
-      for (const r of rows) { const k = byRev ? `${r.revision}|${formatOf(r)}` : r.session?.id || `capture-${r.id}`; if (byRev && !r.game) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+      for (const r of rows) { const k = byRev ? `${r.revision}|${kindOf(r)}` : r.session?.id || `capture-${r.id}`; if (byRev && !r.game) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
       const ordered = [...groups].sort((a, b) => Math.max(...b[1].map(r => r.id)) - Math.max(...a[1].map(r => r.id)));
       ordered.forEach(([k, list], at) => {
         list.sort((a, b) => byRev ? b.id - a.id : (a.session?.map_index ?? 0) - (b.session?.map_index ?? 0));
         const isOpen = byRev ? expanded.has(k) : !collapsed.has(k);
         if (list.length > 1 || byRev) {
           // The group row: its pooled numbers in the same columns as the games.
-          const p = pooled(list), botsPerGame = Math.max(...list.map(r => G(r).bots || 0)), names = (list[0].name || '').replaceAll(',', ', ');
+          const p = pooled(list), kinds = [...new Set(list.filter(r => r.game).map(kindOf))], ctx = kinds.length === 1 && byKind.get(kinds[0]) || {}, names = (list[0].name || '').replaceAll(',', ', ');
           let rate = heat(p.botMin ? p.kills / p.botMin : null, ctx.kpm, v => fmt(v, 1)), last = el('span', {className: 'muted names', title: names}, names);
           if (byRev) {
             const mine = sampled(list), half = mine.n > 1 ? t95(mine.n - 1) * Math.sqrt(mine.se2) : null;
             rate = el('span', {title: half == null ? 'One game: no interval.' : `Mean of ${mine.n} games with its 95% interval.`}, heat(mine.mean, ctx.kpm, v => fmt(v, 1)), el('span', {className: 'muted'}, half == null ? '' : ` ±${fmt(half, 1)}`));
-            const prev = ordered.slice(at + 1).find(([, l]) => l[0].revision && formatOf(l[0]) === formatOf(list[0])), diff = prev && difference(mine, sampled(prev[1]));
+            const prev = ordered.slice(at + 1).find(([, l]) => l[0].revision && kindOf(l[0]) === kindOf(list[0])), diff = prev && difference(mine, sampled(prev[1]));
             const clear = diff && Math.abs(diff.d) > diff.half;
-            last = el('span', {className: clear ? diff.d > 0 ? 'pos' : 'neg' : 'muted', title: !prev ? 'No older revision played this format.' : !diff ? 'A comparison needs at least 3 games on both sides.' : `Kills/min per bot against ${short(prev[1][0].revision)}, the previous revision with ${formatOf(list[0])}: ${fmt(diff.d, 1)} ± ${fmt(diff.half, 1)} (95%). Maps and opponents were not paired.`},
-              prev ? el('span', {className: 'linkish', title: 'Compare where the shots of the two revisions went', onclick: e => { e.stopPropagation(); compareRevisions(list, ordered.slice(at + 1).map(o => o[1]).filter(l => l[0].revision && formatOf(l[0]) === formatOf(list[0]))); }}, 'compare › ') : null,
-              !prev ? 'first of its format' : !diff ? 'too few games' : `${diff.d > 0 ? '+' : ''}${fmt(diff.d, 1)} ${clear ? diff.d > 0 ? '▲ better' : '▼ worse' : 'unclear'}`);
+            last = el('span', {className: clear ? diff.d > 0 ? 'pos' : 'neg' : 'muted', title: !prev ? 'No older revision played this kind of game.' : !diff ? 'A comparison needs at least 3 games on both sides.' : `Kills/min per bot against ${short(prev[1][0].revision)}, the previous revision with ${kindOf(list[0])}: ${fmt(diff.d, 1)} ± ${fmt(diff.half, 1)} (95%). Maps were not paired, and rivals may differ in strength.`},
+              prev ? el('span', {className: 'linkish', title: 'Compare where the shots of the two revisions went', onclick: e => { e.stopPropagation(); compareRevisions(list, ordered.slice(at + 1).map(o => o[1]).filter(l => l[0].revision && kindOf(l[0]) === kindOf(list[0]))); }}, 'compare › ') : null,
+              !prev ? 'first of its kind' : !diff ? 'too few games' : `${diff.d > 0 ? '+' : ''}${fmt(diff.d, 1)} ${clear ? diff.d > 0 ? '▲ better' : '▼ worse' : 'unclear'}`);
           }
-          const agg = {id: '', started: el('span', {}, isOpen ? '▾ ' : '▸ ', date(list[0].started_at_unix_ms)), map: `${list.length} ${byRev ? `game${list.length === 1 ? '' : 's'}` : 'maps'}`, bots: byRev ? `${botsPerGame}${G(list[0]).opponents ? ` + ${G(list[0]).opponents}` : ''}` : el('span', {title: list[0].name || ''}, String(botsPerGame)), length: clock(p.ms),
-            kpm: rate, kills: String(p.kills), deaths: String(p.deaths), kd: heat(p.deaths ? p.kills / p.deaths : null, ctx.kd, v => fmt(v, 2)), acc: heat(p.shots ? p.hits / p.shots : null, ctx.acc, pct),
+          const agg = {id: '', started: el('span', {}, isOpen ? '▾ ' : '▸ ', date(list[0].started_at_unix_ms)), map: `${list.length} ${byRev ? `game${list.length === 1 ? '' : 's'}` : 'maps'}`, bots: el('span', {title: kinds.length > 1 ? kinds.join(' · ') : list[0].name || ''}, kinds.length > 1 ? 'several kinds' : kinds[0] || '—'), length: clock(p.ms),
+            kpm: rate, kills: String(p.kills), deaths: String(p.deaths), kd: heat(p.deaths && !p.alone ? p.kills / p.deaths : null, ctx.kd, v => fmt(v, 2)), acc: heat(p.shots ? p.hits / p.shots : null, ctx.acc, pct),
             lost: heat(p.shots ? p.lost / p.shots : null, ctx.lost, pct, true), cap: heat(p.cap, ctx.cap, pct, true), launches: String(p.allShots), planets: last, rev: COLS.find(c => c[0] === 'rev')[4](list[0]), open: ''};
           out.push({className: 'session-head', cells: COLS.map(c => el('td', {}, agg[c[0]] ?? '')), onclick: () => { const set = byRev ? expanded : collapsed; set.has(k) ? set.delete(k) : set.add(k); renderSessionTable(shownRows()); }, title: `${names} · click to ${isOpen ? 'collapse' : 'expand'}`});
           if (!isOpen) return;
         }
         for (const r of list) out.push({cells: cellsOf(r), onclick: open(r), title: title(r), className: list.length > 1 || byRev ? 'in-session' : ''});
       });
-      node = table(COLS.map(c => [byRev && c[0] === 'planets' ? 'vs previous' : c[1], byRev && c[0] === 'planets' ? 'Kills/min per bot against the previous revision in the same format; the games below show their map result' : c[2]]), out, {className: 'games'});
+      node = table(COLS.map(c => [byRev && c[0] === 'planets' ? 'vs previous' : c[1], byRev && c[0] === 'planets' ? 'Kills/min per bot against the previous revision in the same kind of game; the games below show their map result' : c[2]]), out, {className: 'games'});
     } else {
       const v = COLS[sort.col][3], sorted = [...rows].sort((a, b) => { const x = v(a), y = v(b); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x < y ? -1 : x > y ? 1 : 0) * sort.dir; });
       node = table(COLS.map(c => [c[1], c[2]]), sorted.map(r => ({cells: cellsOf(r), onclick: open(r), title: title(r)})), {className: 'games', sort, onSort: i => { sort = {col: i, dir: sort.col === i ? -sort.dir : -1}; renderSessionTable(shownRows()); }});
@@ -341,7 +368,7 @@
   async function compareRevisions(mine, older, base = older.find(l => l.length >= 3) || older[0]) {
     const box = $('revCompare'), token = ++compareToken, rev = l => short(l[0].revision), newest = l => [...l].sort((a, b) => b.id - a.id).slice(0, COMPARE_GAMES), sides = [newest(mine), newest(base)], total = sides[0].length + sides[1].length;
     const pick = el('select', {title: 'Older revision to compare with', onchange: e => compareRevisions(mine, older, older[e.target.selectedIndex])}, ...older.map(l => el('option', {}, `${rev(l)} · ${l.length} game${l.length === 1 ? '' : 's'}`))); pick.selectedIndex = older.indexOf(base);
-    const head = el('h3', {}, `Where the shots went: ${rev(mine)} against `, pick, el('span', {className: 'note'}, `${formatOf(mine[0])}`), el('button', {onclick: () => { compareToken++; box.hidden = true; }}, 'Close')), status = el('div', {className: 'note'}, `Reading ${total} games…`);
+    const head = el('h3', {}, `Where the shots went: ${rev(mine)} against `, pick, el('span', {className: 'note'}, `${kindOf(mine[0])}`), el('button', {onclick: () => { compareToken++; box.hidden = true; }}, 'Close')), status = el('div', {className: 'note'}, `Reading ${total} games…`);
     box.hidden = false; fill(box, head, status); box.scrollIntoView({block: 'nearest'});
     // Three games at a time: each is a second or two of server work.
     const queue = sides.flat(), results = new Map(), failed = []; let done = 0;
@@ -356,11 +383,11 @@
     const keys = window.shots.OUTCOMES.filter(o => [...a, ...b].some(g => value(o.key)(g) > 0));
     const f1 = v => fmt(v, 1), dot = o => el('span', {title: o.help}, el('i', {className: 'dot', style: `background:${o.color}`}), blind && o.key === 'miss' ? 'missed (any map or timing cause)' : o.label);
     fill(box, head, table(['', rev(mine), rev(base), 'difference', ['95%', 'Half-width of Welch\'s 95% interval; each game is one sample'], ''], [
-      line('kills / min per bot', g => kpm(g.row), f1, f1, 1), line('shots / min per bot', g => g.rate, f1, f1, 0), line('energy per shot', g => g.energy, f1, f1, 0),
-      ...keys.map(o => line(dot(o), value(o.key), share, pts, o.key === 'hit' ? 1 : ['probe', 'end_card', 'left', 'in_flight', 'other'].includes(o.key) ? 0 : -1))]),
-      el('div', {className: 'note'}, `Shares are means over ${a.length} and ${b.length} games${Math.max(mine.length, base.length) > COMPARE_GAMES ? ` (the newest ${COMPARE_GAMES} a side)` : ''}. Maps and opponents were not paired, and with this many rows about one in twenty looks clear by chance.${blind ? ' Some games had no truth map, so misses are not split by cause.' : ''}${failed.length ? ` ${failed.length} games could not be read.` : ''}`));
+      line('kills / min per bot', g => kpm(g.row), f1, f1, 1), line('deaths / min per bot', g => dpm(g.row), f1, f1, alone(mine[0]) ? 0 : -1), line('server energy / s', g => G(g.row).energy_rate, f1, f1, 0), ...([...a, ...b].some(g => G(g.row).rivals) ? [line('kills / min per rival', g => rivalKpm(g.row), f1, f1, 0)] : []), line('shots / min per bot', g => g.rate, f1, f1, 0), line('energy per shot', g => g.energy, f1, f1, 0),
+      ...keys.map(o => line(dot(o), value(o.key), share, pts, o.key === 'hit' ? 1 : [...(alone(mine[0]) ? ['died', 'target_gone'] : []), 'probe', 'end_card', 'left', 'in_flight', 'other'].includes(o.key) ? 0 : -1))]),
+      el('div', {className: 'note'}, `Shares are means over ${a.length} and ${b.length} games${Math.max(mine.length, base.length) > COMPARE_GAMES ? ` (the newest ${COMPARE_GAMES} a side)` : ''}. Maps were not paired, and rivals may differ in strength: check their kill rate. With this many rows about one in twenty looks clear by chance.${blind ? ' Some games had no truth map, so misses are not split by cause.' : ''}${failed.length ? ` ${failed.length} games could not be read.` : ''}`));
   }
-  for (const id of ['sessionKind', 'sessionRevision', 'hideShort', 'groupBy']) $(id).addEventListener('change', renderSessions);
+  for (const id of ['sessionKind', 'sessionRevision', 'sessionGame', 'hideShort', 'groupBy']) $(id).addEventListener('change', renderSessions);
   $('trendMetric').addEventListener('change', () => renderTrend(shownRows()));
 
   // ---- One game ----

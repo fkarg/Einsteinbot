@@ -984,6 +984,16 @@ pub fn game_stats_request(
     Ok(stats)
 }
 
+/// Whether a player aims: it hits with at least a tenth of its shots. Dummies firing at random stay
+/// near 1 %, aiming bots above 30 %.
+fn aims(player: &Value) -> bool {
+    let (shots, hits) = (
+        player["shots"].as_f64().unwrap_or(0.0),
+        player["hits"].as_f64().unwrap_or(0.0),
+    );
+    shots >= 5.0 && hits >= 0.1 * shots
+}
+
 /// The team summary of light stats for the sessions table: our bots' kills, deaths, shots and
 /// hits, and the best opponent's kill rate.
 pub fn summary(stats: &Value) -> Value {
@@ -1001,6 +1011,15 @@ pub fn summary(stats: &Value) -> Value {
         .iter()
         .filter(|p| p["ours"] != true && p["shots"].as_u64().unwrap_or(0) > 0)
         .collect();
+    // Who else was in the game: rivals that aim, and targets that never fire or fire at random.
+    let (rivals, others): (Vec<&Value>, Vec<&Value>) = players
+        .iter()
+        .filter(|p| p["ours"] != true)
+        .partition(|p| aims(p));
+    let targets = others
+        .iter()
+        .filter(|p| ["shots", "deaths"].iter().any(|k| p[*k].as_u64() > Some(0)))
+        .count();
     let best_opponent = opponents
         .iter()
         .filter_map(|p| p["kills_per_min"].as_f64())
@@ -1018,6 +1037,12 @@ pub fn summary(stats: &Value) -> Value {
         "duration_ms": stats["duration_ms"],
         "bots": ours.len(),
         "opponents": opponents.len(),
+        "energy_rate": (stats["energy"]["rate_source"] == "measured")
+            .then(|| stats["energy"]["rate"].clone()),
+        "aiming": ours.iter().filter(|p| aims(p)).count(),
+        "rivals": rivals.len(),
+        "targets": targets,
+        "rival_kills": sum(&rivals, "kills") + 0.0,
         "kills": kills,
         "deaths": deaths,
         "shots": sum(&ours, "shots"),
@@ -1140,6 +1165,23 @@ mod tests {
             (team["kills"].as_f64(), team["bots"].as_u64()),
             (Some(1.0), Some(1))
         );
+    }
+
+    #[test]
+    fn a_game_counts_aiming_rivals_apart_from_dummies_and_idle_players() {
+        let player = |ours: bool, shots: u64, hits: u64, deaths: u64| json!({"ours": ours, "shots": shots, "hits": hits, "deaths": deaths, "kills": hits});
+        let team = summary(&json!({"duration_ms": 60_000, "players": [
+            player(true, 80, 40, 20),
+            player(false, 30, 20, 9), // aims
+            player(false, 77, 2, 28), // a dummy
+            player(false, 0, 0, 12),  // never fires
+            player(false, 0, 0, 0),   // only watched
+        ]}));
+        assert_eq!(
+            ["bots", "aiming", "rivals", "targets"].map(|k| team[k].as_u64().unwrap()),
+            [1, 1, 1, 2]
+        );
+        assert_eq!(team["rival_kills"].as_f64(), Some(20.0));
     }
 
     #[test]
