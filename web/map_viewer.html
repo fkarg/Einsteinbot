@@ -104,6 +104,9 @@
     .srow { display:grid; grid-template-columns:48px minmax(60px,1fr) minmax(0,1.7fr) 44px; gap:8px; padding:4px 8px; cursor:pointer; border-bottom:1px solid #18222f; white-space:nowrap; } .srow > * { overflow:hidden; text-overflow:ellipsis; } .srow:hover { background:#1b2c42; } .srow.picked { background:#2a3a1f; color:#ffe27a; } .srow .end { text-align:right; color:#8799af; }
     .trends { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; } .trends th { font-weight:500; color:#8799af; text-align:right; padding:2px 4px; } .trends td { text-align:right; padding:4px; border-top:1px solid #1c2735; } .trends :is(th,td):first-child { text-align:left; white-space:nowrap; } .trends td.now { font-weight:650; font-size:13px; } .spark { width:130px; height:24px; display:block; cursor:pointer; }
     .orow { display:grid; grid-template-columns:minmax(130px,1.5fr) 1fr 38px 40px; gap:8px; align-items:center; padding:3px 4px; font-size:12px; cursor:pointer; border-radius:4px; font-variant-numeric:tabular-nums; } .orow:hover { background:#1b2c42; } .orow.picked { outline:1px solid #ffe27a; } .olabel { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .obar i { display:block; height:9px; border-radius:2px; } .orow b,.ocount { text-align:right; } .ocount { color:#8799af; }
+    .orow.sub { color:#9fb0c5; padding-top:1px; padding-bottom:1px; } .orow.sub .olabel { padding-left:20px; } .orow.sub .obar i { height:5px; opacity:.6; } .orow.sub b { font-weight:400; }
+    .moments { font-size:13px; } .moment { display:grid; grid-template-columns:48px 1fr; gap:10px; padding:6px 8px; border-bottom:1px solid #18222f; cursor:pointer; } .moment:hover { background:#1b2c42; } .moment.picked { background:#2a3a1f; } .moment .when { color:#ffe27a; font-variant-numeric:tabular-nums; } .moment small { display:block; color:#9fb0c5; font-size:12px; }
+    .now-doing { font-size:12px; display:grid; grid-template-columns:auto 1fr auto; gap:3px 10px; margin:8px 0; } .now-doing span:last-child, .now-doing .since { color:#8799af; text-align:right; }
     .headline { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; } .headline b { font-size:16px; } .headline label { margin-left:auto; font-size:12px; }
     details.more > summary { cursor:pointer; color:#d9e5f4; font-weight:600; padding:8px 2px; } details.more[open] > div { display:flex; flex-direction:column; gap:14px; }
     .seekrow { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; } .seekrow button { padding:3px 8px; } .seekrow .clock { font:600 14px ui-monospace,monospace; color:#ffe27a; min-width:120px; }
@@ -147,6 +150,7 @@
       <canvas id="trend" class="chart" height="220"></canvas>
       <div id="trendLegend" class="stack-legend"></div>
     </div>
+    <div class="panel" id="revCompare" hidden></div>
     <div class="panel" style="overflow:auto">
       <table id="sessionTable" class="table"></table>
     </div>
@@ -158,6 +162,10 @@
     <div class="gamegrid">
       <div class="gamemain">
         <div class="panel"><h3>Where our shots went <span class="note">Each shot counts once, so a column adds up to 100%. Click a row or a cell to watch those shots.</span></h3><div id="causeBars" style="overflow-x:auto"></div></div>
+        <div class="grid2">
+          <div class="panel"><h3>Between shots <span class="note">What each bot was doing, as a share of the game.</span></h3><div id="phaseBars"></div></div>
+          <div class="panel"><h3>Did the shots arrive in time? <span class="note">Our aimed shots by planned flight time.</span></h3><div id="yieldTable" style="overflow-x:auto"></div></div>
+        </div>
         <div class="panel"><h3>Every shot <span class="note">One lane per player; each launch is a bar from launch to end, coloured by what became of it (hover the legend). Green ticks above a lane: its kills; red below: its deaths. Click a bar for the shot; hover anywhere to move the time cursor.</span><span class="note" id="laneZoom"></span></h3>
           <canvas id="laneChart" class="lanes"></canvas>
           <div id="laneLegend" class="stack-legend"></div>
@@ -176,7 +184,7 @@
           <div class="panel"><h3>Energy management</h3><div id="energyTable" style="overflow-x:auto"></div></div>
         </div>
       </div>
-      <aside class="gameside"><div class="panel" id="cursorPanel"></div></aside>
+      <aside class="gameside"><div class="panel" id="cursorPanel"></div><div class="panel" style="margin-top:14px"><h3>Worth watching</h3><div id="gameMoments"></div></div></aside>
     </div>
     <div class="panel"><h3>Scoreboard <span class="note">Kills are respawns right after a shot ended at the victim (the protocol sends no score). Accuracy = opponent hits / launches. Highlighted rows are our bots. Click a column to sort.</span></h3><div style="overflow:auto"><table id="scoreboard" class="table"></table></div></div>
     <div class="panel"><h3>Shot log <select id="logWho"></select><select id="logFate"><option value="all">all fates</option><option value="hits">hits</option><option value="misses">misses that ended</option><option value="lost">lost (no end)</option><option value="6">lost: shooter died</option><option value="5">evicted</option><option value="7">end card</option></select><span class="note">Click a row to show it in the lanes above.</span></h3><div id="shotLog" class="scrollbox"></div></div>
@@ -245,9 +253,11 @@
       <div class="sidetabs" role="tablist">
         <button type="button" role="tab" data-tab="game" title="The game at the seeker's moment, compared with the game so far and the whole game">This moment</button>
         <button type="button" role="tab" data-tab="shot" title="One shot from decision to end, and the list of shots">Shots</button>
+        <button type="button" role="tab" data-tab="watch" title="About ten moments of this game worth a look">Worth watching</button>
         <button type="button" role="tab" data-tab="map" title="What the bot believed about the map, and whatever you click on it">Map belief</button>
       </div>
       <div data-pane="game"><div id="seekPanel"></div></div>
+      <div data-pane="watch" hidden><div id="watchList"></div></div>
       <div data-pane="shot" hidden>
         <div id="shotCard"></div>
         <div id="decisionPanel" hidden>

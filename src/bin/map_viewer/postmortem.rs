@@ -36,7 +36,7 @@ pub struct Aftermath {
     pub begin: Option<i64>,
     pub fin: Option<(i64, Vec<Point>)>,
     /// Our own position was reported again before the shot began (launch moved) or while it flew
-    /// (we were killed and respawned: the server removes a dead player's shots).
+    /// (we were killed and respawned; the debris of a second death takes the shot's slot).
     pub own_moved_before_begin: bool,
     pub own_moved_after_begin: bool,
     /// Players reported at a new position between the decision and our shot's end (respawned).
@@ -221,6 +221,22 @@ fn wait_reason(data: &Value) -> (String, &'static str) {
     (reason.to_owned(), "inferred")
 }
 
+/// The kills the bot forecast at the decision (`opponent_forecast`) of itself and of its target,
+/// as `[victim, shooter, begun (Unix ms), probability]`; null when the capture has no forecast.
+fn threats(data: &Value, own: u32, victim: Option<u32>) -> Value {
+    let Some(kills) = data["decision"]["opponent_forecast"]["kills"].as_array() else {
+        return Value::Null;
+    };
+    kills
+        .iter()
+        .filter(|kill| {
+            let id = kill["victim"].as_u64();
+            id == Some(u64::from(own)) || (id.is_some() && id == victim.map(u64::from))
+        })
+        .map(|k| json!([k["victim"], k["shooter"], k["begun_ms"], k["probability"]]))
+        .collect()
+}
+
 fn points_json(points: &[Point]) -> Vec<[f32; 2]> {
     points.iter().map(|p| [p.x, p.y]).collect()
 }
@@ -252,6 +268,8 @@ fn analyse(
             "class": Class::Wait.name(),
             "wait_reason": reason,
             "wait_reason_source": source,
+            "player": data["bot_state"]["own_id"],
+            "decided_ms": data["bot_state"]["clock_ms"],
             "alternatives": alternatives,
         }));
     }
@@ -353,6 +371,10 @@ fn analyse(
         "paths_fitted": fitted,
         "flight_ticks": choice["flight_ticks"],
         "victim_doom": choice["victim_doom"],
+        "player": own,
+        "decided_ms": state["clock_ms"],
+        "own_doom": data["decision"]["own_doom"],
+        "threats": threats(data, own, victim),
         "alternatives": alternatives,
     });
     let needs_prediction = detail || matches!(class, Class::MapError | Class::EarlyBlind);
@@ -624,6 +646,20 @@ mod tests {
         assert_eq!(map_error_kind(25.0), "missing_planet");
         assert_eq!(map_error_kind(4.0), "planet_off");
         assert_eq!(map_error_kind(0.5), "small_errors_amplified");
+    }
+
+    #[test]
+    fn threats_are_the_forecast_kills_of_ourselves_and_the_target() {
+        let kill = |victim: u32| json!({"victim": victim, "shooter": 7, "begun_ms": 1000, "probability": 0.5, "angle_degrees": 1.0});
+        let data =
+            json!({"decision": {"opponent_forecast": {"kills": [kill(1), kill(2), kill(3)]}}});
+        assert_eq!(
+            threats(&data, 1, Some(2)),
+            json!([[1, 7, 1000, 0.5], [2, 7, 1000, 0.5]])
+        );
+        assert_eq!(threats(&data, 1, None), json!([[1, 7, 1000, 0.5]]));
+        // An older capture without a forecast: unavailable, not "no threat".
+        assert_eq!(threats(&json!({"decision": {}}), 1, Some(2)), Value::Null);
     }
 
     #[test]

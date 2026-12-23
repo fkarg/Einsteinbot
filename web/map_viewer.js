@@ -15,7 +15,7 @@
   const FOG_FULL=.5,FOG_RGB=[214,222,236],FOOT_RGB=[255,138,61],FOOT_FULL=.15,INFO_COLORS={found:'#2fbf8f',ruled_out:'#4f8fe8'};
   let fogCache=null,pathInfo=null,pathInfoLoading=null,fogTimeline=new Map(),fogEpochs=[];
   // Decision post-mortems (P26): one cause per decision for the timeline glyphs, plus a detailed card for the selected one.
-  let postmortems=new Map(),pmByFin=new Map(),pmByBegin=new Map(),pmDetail=null,pmDetailLoading=null;
+  let pmLoaded=false,postmortems=new Map(),pmByFin=new Map(),pmByBegin=new Map(),pmDetail=null,pmDetailLoading=null;
   const CAUSES={
     hit:{label:'hit (intended target)',color:'#4f9bff',shape:'dot'},hit_other:{label:'hit another player',color:'#4f9bff',shape:'ring'},
     map_error:{label:'map error',color:'#ff7a2f',shape:'tri'},early_blind:{label:'early-map blind (< 8 paths)',color:'#c58cff',shape:'tri'},
@@ -34,10 +34,10 @@
     else if(shape==='square'){c.fillRect(x-r*.7,y-r*.7,r*1.4,r*1.4);}
     else{c.fillRect(x-.5,y+r*.2,1.5,r*.9);}}
   function glyphSvg(shape,color){const cv=document.createElement('canvas');cv.width=cv.height=22;const c=cv.getContext('2d');causeGlyph(c,shape,color,11,11,7);const img=document.createElement('img');img.src=cv.toDataURL();img.width=img.height=14;return img;}
-  async function loadPostmortems(){postmortems=new Map();pmByFin=new Map();pmByBegin=new Map();try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);if(d.begin_sequence!=null)pmByBegin.set(d.begin_sequence,d);}renderCauseLegend();linkShot();updateJumpCount();renderSeek();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
+  async function loadPostmortems(){pmLoaded=false;postmortems=new Map();pmByFin=new Map();pmByBegin=new Map();try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);if(d.begin_sequence!=null)pmByBegin.set(d.begin_sequence,d);}pmLoaded=true;renderCauseLegend();linkShot();updateJumpCount();renderSeek();renderWatch();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
   // Inferred kills of the whole game (the Game stats endpoint): [ms, killer, victim, debris, fin sequence].
   let gameKills=[],killsByFin=new Map();
-  async function loadKills(){gameKills=[];killsByFin=new Map();killsLoaded=false;gameStats=null;shotByBegin=new Map();shotByFin=new Map();shotSel=null;try{const id=captureId,data=await api(`/api/game-stats?id=${id}`);if(id!==captureId)return;gameStats=data;gameKills=data.kills||[];killsByFin=new Map(gameKills.map(k=>[k[4],k]));shotByBegin=new Map(data.shots.map(x=>[x[S.begin],x]));shotByFin=new Map(data.shots.filter(x=>x[S.fin]!=null).map(x=>[x[S.fin],x]));linkShot();}catch(e){/* the kill row stays empty */}killsLoaded=true;updateJumpCount();renderSeek();renderShotPane();if(snapshot)drawMap();}
+  async function loadKills(){gameKills=[];killsByFin=new Map();killsLoaded=false;gameStats=null;shotByBegin=new Map();shotByFin=new Map();shotSel=null;try{const id=captureId,data=await api(`/api/game-stats?id=${id}`);if(id!==captureId)return;gameStats=data;gameKills=data.kills||[];killsByFin=new Map(gameKills.map(k=>[k[4],k]));shotByBegin=new Map(data.shots.map(x=>[x[S.begin],x]));shotByFin=new Map(data.shots.filter(x=>x[S.fin]!=null).map(x=>[x[S.fin],x]));linkShot();}catch(e){/* the kill row stays empty */}killsLoaded=true;updateJumpCount();renderSeek();renderShotPane();renderWatch();if(snapshot)drawMap();}
   async function loadPmDetail(sequence){if(pmDetailLoading===sequence)return;pmDetailLoading=sequence;const id=captureId;try{const data=await api(`/api/postmortem?id=${id}&seq=${sequence}`);if(id!==captureId)return;pmDetail=data;}catch(e){pmDetail={sequence,error:e.message};}pmDetailLoading=null;render();}
   function causeText(r){
     if(!r)return 'Not analysed yet.';
@@ -443,7 +443,7 @@
       setStatus('Green: belief · orange: recorded shot on actual map · yellow: current policy on actual map');render();
     }catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
   async function audit(){const d=currentDecision();try{setStatus('Replaying observed paths…');const result=await api(`/api/physics-audit?id=${captureId}&seq=${d.sequence}`);simulations=[{data:{points:result.worst_observed_points},color:'#d7e2ff'},{data:{points:result.worst_rust_points},color:'#ff4da6'}];kv($('comparison'),[['Audited shots',String(result.audited_shots)],['Planets in map',String(result.map_planets)],['Timed samples',String(result.timed_samples)],['Coordinate RMSE',fmt(result.coordinate_rmse)],['Median / p95 / max position error',`${fmt(result.median_position_error)} / ${fmt(result.p95_position_error)} / ${fmt(result.max_position_error)}`],['Worst shot',(w=>w?`event #${w.shot_sequence} · player ${w.player_id} · v${fmt(w.velocity,0)} @ ${fmt(w.angle,1)}° · RMSE ${fmt(w.coordinate_rmse)} · max ${fmt(w.max_position_error)} · Rust: ${String(w.rust_termination?.kind||'—').replaceAll('_',' ')}`:'—')(result.worst_shot)],...(result.note?[[result.note,null]]:[])]);setStatus(`Rust path replay: coordinate RMSE ${fmt(result.coordinate_rmse)} units · worst shot overlaid`);render();}catch(e){$('comparison').textContent=e.message;setStatus(e.message);}}
-  $('capture').addEventListener('change',()=>{open(currentView==='sessions'?'game':currentView,$('capture').value);});$('bot').addEventListener('change',()=>{pointCache=null;trendCache=null;updateJumpCount();renderCauseLegend();render();writeUrl(false);renderSeek();});$('refresh').addEventListener('click',()=>{if(currentView==='sessions')window.statsPages?.renderSessions(true);else if(currentView==='game')window.statsPages?.renderGame(Number($('capture').value));else{const keep=position;pendingOpen={seq:keep==='none'?undefined:keep,jump:$('jump').value};loadDecisions($('bot').value);}});for(const id of ['beliefPlanets','actualPlanets','contacts','spawns','flyingShots'])$(id).addEventListener('change',render);$('paths').addEventListener('change',loadSnapshot);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{if(currentView==='map')drawScrub();});
+  $('capture').addEventListener('change',()=>{open(currentView==='sessions'?'game':currentView,$('capture').value);});$('bot').addEventListener('change',()=>{pointCache=null;trendCache=null;updateJumpCount();renderCauseLegend();render();writeUrl(false);renderSeek();renderWatch();});$('refresh').addEventListener('click',()=>{if(currentView==='sessions')window.statsPages?.renderSessions(true);else if(currentView==='game')window.statsPages?.renderGame(Number($('capture').value));else{const keep=position;pendingOpen={seq:keep==='none'?undefined:keep,jump:$('jump').value};loadDecisions($('bot').value);}});for(const id of ['beliefPlanets','actualPlanets','contacts','spawns','flyingShots'])$(id).addEventListener('change',render);$('paths').addEventListener('change',loadSnapshot);$('pathResiduals').addEventListener('change',loadSnapshot);$('simulate').addEventListener('click',simulate);$('compare').addEventListener('click',compare);$('audit').addEventListener('click',audit);window.addEventListener('resize',()=>{if(currentView==='map')drawScrub();});
   // The map's size follows the window, the sidebar and the timeline's height.
   new ResizeObserver(()=>{if(currentView==='map')render();}).observe(canvas);
   let viewportTimer=null;function refreshViewport(){clearTimeout(viewportTimer);viewportTimer=setTimeout(loadSnapshot,120);}
@@ -483,6 +483,7 @@
       pause();
       if(cid!==captureId||opts.bot!==undefined){pendingOpen=opts;resetView(false);await loadDecisions(opts.bot);}
       else applyOpen(opts);
+      if(opts.tab)showTab(opts.tab);
       render();drawScrub();
     }
     writeUrl(push);
@@ -652,6 +653,7 @@
   const ROWS=[
     {key:'shots',label:'shots',h:34,on:true,help:'Every deliberate launch of the bot filter\'s bots (all ours under “All bots”): a bar from launch to end coloured by its outcome (click one to open it); light grey: other players'},
     {key:'kills',label:'kills',h:18,on:true,help:'▲ a kill by the bot filter (all our bots when “All bots”), ▼ its death, grey: other kills'},
+    {key:'phases',label:'between shots',h:30,on:true,help:'What each bot of the bot filter was doing, one band per bot: '+Object.values(SH.PHASES).map(p=>p[0]).join(', ')+' (hover for the phase)'},
     {key:'accuracy',label:'accuracy',h:34,on:true,help:'Hits / shots resolved in the trailing window (chosen in the sidebar), one line per bot of the bot filter'},
     {key:'energy',label:'energy',h:34,on:true,help:'Modelled energy of the bot filter\'s bots, averaged over the trailing window'},
     {key:'causes',label:'causes',h:16,on:false,help:'Post-mortem cause of each decision (legend below; click a legend item to step through it)'},
@@ -721,14 +723,14 @@
     if(j.startsWith('class:'))return causeKey(r)===j.slice(6);
     return false;
   }
-  const outcomeOf=shot=>SH.outcome(shot,pmByBegin.get(shot[S.begin]));
+  const pmOf=shot=>pmByBegin.get(shot[S.begin]),outcomeOf=shot=>SH.outcome(shot,pmOf(shot));
   // Whether a shot belongs to the "Jump to" filter; filters that are not about shots keep all of them.
   function shotMatches(shot){
     const j=$('jump').value,key=outcomeOf(shot).key,ended=shot[S.fin]!=null;
     if(j==='hits'||j==='kills')return key==='hit';if(j==='misses')return ended&&key!=='hit';if(j==='lost')return !ended;if(j==='deaths')return key==='died';
-    if(j.startsWith('out:'))return key===j.slice(4);if(j.startsWith('class:')){const r=pmByBegin.get(shot[S.begin]);return Boolean(r)&&causeKey(r)===j.slice(6);}return true;
+    if(j.startsWith('out:')){const [want,known]=j.slice(4).split(':');return key===want&&(!known||SH.foresight(shot,pmOf(shot),gameStats)?.key===known);}if(j.startsWith('class:')){const r=pmByBegin.get(shot[S.begin]);return Boolean(r)&&causeKey(r)===j.slice(6);}return true;
   }
-  $('jumpOutcomes').append(...SH.OUTCOMES.filter(o=>o.key!=='hit'&&o.key!=='other').map(o=>new Option(o.label,`out:${o.key}`)));
+  $('jumpOutcomes').append(...SH.OUTCOMES.filter(o=>o.key!=='hit'&&o.key!=='other').flatMap(o=>[new Option(o.label,`out:${o.key}`),...(o.key==='died'||o.key==='target_gone'?Object.entries(SH.FORESIGHT).map(([k,[label]])=>new Option(`${o.label}: ${label}`,`out:${o.key}:${k}`)):[])]));
   function updateJumpCount(){
     jumpList=[];timeline.forEach((item,i)=>{if(jumpMatches(item))jumpList.push(i);});jumpSet=new Set(jumpList);
     const j=$('jump').value,needs=j==='kills'||j==='deaths'?killsLoaded:j==='all'||j==='worst'?true:postmortems.size>0&&killsLoaded;
@@ -753,6 +755,12 @@
     u.axisLabel(show(m),top+5);u.axisLabel(name,bot-6);
     for(const [id,p] of lines){c.strokeStyle=colors[Number(id)%colors.length];c.lineWidth=1.4;c.beginPath();let pen=false;for(const [t,v] of p){if(v==null){pen=false;continue;}const x=tX(gameStats.started_at_unix_ms+t,w);pen?c.lineTo(x,y(v)):c.moveTo(x,y(v));pen=true;}c.stroke();}
   }
+  let phaseCache=null,momentCache=null;
+  // Per bot of the bot filter: [{id, list: phases}].
+  function phaseRows(){
+    const ids=[...focusIds()].map(Number),key=ids.join();if(phaseCache?.key===key&&phaseCache.stats===gameStats&&phaseCache.pm===postmortems)return phaseCache.rows;
+    const all=[...postmortems.values()],rows=ids.map(id=>({id,list:SH.phases(gameStats,all,id)}));phaseCache={key,stats:gameStats,pm:postmortems,rows};return rows;
+  }
   let scrubShots=[];
   const ROW_DRAW={
     shots(c,w,[top,bot],points,u){
@@ -764,6 +772,11 @@
       c.fillStyle='#ffffff14';for(const x of other){const t=t0+x[S.launch];if(t<a||t>b)continue;c.fillRect(tX(t,w)-.5,bot-4,1,3);}
       scrubShots=[];const packed=SP().packRows(mine,6),rowH=Math.max(2,Math.floor((bot-top-7)/Math.max(1,packed.count)));
       mine.forEach((x,i)=>{const ta=t0+x[S.launch],tb=t0+(x[S.end]??x[S.launch]);if(tb<a||ta>b)return;const x0=tX(ta,w),x1=Math.max(x0+1.5,tX(tb,w)),y=top+2+packed.rows[i]*rowH;c.fillStyle=outcomeOf(x).color;c.globalAlpha=x[S.fate]<SP().ENDED?.95:.75;scrubShots.push({x0,x1,y,h:rowH,shot:x});c.fillRect(x0,y,x1-x0,Math.max(1,rowH-1));c.globalAlpha=1;});
+    },
+    phases(c,w,[top,bot],points,u){
+      u.axisLabel('doing',(top+bot)/2);if(!gameStats||!postmortems.size){c.fillStyle='#6e7d91';c.fillText(pmLoaded&&killsLoaded?'no decisions recorded':'loading…',PAD_L+4,bot-4);return;}
+      const rows=phaseRows(),h=(bot-top-2)/Math.max(1,rows.length),t0=gameStats.started_at_unix_ms;
+      rows.forEach(({list},i)=>{for(const [a,b,k] of list){const x0=tX(t0+a,w),x1=tX(t0+b,w);if(x1<PAD_L||x0>w-PAD_R)continue;c.fillStyle=SH.PHASES[k][1];c.fillRect(x0,top+1+i*h,Math.max(.6,x1-x0),Math.max(1,h-1));}});
     },
     planets(c,w,[top,bot],points,u){
       const withTruth=points.filter(p=>p.d.accuracy);let max=1;for(const p of points)max=Math.max(max,p.d.map_planets||0,p.d.accuracy?.actual_planets||0);
@@ -856,6 +869,7 @@
     const pm=d&&postmortems.get(d.sequence);if(pm)lines.push(`cause: ${causeText(pm)}`);
     const k=killsByFin.get(item.sequence);if(k)lines.push(k[1]===k[2]?`kill: player ${pname(k[2])} killed itself`:`kill: player ${pname(k[1])} killed player ${pname(k[2])}${k[3]?' (debris)':''}`);
     if(d)lines.push(`${d.bot_name} · ${d.map_planets} planets · belief ${lagText(d)||'lag not recorded'}`);
+    if(rowOn.phases&&gameStats&&postmortems.size){const t=item.timestamp_unix_ms-gameStats.started_at_unix_ms;for(const {id,list} of phaseRows()){const p=SH.lastAt(list,t);if(p&&t<p[1])lines.push(`${short(id)}: ${SH.PHASES[p[2]][0]} (${fmt((p[1]-p[0])/1000,1)} s)`);}}
     const pr=d&&predictive.get(d.sequence);if(pr?.shots)lines.push(`next ${predictiveHorizon} shots: median path error ${fmt(pr.median_rmse,1)} (${pr.shots} observed)`);
     if(d?.accuracy)lines.push(`${d.accuracy.missing_planets} of ${d.accuracy.actual_planets} truth planets missing · median center error ${fmt(d.accuracy.median_center_error,1)}`);
     if(d&&rowOn.lag)lines.push(`fit covariance: ${d.covariance?'recorded':(COVARIANCE_REASONS[d.covariance_reason]||'not recorded')} · planet search: ${searchText(d.search_state)}`);
@@ -935,13 +949,28 @@
     const table=el('table',{className:'trends'},el('tr',{},...['','over the game','now','so far','game'].map(h=>el('th',{},h))),...tr.rows.map(([label,m,show,good,color,whole])=>{
       const now=m.points[at]?.[1]??null,r=now!=null&&whole?now/whole:1,cls=good&&Math.abs(r-1)>.15?((r>1)===(good>0)?'pos':'neg'):'';
       return el('tr',{},el('td',{},label),el('td',{},SH.spark(m.points,t,tr.dur,color,{seek,max:label==='Accuracy'?1:undefined})),el('td',{className:`now ${cls}`},now==null?'—':show(now)),el('td',{},show(m.until(t))),el('td',{},show(whole)));}));
-    const groups=SH.breakdown(tr.shots.filter(x=>x[S.end]!=null&&x[S.end]<=t),x=>pmByBegin.get(x[S.begin])),j=$('jump').value;
+    const groups=SH.breakdown(tr.shots.filter(x=>x[S.end]!=null&&x[S.end]<=t),pmOf,gameStats),j=$('jump').value;
     box.replaceChildren(el('div',{className:'headline'},el('b',{},SP().clockT(t)),el('span',{className:'note'},`${who}${gameStats.end_card_ms!=null&&t>=gameStats.end_card_ms?' · end card':''}`),el('label',{},win)),table,
+      postmortems.size&&phaseRows().some(({list})=>t<list.at(-1)?.[1])?el('div',{className:'now-doing'},...phaseRows().flatMap(({id,list})=>{const p=SH.lastAt(list,t),on=p&&t<p[1];return [el('span',{},el('i',{className:'dot',style:`background:${colors[id%colors.length]}`}),short(id)),el('span',{title:on?SH.PHASES[p[2]][2]:''},on?SH.PHASES[p[2]][0]:'—'),el('span',{className:'since'},on?`${fmt((t-p[0])/1000,1)} of ${fmt((p[1]-p[0])/1000,1)} s`:'')];})):null,
       el('h2',{},'Where the shots went so far'),postmortems.size?SH.outcomeTable(groups,key=>{setJump(`out:${key}`);const first=jumpList.find(i=>itemT(i)-tl0<=t);goto(first??jumpList[0],true);},j.startsWith('out:')?j.slice(4):null):el('div',{className:'note'},'Working out why each shot missed…'),
       el('h2',{},'Every player'),SP().liveTable(gameStats,t,{win:liveWin,bare:true}));
   }
   // ---- The Shots pane: the selected shot's story and the filtered list ----
-  function showTab(tab){for(const b of document.querySelectorAll('.sidetabs button'))b.setAttribute('aria-selected',String(b.dataset.tab===tab));for(const p of document.querySelectorAll('[data-pane]'))p.hidden=p.dataset.pane!==tab;if(tab==='game')renderSeek();if(tab==='shot')markShot();}
+  function showTab(tab){for(const b of document.querySelectorAll('.sidetabs button'))b.setAttribute('aria-selected',String(b.dataset.tab===tab));for(const p of document.querySelectorAll('[data-pane]'))p.hidden=p.dataset.pane!==tab;if(tab==='game')renderSeek();if(tab==='shot')markShot();if(tab==='watch')renderWatch();}
+  // ---- Worth watching: the game's moments, stepped like shots ----
+  let watched=null;
+  function gameMoments(){
+    const ids=[...focusIds()].map(Number),key=ids.join();if(momentCache?.key===key&&momentCache.stats===gameStats&&momentCache.pm===postmortems)return momentCache.list;
+    momentCache={key,stats:gameStats,pm:postmortems,list:SH.moments(gameStats,ids,pmOf,short)};watched=null;return momentCache.list;
+  }
+  // Shows a moment's start; its shot, if it is about one, becomes the selected shot without leaving the list.
+  function watch(m){pause();watched=m;if(m.shot)shotSel=m.shot;goto(indexAtTime(gameStats.started_at_unix_ms+m.t));renderShotPane();renderWatch();}
+  function renderWatch(){
+    const box=$('watchList'),el=SH.el;if(box.parentElement.hidden)return;
+    if(!gameStats||!pmLoaded){box.replaceChildren(el('div',{className:'note'},'Working through the game…'));return;}
+    const list=gameMoments(),at=list.indexOf(watched),step=dir=>{const m=list[at<0?(dir>0?0:list.length-1):at+dir];if(m)watch(m);};
+    box.replaceChildren(el('div',{className:'shotnav'},el('button',{onclick:()=>watched&&play([gameStats.started_at_unix_ms+watched.t-300,gameStats.started_at_unix_ms+watched.to+500]),disabled:!watched,title:'Loop this moment; Space stops'},'↻ Replay moment'),el('span',{className:'grow'}),el('button',{onclick:()=>step(-1)},'‹ Previous'),el('button',{onclick:()=>step(1)},'Next ›')),SH.momentList(list,SP().clockT,watch,watched));
+  }
   for(const b of document.querySelectorAll('.sidetabs button'))b.addEventListener('click',()=>showTab(b.dataset.tab));
   const short=id=>botNames.get(String(id))||`player ${id}`;
   function shotTip(shot){const o=outcomeOf(shot),pm=pmByBegin.get(shot[S.begin]);return [`${short(shot[S.player])}${pm?.victim!=null?` → ${short(pm.victim)}`:''} · ${SP().clockT(shot[S.launch])}`,o.label,'Click to open this shot'];}

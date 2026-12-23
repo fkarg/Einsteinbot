@@ -280,7 +280,7 @@
   const T95 = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13, 2.12, 2.11, 2.10, 2.09, 2.09, 2.08, 2.07, 2.07, 2.06, 2.06, 2.06, 2.05, 2.05, 2.05, 2.04];
   const t95 = df => T95[Math.max(1, Math.floor(df)) - 1] || 1.96;
   // Mean kills/min per bot over games (a game is one sample: its shots are not independent) with its squared standard error.
-  function sampled(list) { const v = list.map(kpm).filter(num), n = v.length, mean = v.reduce((a, x) => a + x, 0) / n; return {n, mean, se2: n > 1 ? v.reduce((a, x) => a + (x - mean) ** 2, 0) / (n - 1) / n : null}; }
+  function sampled(list, f = kpm) { const v = list.map(f).filter(num), n = v.length, mean = v.reduce((a, x) => a + x, 0) / n; return {n, mean, se2: n > 1 ? v.reduce((a, x) => a + (x - mean) ** 2, 0) / (n - 1) / n : null}; }
   // Welch's interval for the difference of two groups' means; null when either has fewer than 3 games.
   function difference(a, b) { if (a.n < 3 || b.n < 3) return null; const v = a.se2 + b.se2, df = v ? v * v / (a.se2 ** 2 / (a.n - 1) + b.se2 ** 2 / (b.n - 1)) : 1; return {d: a.mean - b.mean, half: t95(df) * Math.sqrt(v)}; }
   // Games are comparable when the same number of our bots met the same number of opponents.
@@ -305,9 +305,10 @@
           if (byRev) {
             const mine = sampled(list), half = mine.n > 1 ? t95(mine.n - 1) * Math.sqrt(mine.se2) : null;
             rate = el('span', {title: half == null ? 'One game: no interval.' : `Mean of ${mine.n} games with its 95% interval.`}, heat(mine.mean, ctx.kpm, v => fmt(v, 1)), el('span', {className: 'muted'}, half == null ? '' : ` ±${fmt(half, 1)}`));
-            const prev = ordered.slice(at + 1).find(([, l]) => formatOf(l[0]) === formatOf(list[0])), diff = prev && difference(mine, sampled(prev[1]));
+            const prev = ordered.slice(at + 1).find(([, l]) => l[0].revision && formatOf(l[0]) === formatOf(list[0])), diff = prev && difference(mine, sampled(prev[1]));
             const clear = diff && Math.abs(diff.d) > diff.half;
             last = el('span', {className: clear ? diff.d > 0 ? 'pos' : 'neg' : 'muted', title: !prev ? 'No older revision played this format.' : !diff ? 'A comparison needs at least 3 games on both sides.' : `Kills/min per bot against ${short(prev[1][0].revision)}, the previous revision with ${formatOf(list[0])}: ${fmt(diff.d, 1)} ± ${fmt(diff.half, 1)} (95%). Maps and opponents were not paired.`},
+              prev ? el('span', {className: 'linkish', title: 'Compare where the shots of the two revisions went', onclick: e => { e.stopPropagation(); compareRevisions(list, ordered.slice(at + 1).map(o => o[1]).filter(l => l[0].revision && formatOf(l[0]) === formatOf(list[0]))); }}, 'compare › ') : null,
               !prev ? 'first of its format' : !diff ? 'too few games' : `${diff.d > 0 ? '+' : ''}${fmt(diff.d, 1)} ${clear ? diff.d > 0 ? '▲ better' : '▼ worse' : 'unclear'}`);
           }
           const agg = {id: '', started: el('span', {}, isOpen ? '▾ ' : '▸ ', date(list[0].started_at_unix_ms)), map: `${list.length} ${byRev ? `game${list.length === 1 ? '' : 's'}` : 'maps'}`, bots: byRev ? `${botsPerGame}${G(list[0]).opponents ? ` + ${G(list[0]).opponents}` : ''}` : el('span', {title: list[0].name || ''}, String(botsPerGame)), length: clock(p.ms),
@@ -325,6 +326,40 @@
     }
     node.id = 'sessionTable'; $('sessionTable').replaceWith(node);
   }
+  // ---- Two revisions side by side: why did the kill rate change? ----
+  const COMPARE_GAMES = 20, summaries = new Map();
+  // One game's shares of outcomes and its rates; it reads the whole game, so results are kept.
+  function summarize(r) {
+    if (!summaries.has(r.id)) summaries.set(r.id, Promise.all([api(`/api/game-stats?id=${r.id}`), api(`/api/postmortem?id=${r.id}`)]).then(([stats, pm]) => {
+      const by = new Map(pm.decisions.filter(d => d.begin_sequence != null).map(d => [d.begin_sequence, d])), us = new Set(stats.players.filter(p => p.ours).map(p => p.id)), list = stats.shots.filter(x => us.has(x[S.player]));
+      const share = {}; for (const x of list) { const k = window.shots.outcome(x, by.get(x[S.begin])).key; share[k] = (share[k] || 0) + 1 / list.length; }
+      return {row: r, truth: stats.truth, share, shots: list.length, rate: minutes(r) && us.size ? list.length / minutes(r) / us.size : null, energy: list.length ? list.reduce((a, x) => a + x[S.v], 0) / list.length : null};
+    }).catch(e => { summaries.delete(r.id); throw e; }));
+    return summaries.get(r.id);
+  }
+  let compareToken = 0;
+  async function compareRevisions(mine, older, base = older.find(l => l.length >= 3) || older[0]) {
+    const box = $('revCompare'), token = ++compareToken, rev = l => short(l[0].revision), newest = l => [...l].sort((a, b) => b.id - a.id).slice(0, COMPARE_GAMES), sides = [newest(mine), newest(base)], total = sides[0].length + sides[1].length;
+    const pick = el('select', {title: 'Older revision to compare with', onchange: e => compareRevisions(mine, older, older[e.target.selectedIndex])}, ...older.map(l => el('option', {}, `${rev(l)} · ${l.length} game${l.length === 1 ? '' : 's'}`))); pick.selectedIndex = older.indexOf(base);
+    const head = el('h3', {}, `Where the shots went: ${rev(mine)} against `, pick, el('span', {className: 'note'}, `${formatOf(mine[0])}`), el('button', {onclick: () => { compareToken++; box.hidden = true; }}, 'Close')), status = el('div', {className: 'note'}, `Reading ${total} games…`);
+    box.hidden = false; fill(box, head, status); box.scrollIntoView({block: 'nearest'});
+    // Three games at a time: each is a second or two of server work.
+    const queue = sides.flat(), results = new Map(), failed = []; let done = 0;
+    await Promise.all([0, 1, 2].map(async () => { while (queue.length && token === compareToken) { const r = queue.shift(); try { results.set(r.id, await summarize(r)); } catch { failed.push(r.id); } if (token === compareToken) status.textContent = `Reading ${total} games… ${++done} done`; } }));
+    if (token !== compareToken) return;
+    const [a, b] = sides.map(l => l.map(r => results.get(r.id)).filter(g => g?.shots)); if (!a.length || !b.length) { status.textContent = 'No games with shots to compare.'; return; }
+    // Without a truth map a miss has no cause, so with any blind game all misses of the map or the timing count as one.
+    const blind = [...a, ...b].some(g => !g.truth), merged = new Set(['map_missing', 'map_off', 'map_small', 'early', 'timing', 'miss']);
+    const keyOf = k => blind && merged.has(k) ? 'miss' : k, value = key => g => Object.entries(g.share).reduce((t, [k, v]) => t + (keyOf(k) === key ? v : 0), 0);
+    const signed = (v, f) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${f(Math.abs(v))}`, pts = v => `${fmt(100 * v, 1)} pts`, share = v => `${fmt(100 * v, 1)}%`;
+    const line = (label, f, show, gap, good) => { const x = sampled(a, f), y = sampled(b, f), d = difference(x, y), clear = d && Math.abs(d.d) > d.half; return {title: label.title || '', cells: [label, num(x.mean) ? show(x.mean) : '—', num(y.mean) ? show(y.mean) : '—', signed(x.mean - y.mean, gap), d ? `±${gap(d.half)}` : '—', el('span', {className: clear ? good ? (d.d > 0) === (good > 0) ? 'pos' : 'neg' : '' : 'muted'}, !d ? 'too few games' : clear ? good ? (d.d > 0) === (good > 0) ? '▲ better' : '▼ worse' : 'changed' : 'unclear')]}; };
+    const keys = window.shots.OUTCOMES.filter(o => [...a, ...b].some(g => value(o.key)(g) > 0));
+    const f1 = v => fmt(v, 1), dot = o => el('span', {title: o.help}, el('i', {className: 'dot', style: `background:${o.color}`}), blind && o.key === 'miss' ? 'missed (any map or timing cause)' : o.label);
+    fill(box, head, table(['', rev(mine), rev(base), 'difference', ['95%', 'Half-width of Welch\'s 95% interval; each game is one sample'], ''], [
+      line('kills / min per bot', g => kpm(g.row), f1, f1, 1), line('shots / min per bot', g => g.rate, f1, f1, 0), line('energy per shot', g => g.energy, f1, f1, 0),
+      ...keys.map(o => line(dot(o), value(o.key), share, pts, o.key === 'hit' ? 1 : ['probe', 'end_card', 'left', 'in_flight', 'other'].includes(o.key) ? 0 : -1))]),
+      el('div', {className: 'note'}, `Shares are means over ${a.length} and ${b.length} games${Math.max(mine.length, base.length) > COMPARE_GAMES ? ` (the newest ${COMPARE_GAMES} a side)` : ''}. Maps and opponents were not paired, and with this many rows about one in twenty looks clear by chance.${blind ? ' Some games had no truth map, so misses are not split by cause.' : ''}${failed.length ? ` ${failed.length} games could not be read.` : ''}`));
+  }
   for (const id of ['sessionKind', 'sessionRevision', 'hideShort', 'groupBy']) $(id).addEventListener('change', renderSessions);
   $('trendMetric').addEventListener('change', () => renderTrend(shownRows()));
 
@@ -337,13 +372,13 @@
   async function renderGame(id) {
     const token = ++gameToken; game = null; cursor = {t: null, pinned: false};
     $('gameHeader').replaceChildren(el('span', {className: 'note'}, `Loading game #${id}…`));
-    for (const n of ['gameCards', 'cursorPanel', 'causeBars', 'decisionBars', 'outcomeBars', 'accuracyPanels', 'killMatrix', 'energyTable', 'shotLog']) $(n).replaceChildren();
+    for (const n of ['gameCards', 'cursorPanel', 'causeBars', 'phaseBars', 'yieldTable', 'gameMoments', 'decisionBars', 'outcomeBars', 'accuracyPanels', 'killMatrix', 'energyTable', 'shotLog']) $(n).replaceChildren();
     let stats; try { stats = await api(`/api/game-stats?id=${id}`); } catch (e) { $('gameHeader').replaceChildren(el('span', {className: 'note'}, e.message)); return; }
     if (token !== gameToken) return;
     game = {id, stats, decisions: null, pm: null, pmByBegin: new Map()};
     cursor = {t: stats.duration_ms, pinned: false};
     const decisions = api(`/api/decisions?id=${id}`).then(d => { if (token === gameToken) { game.decisions = d.decisions; renderLearning(); renderCards(); renderCursor(); } }).catch(() => {});
-    api(`/api/postmortem?id=${id}`).then(d => { if (token !== gameToken) return; game.pm = d.decisions; game.pmByBegin = new Map(d.decisions.filter(r => r.begin_sequence != null).map(r => [r.begin_sequence, r])); decisions.then(() => { renderCauses(); renderShotLog(); renderLanes(); }); }).catch(() => { if (token === gameToken) $('causeBars').replaceChildren(el('div', {className: 'note'}, 'Post-mortems unavailable.')); });
+    api(`/api/postmortem?id=${id}`).then(d => { if (token !== gameToken) return; game.pm = d.decisions; game.pmByBegin = new Map(d.decisions.filter(r => r.begin_sequence != null).map(r => [r.begin_sequence, r])); decisions.then(() => { renderCauses(); renderPhases(); renderYields(); renderMoments(); renderShotLog(); renderLanes(); }); }).catch(() => { if (token === gameToken) $('causeBars').replaceChildren(el('div', {className: 'note'}, 'Post-mortems unavailable.')); });
     if (!overview.length) await loadSessions().catch(() => {});
     if (token !== gameToken) return;
     renderHeader(); renderCards(); renderCursor(); renderScoreboard(); laneView = null; renderLanes(); renderKills(); renderAccuracyTime(); renderEnergy(); renderShotsTime(); renderLearning(); renderDecisionMix(); renderOutcomes(); renderAccuracy(); renderMatrix(); renderShotLog();
@@ -548,12 +583,33 @@
   function renderCauses() {
     const box = $('causeBars'); if (!game?.pm) return;
     const us = ours(), S2 = window.shots, pmOf = x => game.pmByBegin.get(x[S.begin]), mine = game.stats.shots.filter(x => us.some(p => p.id === x[S.player]));
-    const groups = S2.breakdown(mine, pmOf), total = mine.length, spent = mine.reduce((a, x) => a + x[S.v], 0);
+    const groups = S2.breakdown(mine, pmOf, game.stats), total = mine.length, spent = mine.reduce((a, x) => a + x[S.v], 0);
     const watch = (key, list, bot) => () => { const first = list[0], pm = first && pmOf(first); if (first) I().open('map', game.id, {jump: `out:${key}`, bot: bot?.name || 'all', seq: String(pm ? pm.sequence : `event:${first[S.begin]}`)}); };
-    const rows = groups.map(g => ({title: `${g.help} Click to watch.`, onclick: watch(g.key, g.shots), cells: [
-      el('span', {}, el('i', {className: 'dot', style: `background:${g.color}`}), g.label), el('td', {className: 'bar'}, el('div', {className: 'hbar'}, el('i', {style: `width:${100 * g.shots.length / total}%;background:${g.color}`}))), pct(g.shots.length / total), String(g.shots.length), pct(g.energy / spent),
+    const rows = groups.flatMap(g => [g, ...g.split.map(x => ({...x, sub: true}))]).map(g => ({title: `${g.help}${g.own ? ` ${g.own} of these kills were by our own bots.` : ''} Click to watch.`, onclick: watch(g.key, g.shots), cells: [
+      g.sub ? el('span', {className: 'muted', style: 'padding-left:20px'}, g.label) : el('span', {}, el('i', {className: 'dot', style: `background:${g.color}`}), g.label), el('td', {className: 'bar'}, el('div', {className: 'hbar'}, el('i', {style: `width:${100 * g.shots.length / total}%;background:${g.color}`}))), pct(g.shots.length / total), String(g.shots.length), pct(g.energy / spent),
       ...us.map(p => { const list = g.shots.filter(x => x[S.player] === p.id), all = mine.filter(x => x[S.player] === p.id).length; return el('td', {className: 'linkish', title: `${list.length} of ${all} shots of ${p.name || p.id}`, onclick: e => { e.stopPropagation(); watch(g.key, list, p)(); }}, list.length ? pct(list.length / all) : '·'); })]}));
     fill(box, total ? table(['outcome', '', 'share', 'shots', ['energy', 'Share of the energy our bots spent on shots'], ...us.map(p => p.name || `player ${p.id}`)], rows, {className: 'fates'}) : el('div', {className: 'note'}, 'Our bots fired no shots.'));
+  }
+  // Time per phase between shots, one bar per bot.
+  function renderPhases() {
+    const P = window.shots.PHASES, used = new Set(), rows = ours().map(p => {
+      const sum = {}; let total = 0; for (const [a, b, k] of window.shots.phases(game.stats, game.pm, p.id)) { sum[k] = (sum[k] || 0) + b - a; total += b - a; used.add(k); }
+      if (!total) return null; const list = game.stats.shots.filter(x => x[S.player] === p.id).length;
+      return el('div', {style: 'margin:6px 0'}, el('div', {className: 'note', style: 'margin:0 0 2px'}, `${name(p.id)} · a shot every ${fmt(total / 1000 / Math.max(1, list), 1)} s`),
+        hbar(Object.keys(P).map(k => [k, Math.round((sum[k] || 0) / 100) / 10, P[k][1], `${P[k][0]}, seconds`]), total / 1000));
+    }).filter(Boolean);
+    const leg = el('div', {className: 'stack-legend'}); legend(leg, Object.keys(P).filter(k => used.has(k)).map(k => [P[k][0], P[k][1], false, P[k][2]]));
+    fill($('phaseBars'), ...(rows.length ? rows : [el('div', {className: 'note'}, 'This recording has no decision times.')]), leg);
+  }
+  function renderYields() {
+    const pmOf = x => game.pmByBegin.get(x[S.begin]), us = new Set(ours().map(p => p.id)), list = game.stats.shots.filter(x => us.has(x[S.player])), rows = window.shots.yields(list, pmOf);
+    const doomed = list.filter(x => x[S.fate] < 7 && pmOf(x)?.victim != null && pmOf(x).own_doom != null), hit = l => l.length ? pct(l.filter(x => x[S.fate] === 0).length / l.length) : '—', [risky, safe] = [true, false].map(v => doomed.filter(x => (pmOf(x).own_doom >= .25) === v));
+    fill($('yieldTable'), rows.length ? table([['planned flight', 'Flight time to the target the decision predicted'], 'shots', 'hit', ['we died', 'Lost to our deaths: the shooter died, usually twice, before the shot arrived'], ['target dead', 'The target had been killed before the shot arrived'], ['hits/100 E', 'Hits per 100 energy spent on these shots']], rows.map(r => ({cells: [r.hi === Infinity ? `over ${fmt(r.lo / 60, 1)} s` : `${fmt(r.lo / 60, 1)}–${fmt(r.hi / 60, 1)} s`, r.shots, pct(r.hit / r.shots), pct(r.died / r.shots), pct(r.target_gone / r.shots), fmt(100 * r.hit / r.energy, 1)]}))) : el('div', {className: 'note'}, 'No aimed shots on record.'),
+      risky.length ? el('div', {className: 'note'}, `Fired while the bot expected to die within 1.5 s (chance 25% or more): ${risky.length} shots, ${hit(risky)} hit. Otherwise: ${safe.length} shots, ${hit(safe)} hit.`) : null);
+  }
+  function renderMoments() {
+    const list = window.shots.moments(game.stats, ours().map(p => p.id), x => game.pmByBegin.get(x[S.begin]), id => game.stats.players.find(p => p.id === id)?.name || `player ${id}`);
+    fill($('gameMoments'), window.shots.momentList(list, clockT, m => openMapAt(m.t, {tab: 'watch'})));
   }
   function renderDecisionMix() {
     const mix = game.stats.decisions, keys = new Set(), rows = [];

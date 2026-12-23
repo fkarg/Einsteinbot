@@ -16,7 +16,7 @@
   const OUTCOMES = [
     ['hit', 'hit a player', '#ff4d6a', 'Ended at another player.'],
     ['target_gone', 'target already dead', '#2fbf8f', 'The aim was right: the shot reaches the place the target stood. Another shot had killed it by then.'],
-    ['died', 'we died, shot lost', '#9b7bff', 'The shooter was killed while the shot flew. The debris of its death took the shot\'s slot.'],
+    ['died', 'lost to our deaths', '#9b7bff', 'The shooter died while the shot flew, usually twice. Each death launches 10 debris shots into the shooter\'s 16 slots, so a new shot normally outlives the first death and is overwritten by the second.'],
     ['map_missing', 'map: planet missing', '#ff7a2f', 'Prediction and truth part near a planet the bot had not found yet.'],
     ['map_off', 'map: planet misplaced', '#ffb07a', 'Prediction and truth part near a planet the bot had placed 2 to 10 units off.'],
     ['map_small', 'map: small errors grew', '#c9663a', 'The planet nearest the point where the paths part was placed right, so small errors probably grew over the flight.'],
@@ -41,10 +41,36 @@
     if (!pm) return OUT.other;
     return OUT[(pm.class === 'map_error' ? BY_KIND[pm.cause?.kind] || 'miss' : BY_CLASS[pm.class]) || 'other'];
   }
-  // Launches grouped by outcome, commonest first after the hits: [{...outcome, shots, energy}].
-  function breakdown(list, pmOf) {
+  // ---- Could the bot have known? For shots lost to a death: the kill that cost the shot, and what the bot's forecast of
+  // the shots in flight said about it when it decided. Null when the kill or the forecast is not on record. ----
+  const FORESIGHT = {
+    late: ['fatal shot came later', 'The shot that did it was launched after the bot had decided, so no forecast could include it.'],
+    missed: ['fatal shot not foreseen', 'The shot that did it was already flying when the bot decided, but the bot did not predict that it would hit.'],
+    seen: ['foreseen', 'The bot had predicted this kill when it decided, and fired anyway.'],
+  };
+  function fatalKill(shot, key, pm, stats) {
+    if (key === 'died') return stats.kills.findLast(k => k[2] === shot[S.player] && k[0] > shot[S.launch] && k[0] <= shot[S.end] + 30);
+    if (key === 'target_gone' && pm?.decided_ms != null) return stats.kills.find(k => k[2] === pm.victim && k[0] >= pm.decided_ms - stats.started_at_unix_ms && k[0] <= shot[S.end]);
+  }
+  function foresight(shot, pm, stats) {
+    const kill = fatalKill(shot, outcome(shot, pm).key, pm, stats); if (!kill || kill[5] == null || pm?.decided_ms == null) return null;
+    const begun = stats.started_at_unix_ms + kill[5]; let key = 'late', chance = null;
+    if (begun <= pm.decided_ms) {
+      if (!pm.threats) return null;
+      const threat = pm.threats.find(t => t[0] === kill[2] && t[1] === kill[1] && Math.abs(t[2] - begun) <= 2); key = threat ? 'seen' : 'missed'; chance = threat?.[3];
+    }
+    return {key, label: FORESIGHT[key][0], help: FORESIGHT[key][1], kill, chance, own: kill[1] !== kill[2] && Object.values(stats.bots || {}).includes(kill[1])};
+  }
+  // Launches grouped by outcome, commonest first after the hits: [{...outcome, shots, energy, split}]; `split` divides the
+  // shots lost to a death by `foresight`, keyed `outcome:foresight`.
+  function breakdown(list, pmOf, stats) {
     const groups = new Map();
-    for (const s of list) { const o = outcome(s, pmOf(s)), g = groups.get(o.key) || {...o, shots: [], energy: 0}; g.shots.push(s); g.energy += s[S.v]; groups.set(o.key, g); }
+    for (const s of list) {
+      const o = outcome(s, pmOf(s)), g = groups.get(o.key) || {...o, shots: [], energy: 0, split: []}; g.shots.push(s); g.energy += s[S.v]; groups.set(o.key, g);
+      const f = foresight(s, pmOf(s), stats); if (!f) continue;
+      let part = g.split.find(x => x.key === `${o.key}:${f.key}`); if (!part) g.split.push(part = {key: `${o.key}:${f.key}`, label: f.label, help: f.help, color: o.color, shots: [], energy: 0, own: 0}); part.shots.push(s); part.energy += s[S.v]; part.own += f.own;
+    }
+    for (const g of groups.values()) g.split.sort((a, b) => b.shots.length - a.shots.length);
     return [...groups.values()].sort((a, b) => (b.key === 'hit') - (a.key === 'hit') || b.shots.length - a.shots.length);
   }
 
@@ -84,23 +110,27 @@
     if (decision && pm) {
       const c = decision.choice || {}, alts = Array.isArray(pm.alternatives) ? pm.alternatives : [], rank = alts.findIndex(a => a.velocity === c.velocity && a.angle_degrees === c.angle_degrees);
       const plan = target != null ? `aimed at ${name(target)}${num(pm.flight_ticks) ? `, expecting a hit after ${fix(pm.flight_ticks / 60)} s` : ''}` : `fired without a predicted hit (${String(pm.reason || 'no reason recorded').toLowerCase()})`;
-      step(decision.timestamp_unix_ms - t0, `Decided: ${plan}${rank >= 0 && alts.length > 1 ? `. Choice ${rank + 1} of the ${alts.length} best` : ''}`);
+      step(decision.timestamp_unix_ms - t0, `Decided: ${plan}${rank >= 0 && alts.length > 1 ? `. Choice ${rank + 1} of the ${alts.length} best` : ''}${pm.own_doom >= .25 ? `. It gave itself a ${pct(pm.own_doom)} chance of dying within 1.5 s, so it stopped saving energy` : ''}`);
     }
     step(launch, `Launched at speed ${fix(shot[S.v], 0)}, ${fix(shot[S.angle], 0)}°${num(shot[S.energy]) ? `. Energy ${fix(shot[S.energy], 0)} → ${fix(Math.max(0, shot[S.energy] - shot[S.v]), 0)}` : ''}`);
     if (pm?.part_index != null && end != null && shot[S.samples] > 1 && pm.part_index < shot[S.samples]) step(launch + (end - launch) * pm.part_index / (shot[S.samples] - 1), 'Left the path the bot had predicted', 'bad');
     if (near) step(launch + near.f * (end - launch), near.distance <= 5 ? `Passed through the place ${name(target)} had stood` : `Closest to where ${name(target)} stood: ${fix(near.distance, near.distance < 20 ? 1 : 0)} units (a hit needs about 4)`);
     let gone = false; // only the target's first death matters to this shot
+    const fate = foresight(shot, pm, stats), fatal = fatalKill(shot, o.key, pm, stats);
     for (const k of stats.kills) {
       if (k[0] < launch || k[0] > (end ?? launch) || k[4] === shot[S.fin]) continue;
       const by = k[1] === k[2] ? 'itself' : `${name(k[1])}${k[3] ? ' (debris)' : ''}`;
       if (k[2] === target) { if (!gone) step(k[0], `${name(target)} was killed by ${by} and respawned elsewhere`, 'bad'); gone = true; }
-      else if (k[2] === shot[S.player]) step(k[0], `${who} was killed by ${by}`, 'bad');
+      else if (k[2] === shot[S.player] && k !== fatal) step(k[0], `${who} was killed by ${by}; this shot kept its slot`);
     }
+    if (o.key === 'died' && fatal) step(fatal[0], `${who} was killed by ${fatal[1] === fatal[2] ? 'itself' : name(fatal[1])}${fatal[3] ? ' (debris)' : ''}, and the debris took this shot's slot`, 'bad');
+    if (fate && fate.kill[5] >= launch) step(fate.kill[5], `The fatal shot was launched by ${name(fate.kill[1])}`);
     if (end != null) step(end, ended ? ({0: `Hit ${victim != null ? name(victim) : 'a player'}`, 1: 'Hit the shooter', 2: 'Ended on a planet or inside the field', 3: 'Left the field', 4: 'Stopped at the 2000-tick limit'})[shot[S.fate]] : `Gone: ${o.label}. The server never reports such a path`, o.key === 'hit' ? 'good' : '');
     steps.sort((a, b) => a.t - b.t);
     return el('div', {className: 'story'},
       el('div', {className: 'storyhead'}, el('i', {className: 'dot', style: `background:${o.color}`}), el('b', {}, headline)),
       o.key === 'hit' ? null : el('p', {}, el('b', {}, `${o.label[0].toUpperCase()}${o.label.slice(1)}. `), o.help),
+      fate ? el('p', {}, el('b', {}, `${fate.label[0].toUpperCase()}${fate.label.slice(1)}. `), fate.help, fate.chance != null ? ` It put the chance at ${pct(fate.chance)}.` : '', fate.own ? ` The killer, ${name(fate.kill[1])}, is one of our bots.` : '') : null,
       el('ol', {}, ...steps.map(s => el('li', {className: s.cls || '', title: 'Go to this moment', onclick: () => seek(s.t)}, el('span', {className: 'when'}, `${s.t >= launch ? '+' : '−'}${fix(Math.abs(s.t - launch) / 1000, 2)} s`), el('span', {}, s.text)))));
   }
 
@@ -136,8 +166,61 @@
   function outcomeTable(groups, onPick, picked) {
     const total = groups.reduce((n, g) => n + g.shots.length, 0), most = Math.max(1, ...groups.map(g => g.shots.length));
     if (!total) return el('div', {className: 'note'}, 'No shots yet.');
-    return el('div', {className: 'outcomes'}, ...groups.map(g => el('div', {className: `orow${picked === g.key ? ' picked' : ''}`, title: `${g.help}\n${g.shots.length} of ${total} shots, ${fix(g.energy, 0)} energy. Click to step through them.`, onclick: () => onPick(g.key, g)},
-      el('span', {className: 'olabel'}, el('i', {className: 'dot', style: `background:${g.color}`}), g.label), el('span', {className: 'obar'}, el('i', {style: `width:${100 * g.shots.length / most}%;background:${g.color}`})), el('b', {}, pct(g.shots.length / total)), el('span', {className: 'ocount'}, String(g.shots.length)))));
+const row = (g, cls) => el('div', {className: `orow${cls}${picked === g.key ? ' picked' : ''}`, title: `${g.help}\n${g.shots.length} of ${total} shots, ${fix(g.energy, 0)} energy${g.own ? `; ${g.own} by our own bots` : ''}. Click to step through them.`, onclick: () => onPick(g.key, g)},
+      el('span', {className: 'olabel'}, cls ? null : el('i', {className: 'dot', style: `background:${g.color}`}), g.label), el('span', {className: 'obar'}, el('i', {style: `width:${100 * g.shots.length / most}%;background:${g.color}`})), el('b', {}, pct(g.shots.length / total)), el('span', {className: 'ocount'}, String(g.shots.length)));
+    return el('div', {className: 'outcomes'}, ...groups.flatMap(g => [row(g, ''), ...g.split.map(x => row(x, ' sub'))]));
   }
-  window.shots = {S, OUT, OUTCOMES, outcome, breakdown, loadReplay, positionAt, lastAt, closest, story, rollingAccuracy, rollingRate, rollingEnergy, spark, outcomeTable, el, fix, pct};
+
+  // ---- What a bot did between shots: [from, to, phase] over the game, from its recorded decisions ----
+  const PHASES = {
+    low_energy: ['saving energy', '#3d6fa8', 'Too little energy: for any shot, or for one without a predicted hit.'],
+    all_hits_doomed: ['every target already dying', '#c9973a', 'Every hit it could make was on a player that a shot in flight would probably kill first.'],
+    own_hit_pending: ['own shots will do it', '#7a5fb0', 'One of its own shots in flight was already predicted to hit each remaining target.'],
+    firing: ['choosing and launching', '#7de3a1', 'From the state of the game a decision was based on to its launch: the search, then the wait for its energy and launch step.'],
+    between: ['between decisions', '#55657a', 'From a launch to the state of the game the next decision was based on.'],
+    dropped: ['chosen shot not fired', '#ff7a2f', 'A shot was chosen, but no matching launch followed before the next decision.'],
+    other: ['other wait', '#8799af', 'Any other recorded reason, for example no known target.'],
+  };
+  function phases(stats, rows, player) {
+    const t0 = stats.started_at_unix_ms, stop = stats.end_card_ms ?? stats.duration_ms, launch = new Map(stats.shots.map(x => [x[S.begin], x[S.launch]])), out = [];
+    const mine = rows.filter(r => r.player === player && r.decided_ms != null), add = (a, b, k) => { a = Math.max(0, a); b = Math.min(b, stop); if (b > a) { const last = out.at(-1); if (last && last[2] === k && last[1] === a) last[1] = b; else out.push([a, b, k]); } };
+    mine.forEach((r, i) => {
+      const from = r.decided_ms - t0, to = i + 1 < mine.length ? mine[i + 1].decided_ms - t0 : stop;
+      if (r.class === 'wait') return add(from, to, PHASES[r.wait_reason] ? r.wait_reason : r.wait_reason === 'no_hit_low_energy' ? 'low_energy' : 'other');
+      const at = launch.get(r.begin_sequence); if (at == null || at > to) return add(from, to, 'dropped');
+      add(from, at, 'firing'); add(Math.max(from, at), to, 'between');
+    });
+    return out;
+  }
+
+  // ---- About ten moments worth watching: [{t, to, title, detail, shot, player}] in game order ----
+  function moments(stats, ids, pmOf, name) {
+    const stop = stats.end_card_ms ?? stats.duration_ms, out = [], used = new Set(), secs = ms => `${fix(ms / 1000, 0)} s`;
+    const times = n => `${n} time${n === 1 ? '' : 's'}`, lives = [...ids].sort((a, b) => a - b).map(id => ({id, kills: stats.kills.filter(k => k[1] === id && k[2] !== id && k[0] <= stop).map(k => k[0]), deaths: stats.kills.filter(k => k[2] === id && k[0] <= stop).map(k => k[0]), shots: stats.shots.filter(x => x[S.player] === id && x[S.launch] < stop)})).filter(p => p.shots.length);
+    // The best candidate of each bot, then the best `n` of those: one bad bot does not fill the list.
+    const best = (find, score, n) => lives.map(find).filter(Boolean).sort((a, b) => score(b) - score(a)).slice(0, n), widest = list => list.reduce((a, b) => !a || b.to - b.t > a.to - a.t ? b : a, null);
+    const gaps = marks => marks.slice(1).map((to, i) => ({t: marks[i], to}));
+    for (const g of best(p => { const w = widest(gaps([0, ...p.kills, stop])); return w && w.to - w.t >= 8000 && {...w, p}; }, g => g.to - g.t, 2)) {
+      const fired = g.p.shots.filter(x => x[S.launch] >= g.t && x[S.launch] < g.to), top = breakdown(fired, pmOf, stats).filter(x => x.key !== 'hit')[0];
+      out.push({...g, title: `${name(g.p.id)}: ${secs(g.to - g.t)} without a kill`, detail: `${fired.length} shot${fired.length === 1 ? '' : 's'}${top ? `, mostly “${top.label}”` : ''}; died ${times(g.p.deaths.filter(d => d > g.t && d <= g.to).length)}`});
+    }
+    const run = (marks, breaks) => { let top = null, now = []; for (const [t, isBreak] of [...marks.map(t => [t, 0]), ...breaks.map(t => [t, 1])].sort((a, b) => a[0] - b[0])) { if (isBreak) now = []; else { now.push(t); if (!top || now.length > top.n) top = {t: now[0], to: t, n: now.length}; } } return top; };
+    for (const g of best(p => { const w = run(p.deaths, p.kills); return w?.n >= 3 && {...w, p}; }, g => g.n, 2)) out.push({...g, title: `${name(g.p.id)}: died ${g.n} times without a kill`, detail: `within ${secs(g.to - g.t)}`});
+    for (const g of best(p => { const w = run(p.kills, p.deaths); return w?.n >= 3 && {...w, p}; }, g => g.n, 1)) out.push({...g, title: `${name(g.p.id)}: ${g.n} kills in one life`, detail: `within ${secs(g.to - g.t)}`});
+    for (const g of best(p => { const w = widest(gaps([...p.shots.map(x => x[S.launch]), stop])); return w && w.to - w.t >= 5000 && {...w, p}; }, g => g.to - g.t, 1)) out.push({...g, title: `${name(g.p.id)}: ${secs(g.to - g.t)} without firing`, detail: 'the longest pause of the game'});
+    const missed = lives.flatMap(p => p.shots).filter(x => x[S.fate] !== 0 && x[S.fate] < 7).sort((a, b) => b[S.v] - a[S.v]);
+    const shot = (list, title) => { for (const x of list) { used.add(x); const pm = pmOf(x); out.push({t: x[S.launch], to: x[S.end], shot: x, title: `${name(x[S.player])}: ${title}`, detail: `${fix(x[S.v], 0)} energy${pm?.victim != null ? ` at ${name(pm.victim)}` : ''}: ${outcome(x, pm).label}`}); } };
+    shot(missed.filter(x => foresight(x, pmOf(x), stats)?.key === 'missed').slice(0, 1), 'a death it did not foresee');
+    shot(missed.filter(x => !used.has(x)).slice(0, 3), 'an expensive miss');
+    return out.sort((a, b) => a.t - b.t);
+  }
+  const momentList = (list, clock, onPick, picked) => list.length ? el('div', {className: 'moments'}, ...list.map(m => el('div', {className: `moment${m === picked ? ' picked' : ''}`, title: 'Go to this moment', onclick: () => onPick(m)}, el('span', {className: 'when'}, clock(m.t)), el('span', {}, el('b', {}, m.title), el('small', {}, m.detail))))) : el('div', {className: 'note'}, 'Nothing stands out in this game.');
+
+  // ---- What shots brought by how long they were planned to fly (aimed shots that could finish): one row per band ----
+  function yields(list, pmOf) {
+    const rows = [[0, 50], [50, 75], [75, 100], [100, 150], [150, Infinity]].map(([lo, hi]) => ({lo, hi, shots: 0, energy: 0, hit: 0, died: 0, target_gone: 0}));
+    for (const s of list) { const pm = pmOf(s); if (pm?.victim == null || !num(pm.flight_ticks) || s[S.fate] >= 7) continue; const r = rows.find(r => pm.flight_ticks < r.hi), k = outcome(s, pm).key; r.shots++; r.energy += s[S.v]; if (k in r) r[k]++; }
+    return rows.filter(r => r.shots);
+  }
+  window.shots = {FORESIGHT, foresight, PHASES, phases, moments, momentList, yields, S, OUT, OUTCOMES, outcome, breakdown, loadReplay, positionAt, lastAt, closest, story, rollingAccuracy, rollingRate, rollingEnergy, spark, outcomeTable, el, fix, pct};
 })();

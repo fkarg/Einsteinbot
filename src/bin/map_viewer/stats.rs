@@ -33,7 +33,8 @@ fn is_debris(angle: f64, velocity: f64) -> bool {
 /// ring that every launch, debris included, advances (`currentShot`), so a launch silently ends
 /// the shooter's 16th-latest shot (`Evicted`). A killed player's 10 debris particles are
 /// launched into the victim's own ring, so dying takes the next 10 slots and ends the oldest of
-/// its shots still in flight (`LostOnDeath`). The end card stops the simulation (`simulate()` runs only while playing) and
+/// its shots still in flight (`LostOnDeath`): the newest shot outlives one death unless six more
+/// launches follow it, and never a second. The end card stops the simulation (`simulate()` runs only while playing) and
 /// the next map clears every slot, so shots in flight at the end card, and launches made on it,
 /// never end (`EndCard`). A leaving player's shots stop (`Left`); a capture that stopped while
 /// shots flew leaves them `InFlight`.
@@ -585,6 +586,7 @@ pub fn compute(
                     });
                 }
                 let (fin_sequence, debris) = (shot.fin_seq, shot.debris);
+                let launched = shot.begin_ms.map(|ms| ms - start_ms);
                 let victim = players.entry(id).or_default();
                 victim.deaths += 1;
                 victim.streak = 0;
@@ -616,7 +618,8 @@ pub fn compute(
                     shooter,
                     id,
                     u8::from(debris),
-                    fin_sequence
+                    fin_sequence,
+                    launched
                 ]));
             }
             "player_leave" => {
