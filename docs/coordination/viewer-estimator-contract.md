@@ -43,7 +43,7 @@ Terms (from the user's decomposition; they stay separate diagnostics first, and 
 
 | Field | Where | Granularity | Notes |
 | --- | --- | --- | --- |
-| `map_source = "sparse"` | `target_decision` in single-client games and devtool play-sparse | per decision | The sparse fit uses the first `map_belief.paths_fitted` distinct completed paths. Its planets have no residual correction or fog. Version and update report are null. Queue counts and watermarks describe the ordinary estimator running alongside it. |
+| `map_source = "sparse"` | `target_decision` of any aiming client and devtool play-sparse | per decision | The sparse fit uses the first `map_belief.paths_fitted` distinct completed paths. Its planets have no residual correction or fog. Version and update report are null. Queue counts and watermarks describe the ordinary estimator running alongside it. |
 | `bot_state.players.best` | `target_decision` in devtool play-best | per decision | Present only after learning a round length on the paced 60 Hz harness. `start_ms` is the map boundary in Unix milliseconds. `next_tick` is the first 64-tick refresh still to apply since the last observed death. `holders` are the player IDs retaining the bonus until that refresh. Missing in older captures, first rounds and ordinary clients. |
 | 2026-11-28 | estimator | Fixes F8: the covariance of a polished map is the Laplace posterior under the evidence's Gaussian prior, so it exists whenever the map has planets; one weak planet or a planet at a bound no longer removes it for all. `map_belief` gains `planet_identifiability` (one of `identified`, `prior_dominated`, `at_bound` per planet, in `planets` order; `[]` when `covariance` is null). New captures no longer carry `covariance_unavailable_reason: under_identified` (only `not_computed`, `no_planets`, and the new `factorization_failed`: the refit ran but its evidence or posterior could not be factored); old ones still do. Prior-dominated planets have wide, honest sds; `at_bound` sds are approximate. Consumers that showed under-identified maps as unavailable should now show the sds and may mark the planets by their identifiability. | No (additive key; one reason value no longer emitted) |
 | `planets[]` (`x,y,radius,mass`) | `map_belief` | per planet | collision disks |
@@ -143,6 +143,7 @@ For the wave candidate pilot, `route_search.cached_candidates` reports per-aim c
 
 | Date | Session | Change | Breaking? |
 | --- | --- | --- | --- |
+| 2026-12-23 | estimator | Games with several clients can now record the existing `sparse` map source, one fit per client. Earlier captures keep their recorded sources. | No |
 | 2026-12-17 | estimator | Default single-client games can now record the existing `sparse` map source. Earlier captures keep their recorded sources. | No |
 | 2026-12-17 | estimator | Devtool play-sparse records `sparse` as a decision map source. Other clients and older captures retain their existing sources. | No |
 | 2026-12-09 | concurrent capture access | Live recording enables SQLite WAL. Read-only viewers can query the same local database during recorder commits. Existing databases switch on their next live recording, which needs a brief window without active reads. | No diagnostic format change. |

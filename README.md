@@ -54,6 +54,10 @@ In a separate four-player test on 12 maps, redrawing the map early gained
 a median **4.5 kills in the first 15 seconds**. The full-round advantage
 was less certain.
 
+With four clients in one process, giving each the fast opening map raised
+scoring in the first 20 seconds from **15 to 34 kills/min** per bot on six
+matched maps. The rest of the round was not measured.
+
 In a 24-pair four-player self-play test (`7866fd2` vs `aa35d26`, 2 CPUs,
 40 s, rate 4, 24 hidden planets), cumulative Wave-1 + Wave-2 optimizations
 cut focal CPU by **26.3%** (57 → 42 s/game), raised full-round scoring from

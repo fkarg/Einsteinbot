@@ -166,7 +166,7 @@ the pull along the observed path lets the bot reuse every bend without
 repeating the flight. [Original comparison](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/likelihood-value-probe.md#recommendation)
 · [Derivation](estimator-and-targeting.md#2-rows-compare-fields-not-simulated-paths)
 
-A single bot with default settings tries two approaches. The ordinary
+A bot with default settings tries two approaches. The ordinary
 estimator keeps adjusting the same map. The sparse solver starts over
 every few shots in the opening. The challenge is deciding which map to
 trust in time for the next shot.

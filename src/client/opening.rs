@@ -1,4 +1,4 @@
-//! Single-client sparse estimation. A worker consumes the newest pending prefix.
+//! Sparse estimation, one per aiming client. A worker consumes the newest pending prefix.
 //! Ordinary estimation continues independently and is always the fallback.
 use crate::{
     estimator::{ResidualGate, sparse},
@@ -42,6 +42,9 @@ pub(super) fn live_policy(workers: usize) -> SparsePolicy {
 /// Earliest path count where a quiet ordinary map (`ResidualGate::ScaleBelowThreshold`)
 /// can take over aiming and pause background sparse refits.
 const QUIET_HANDOFF_PATHS: usize = 48;
+
+/// A shared ordinary map with this many more paths than we have seen dates from before we joined.
+const LATE_JOIN_PATHS: usize = 8;
 
 fn checkpoint(n: usize) -> bool {
     matches!(n, 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96)
@@ -175,6 +178,12 @@ impl Opening {
         pending: usize,
         ordinary: Option<&MapBelief>,
     ) -> Option<&MapBelief> {
+        if ordinary
+            .and_then(|b| b.paths_fitted)
+            .is_some_and(|n| n >= self.seen.len() + LATE_JOIN_PATHS)
+        {
+            return None;
+        }
         // A low residual is evidence for this publication only. Reconsider
         // when new observations expose errors in the ordinary map.
         if self.allows_quiet_handoff()
@@ -273,6 +282,17 @@ mod tests {
         ordinary.residual_correction_unavailable_reason =
             Some(ResidualGate::MagnitudeBelowThreshold);
         assert!(worker.select(None, 0, Some(&ordinary)).is_some());
+    }
+
+    #[test]
+    fn a_late_client_aims_with_the_shared_map_that_knows_more() {
+        let mut worker = Opening::start(SparsePolicy::Until(96), false);
+        let mut ordinary = MapBelief::new(PlanetMap { planets: vec![] }, None);
+        worker.current = Some(ordinary.clone());
+        ordinary.paths_fitted = Some(LATE_JOIN_PATHS - 1);
+        assert!(worker.select(None, 0, Some(&ordinary)).is_some());
+        ordinary.paths_fitted = Some(300);
+        assert!(worker.select(None, 0, Some(&ordinary)).is_none());
     }
 
     #[test]

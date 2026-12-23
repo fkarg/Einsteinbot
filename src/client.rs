@@ -907,6 +907,10 @@ fn run_session(
                             map_feed.set_truth(planets.clone());
                         }
                     }
+                    // Every client sees every finished shot and feeds its own sparse fits.
+                    if let (Some(o), ServerEvent::ShotFin { .. }) = (&mut opening, &event) {
+                        o.observe(&event, received_at, map_feed.residual_below_threshold());
+                    }
                     if feeds_map
                         && matches!(
                             event,
@@ -915,9 +919,6 @@ fn run_session(
                                 | ServerEvent::PlayerLeave { .. }
                         )
                     {
-                        if let Some(o) = &mut opening {
-                            o.observe(&event, received_at, map_feed.residual_below_threshold());
-                        }
                         map_feed.observe(&event)?;
                     }
                     let own_energy = match &event {
