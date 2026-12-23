@@ -130,6 +130,7 @@ fn handle(mut stream: TcpStream, db_path: &PathBuf) -> Result<(), Box<dyn Error>
     let result = match path {
         "/api/captures" => list_captures(db_path),
         "/api/overview" => capture_overview(db_path),
+        "/api/pulse" => pulse(db_path, &parameters),
         "/api/degrade" => degrade::degrade(db_path, &parameters),
         "/api/replay" => replay::replay_request(db_path, &parameters),
         "/api/shot-review" => review::shot_review(db_path, &parameters),
@@ -215,6 +216,51 @@ fn required_number(parameters: &BTreeMap<&str, &str>, key: &str) -> Result<f64, 
 fn open_database(path: &PathBuf) -> Result<Connection, String> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| error.to_string())
+}
+
+/// A capture without an end that wrote an event this recently is still being recorded; the pause
+/// between two maps (the end card) stays well below it.
+const LIVE_WITHIN_MS: i64 = 15_000;
+
+fn is_live(ended: Option<i64>, last_event: Option<i64>, now: i64) -> bool {
+    ended.is_none() && last_event.is_some_and(|at| now - at < LIVE_WITHIN_MS)
+}
+
+/// `GET /api/pulse[?id=]`: how far the capture and the newest one are recorded, and whether they
+/// still grow. Cheap enough to poll.
+fn pulse(path: &PathBuf, parameters: &BTreeMap<&str, &str>) -> Result<Value, String> {
+    let connection = open_database(path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis() as i64;
+    let read = |id: Option<i64>| {
+        connection
+            .query_row(
+                "SELECT c.id, c.ended_at_unix_ms, json_extract(c.metadata_json, '$.session.id'), e.sequence, e.timestamp_unix_ms
+                 FROM captures c LEFT JOIN events e ON e.capture_id=c.id
+                   AND e.sequence=(SELECT MAX(sequence) FROM events WHERE capture_id=c.id)
+                 WHERE c.id=COALESCE(?1, (SELECT MAX(id) FROM captures))",
+                [id],
+                |row| {
+                    let last_event: Option<i64> = row.get(4)?;
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "session": row.get::<_, Option<String>>(2)?,
+                        "last_sequence": row.get::<_, Option<i64>>(3)?,
+                        "last_event_unix_ms": last_event,
+                        "live": is_live(row.get(1)?, last_event, now),
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    };
+    let capture = match parameters.contains_key("id") {
+        true => read(Some(required_id(parameters, "id")?))?,
+        false => None,
+    };
+    Ok(json!({"now_unix_ms": now, "capture": capture, "newest": read(None)?}))
 }
 
 fn list_captures(path: &PathBuf) -> Result<Value, String> {
@@ -1575,6 +1621,14 @@ fn termination_name(termination: Termination) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_is_live_while_open_and_recently_written() {
+        assert!(is_live(None, Some(100_000), 100_000 + LIVE_WITHIN_MS - 1));
+        assert!(!is_live(None, Some(100_000), 100_000 + LIVE_WITHIN_MS));
+        assert!(!is_live(Some(100_000), Some(100_000), 100_001));
+        assert!(!is_live(None, None, 100_001));
+    }
 
     #[test]
     fn actual_map_lookup_uses_the_latest_planets_message_before_decision() {

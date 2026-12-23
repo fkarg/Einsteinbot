@@ -34,10 +34,12 @@
     else if(shape==='square'){c.fillRect(x-r*.7,y-r*.7,r*1.4,r*1.4);}
     else{c.fillRect(x-.5,y+r*.2,1.5,r*.9);}}
   function glyphSvg(shape,color){const cv=document.createElement('canvas');cv.width=cv.height=22;const c=cv.getContext('2d');causeGlyph(c,shape,color,11,11,7);const img=document.createElement('img');img.src=cv.toDataURL();img.width=img.height=14;return img;}
-  async function loadPostmortems(){pmLoaded=false;postmortems=new Map();pmByFin=new Map();pmByBegin=new Map();try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);if(d.begin_sequence!=null)pmByBegin.set(d.begin_sequence,d);}pmLoaded=true;renderCauseLegend();linkShot();updateJumpCount();renderSeek();renderWatch();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
+  function setPostmortems(data){postmortems=new Map();pmByFin=new Map();pmByBegin=new Map();for(const d of data.decisions){postmortems.set(d.sequence,d);if(d.fin_sequence!=null)pmByFin.set(d.fin_sequence,d.sequence);if(d.begin_sequence!=null)pmByBegin.set(d.begin_sequence,d);}pmLoaded=true;}
+  async function loadPostmortems(){setPostmortems({decisions:[]});pmLoaded=false;try{const id=captureId,data=await api(`/api/postmortem?id=${id}`);if(id!==captureId)return;setPostmortems(data);renderCauseLegend();linkShot();updateJumpCount();renderSeek();renderWatch();if(snapshot)render();}catch(e){/* the glyph row stays empty */}}
   // Inferred kills of the whole game (the Game stats endpoint): [ms, killer, victim, debris, fin sequence].
   let gameKills=[],killsByFin=new Map();
-  async function loadKills(){gameKills=[];killsByFin=new Map();killsLoaded=false;gameStats=null;shotByBegin=new Map();shotByFin=new Map();shotSel=null;try{const id=captureId,data=await api(`/api/game-stats?id=${id}`);if(id!==captureId)return;gameStats=data;gameKills=data.kills||[];killsByFin=new Map(gameKills.map(k=>[k[4],k]));shotByBegin=new Map(data.shots.map(x=>[x[S.begin],x]));shotByFin=new Map(data.shots.filter(x=>x[S.fin]!=null).map(x=>[x[S.fin],x]));linkShot();}catch(e){/* the kill row stays empty */}killsLoaded=true;updateJumpCount();renderSeek();renderShotPane();renderWatch();if(snapshot)drawMap();}
+  function setStats(data){gameStats=data;gameKills=data.kills||[];killsByFin=new Map(gameKills.map(k=>[k[4],k]));shotByBegin=new Map(data.shots.map(x=>[x[S.begin],x]));shotByFin=new Map(data.shots.filter(x=>x[S.fin]!=null).map(x=>[x[S.fin],x]));}
+  async function loadKills(){gameKills=[];killsByFin=new Map();killsLoaded=false;gameStats=null;shotByBegin=new Map();shotByFin=new Map();shotSel=null;try{const id=captureId,data=await api(`/api/game-stats?id=${id}`);if(id!==captureId)return;setStats(data);linkShot();}catch(e){/* the kill row stays empty */}killsLoaded=true;updateJumpCount();renderSeek();renderShotPane();renderWatch();if(snapshot)drawMap();}
   async function loadPmDetail(sequence){if(pmDetailLoading===sequence)return;pmDetailLoading=sequence;const id=captureId;try{const data=await api(`/api/postmortem?id=${id}&seq=${sequence}`);if(id!==captureId)return;pmDetail=data;}catch(e){pmDetail={sequence,error:e.message};}pmDetailLoading=null;render();}
   function causeText(r){
     if(!r)return 'Not analysed yet.';
@@ -292,6 +294,7 @@
     const shot=sel?.kind==='shot'&&paths().find(p=>p.sequence===sel.sequence);
     if(shot){ctx.strokeStyle='#fff2a8';ctx.lineWidth=3*px;ctx.stroke(shot.path2d);const end=pathEnd(shot);ctx.beginPath();ctx.arc(end.x,end.y,6*px,0,Math.PI*2);ctx.lineWidth=2*px;ctx.stroke();}
     drawShot(px);
+    drawFocus(px);
     drawReview(px);
     drawPostmortem(px);
     drawDegrade(px);
@@ -301,7 +304,7 @@
     drawMap();if(!snapshot)return;
     const hasDecision=snapshot.selection_kind==='decision';for(const id of ['simulate','compare','audit'])$(id).disabled=!hasDecision;$('decisionPanel').hidden=!hasDecision;
     const path=footprintPath();if(path!=null&&pathInfo?.sequence!==path)loadPathInfo(path);
-    const detail=hasDecision?selected():shotSel&&pmByBegin.get(shotSel[S.begin])?.sequence;if(detail!=null&&pmDetail?.sequence!==detail)loadPmDetail(detail);
+    const detail=hasDecision&&!position.startsWith('event:')?selected():shotSel&&pmByBegin.get(shotSel[S.begin])?.sequence;if(detail!=null&&pmDetail?.sequence!==detail)loadPmDetail(detail);
     const decision=currentDecision(),choice=decision.choice||{};$('decisionLabel').textContent=snapshot.selection_kind==='decision'?`Decision #${decision.sequence} · ${decision.bot_name} · ${new Date(decision.timestamp_unix_ms||0).toLocaleTimeString()} · belief ${lagText(decision)||(decision.map_updating?'stale (map updating)':decision.map_updating===false?'up to date':'lag not recorded')}`:snapshot.selection_kind==='timeline_event'?`Event #${snapshot.sequence} · belief as of decision snapshot #${snapshot.diagnostic_sequence??'unavailable'}${newerPathsNote()}`:`Latest state · events through #${snapshot.sequence} · belief snapshot #${snapshot.diagnostic_sequence??'unavailable'}${newerPathsNote()}`;
     renderMetrics(decision);renderChoice(choice);renderSelection();renderDegrade();syncLayerButtons();if(hasDecision)renderPostmortem();
   }
@@ -323,8 +326,8 @@
     ctx.save();ctx.lineCap='round';
     for(;i<list.length&&list[i][1]<t+40000;i++){
       const row=list[i],n=row[4];if(n<2)continue;const shot=shotByFin.get(row[0]),end=row[1],start=shot?t0+shot[S.launch]:end-n*TICK;if(start>t||shot&&shot===shotSel)continue;
-      const mine=fb.has(String(row[2])),color=shot?colors[row[2]%colors.length]:'#8799af',fade=t>end?1-(t-end)/FADE:1,at=Math.min(n-1,(t-start)/Math.max(1,end-start)*(n-1));
-      ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=(mine&&shot?2:1.2)*px;ctx.globalAlpha=fade*(!shot?.3:mine?.95:.6);
+      const fatal=loop?.fatal===row[0],mine=loop?fatal||loop.focus.has(row[2]):fb.has(String(row[2])),color=fatal?'#ff4d6a':shot?colors[row[2]%colors.length]:'#8799af',fade=t>end?1-(t-end)/FADE:1,at=Math.min(n-1,(t-start)/Math.max(1,end-start)*(n-1));
+      ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=(fatal?3:mine&&shot?2:1.2)*px;ctx.globalAlpha=fade*(fatal?1:!shot?.3:mine?.95:loop?.22:.6);
       const p=strokePath(row,0,at);
       if(t<=end){if(shot&&!playing){ctx.setLineDash([3*px,4*px]);ctx.globalAlpha=.3;ctx.lineWidth=px;strokePath(row,at,n-1);ctx.setLineDash([]);}ctx.globalAlpha=1;ctx.beginPath();ctx.arc(p[0],p[1],(!shot?1.5:mine?3.5:2.5)*px,0,Math.PI*2);ctx.fill();}
     }
@@ -334,6 +337,14 @@
   function drawDeaths(px){
     if(!replay||!gameStats)return;const t=headTime()-gameStats.started_at_unix_ms,LAST=700;
     for(const k of gameKills){const age=t-k[0];if(age<0)break;if(age>LAST)continue;const row=replay.byFin.get(k[4]);if(!row?.[4])continue;const [x,y]=replay.at(row[3]+row[4]-1);ctx.save();ctx.globalAlpha=1-age/LAST;ctx.strokeStyle=colors[k[1]%colors.length];ctx.lineWidth=3*px;ctx.beginPath();ctx.arc(x,y,(8+age/25)*px,0,Math.PI*2);ctx.stroke();ctx.restore();}
+  }
+  // While a moment loops: a ring around the bot to watch, and a cross where the target stood when the shot was launched.
+  function drawFocus(px){
+    if(!loop||!replay||!gameStats)return;const now=playersNow();ctx.save();ctx.strokeStyle='#ffe27a';ctx.lineWidth=2*px;
+    for(const id of loop.focus){const p=now[id];if(!p)continue;ctx.beginPath();ctx.arc(p.x,p.y,(15+2.5*Math.sin(performance.now()/180))*px,0,Math.PI*2);ctx.stroke();}
+    const target=loop.shot&&pmOf(loop.shot)?.victim,at=target!=null&&SH.positionAt(replay,target,gameStats.started_at_unix_ms+loop.shot[S.launch]);
+    if(at){const r=11*px;ctx.strokeStyle='#ff9d4d';for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){ctx.beginPath();ctx.moveTo(at.x+dx*r,at.y+dy*r);ctx.lineTo(at.x+dx*r*2,at.y+dy*r*2);ctx.stroke();}ctx.fillStyle='#ff9d4d';ctx.font=`${11*px}px system-ui`;ctx.textAlign='center';ctx.fillText('target at launch',at.x,at.y+(at.y+45*px>view.y+view.height?-28:34)*px);}
+    ctx.restore();
   }
   // The selected shot while the head is not on its decision (there the shot review draws it): predicted dashed, flown bold.
   function drawShot(px){
@@ -689,6 +700,7 @@
   const headTime=()=>{if(playing)return playing.t;const h=headIndex();return h>=0?itemT(h):tl1;};
   // `follow`: the shot of the decision landed on becomes the selected one (stepping and picking, not scrubbing).
   function goto(target,follow=false){
+    endLoop();
     position=target==='none'?'none':positionFor(timeline[target]);if(follow){linkShot(true);showTab('shot');}
     drawHead();if(snapshot)drawMap();refreshViewport();writeUrl(false);renderSeek();
   }
@@ -701,7 +713,7 @@
     if(shot||force){shotSel=shot||null;if(shot)showTab('shot');}renderShotPane();
   }
   // Opens a shot at the decision that fired it (or at its launch).
-  function selectShot(shot){pause();const pm=pmByBegin.get(shot[S.begin]),i=timelineIndex.get(pm?.sequence??shot[S.begin]);shotSel=shot;if(i!==undefined)goto(i);showTab('shot');renderShotPane();}
+  function selectShot(shot){const again=loop&&playing;pause();const pm=pmByBegin.get(shot[S.begin]),i=timelineIndex.get(pm?.sequence??shot[S.begin]);shotSel=shot;if(i!==undefined)goto(i);showTab('shot');renderShotPane();if(again)replayShot();}
   function stepEvent(dir){if(!timeline.length)return;const i=headIndex()+dir;if(i>=0&&i<timeline.length)goto(i);}
   function stepTime(dms){if(!timeline.length)return;goto(indexAtTime(headTime()+dms));}
   // Shift+arrows and ⏮/⏭ step to the next timeline item matching the "Jump to" filter; from the latest state ⏭ starts at the first match.
@@ -859,6 +871,7 @@
     if(!timeline.length||!scrubBase.width)return;const c=scrubCtx,dpr=window.devicePixelRatio||1,w=scrub.width/dpr,height=scrub.height/dpr;
     c.setTransform(1,0,0,1,0,0);c.drawImage(scrubBase,0,0);c.setTransform(dpr,0,0,dpr,0,0);
     const line=(t,color,width)=>{const x=tX(t,w);if(x<PAD_L-1||x>w-PAD_R+1)return null;c.strokeStyle=color;c.lineWidth=width;c.beginPath();c.moveTo(x,0);c.lineTo(x,height-16);c.stroke();return x;};
+    if(loop){const a=Math.max(PAD_L,tX(loop.a,w)),b=Math.min(w-PAD_R,Math.max(tX(loop.b,w),tX(loop.a,w)+2));if(b>a){c.fillStyle='#ffe27a26';c.fillRect(a,0,b-a,height-16);c.fillStyle='#ffe27a';c.fillRect(a,height-18,b-a,2);}}
     const bar=shotSel&&rowOn.shots&&scrubShots.find(b=>b.shot===shotSel);if(bar&&bar.x1>PAD_L&&bar.x0<w-PAD_R){c.strokeStyle='#fff';c.lineWidth=1.5;c.strokeRect(bar.x0-2,bar.y-2,bar.x1-bar.x0+4,bar.h+3);}
     if(hoverT!=null&&!scrubDrag)line(hoverT,'#ffe27a44',1);
     const x=line(headTime(),'#ffe27a',2);if(x!=null){c.fillStyle='#ffe27a';c.beginPath();c.moveTo(x-5,0);c.lineTo(x+5,0);c.lineTo(x,7);c.fill();}
@@ -892,29 +905,61 @@
   scrub.addEventListener('dblclick',()=>{tView=null;drawScrub();});
   $('prevDecision').addEventListener('click',()=>stepDecision(-1));$('nextDecision').addEventListener('click',()=>stepDecision(1));
   $('prevEvent').addEventListener('click',()=>stepEvent(-1));$('nextEvent').addEventListener('click',()=>stepEvent(1));
-  $('latest').addEventListener('click',()=>{pause();position='none';drawScrub();loadSnapshot();writeUrl(false);renderSeek();});
+  $('latest').addEventListener('click',()=>{pause();endLoop();position='none';drawScrub();loadSnapshot();writeUrl(false);renderSeek();});
   // ---- Playback: the head advances in game time at the chosen speed; snapshots load as fast as the server answers ----
   let playing=null;
   // Selects and checkboxes give the keyboard back to the player once changed; open menus close on a click elsewhere.
   document.querySelector('main').addEventListener('change',e=>{if(e.target.matches('select,input[type=checkbox]'))e.target.blur();});
   document.addEventListener('click',e=>{for(const m of document.querySelectorAll('.menu[open]'))if(!m.contains(e.target))m.open=false;});
   function pause(){if(playing){const i=indexAtTime(playing.t);cancelAnimationFrame(playing.frame);playing=null;$('play').textContent='▶';position=positionFor(timeline[i]);refreshViewport();}}
-  // Plays from the head; with `loop` [from, to] (Unix ms) it repeats that stretch, slowed so that it lasts at least 2.5 s.
-  function play(loop=null){
-    if(playing){pause();if(!loop)return;}if(!timeline.length)return;clearTimeout(viewportTimer);
-    const from=loop?loop[0]:position==='none'||headTime()>=tl1?tl0:headTime();
-    playing={t:from,last:performance.now(),frame:0,panels:0,belief:null};$('play').textContent='⏸';
-    const tick=now=>{if(!playing)return;const pace=Number($('speed').value);playing.t+=(now-playing.last)*(loop?Math.min(pace,(loop[1]-loop[0])/2500):pace);playing.last=now;
-      if(loop&&playing.t>loop[1])playing.t=loop[0];
-      if(playing.t>=tl1){playing.t=tl1;pause();renderSeek();return;}
-      const i=indexAtTime(playing.t);position=`event:${timeline[i].sequence}`;drawMap();drawHead();
+  // A looped moment: {from, a, b, to} in Unix ms (a to b is the moment, the rest its lead-in and lead-out), what to look at,
+  // the bots to ring, the path that decided it and the captions shown as they happen.
+  let loop=null;
+  const LEAD_IN=1000,LEAD_OUT=600,HOLD=900;
+  function startLoop({a,b,...rest}){
+    const t0=gameStats.started_at_unix_ms;pause();a+=t0;b=Math.max(b+t0,a+1);
+    loop={...rest,a,b,from:Math.max(tl0,a-LEAD_IN),to:Math.min(tl1,b+LEAD_OUT)};
+    $('loopTitle').textContent=loop.title;$('loopLook').textContent=loop.look||'';$('loopBar').hidden=false;
+    const span=loop.to-loop.from;$('loopCore').style.left=`${100*(a-loop.from)/span}%`;$('loopCore').style.width=`${100*(b-a)/span}%`;
+    placeLoop();play(loop.from);
+  }
+  // The bar sits above the map, which shrinks to make room; the veil covers the map.
+  function placeLoop(){if(!loop)return;const v=$('loopVeil').style;$('loopBar').style.width=`${canvas.offsetWidth}px`;v.left=`${canvas.offsetLeft}px`;v.top=`${canvas.offsetTop}px`;v.width=`${canvas.offsetWidth}px`;v.height=`${canvas.offsetHeight}px`;}
+  window.addEventListener('resize',placeLoop);
+  function endLoop(){if(!loop)return;loop=null;$('loopBar').hidden=true;$('loopVeil').classList.remove('on');}
+  // Auto: the moment lasts about four seconds, long ones up to 15.
+  const loopSpeed=()=>Number($('loopPace').value)||Math.max(.05,Math.min(1,(loop.b-loop.a)/4000)*Math.max(1,(loop.b-loop.a)/15000));
+  function showLoop(){
+    const t=playing.t,at=loop.captions.findLast(c=>c.t<=t),text=t<loop.a?'Coming up…':at?`${fmt((at.t-loop.a)/1000,1)} s: ${at.text}`:'';
+    $('loopHead').style.left=`${100*(t-loop.from)/(loop.to-loop.from)}%`;const box=$('loopText');if(box.textContent!==text){box.textContent=text;box.className=t<loop.a?'note':at?.cls||'';}
+  }
+  // Plays from the head, or from `start`. A loop repeats: its last frame holds under a veil, then it starts over.
+  function play(start=null){
+    if(playing){pause();return;}if(!timeline.length)return;clearTimeout(viewportTimer);
+    const from=start??(loop?Math.max(loop.from,Math.min(loop.to-1,headTime())):position==='none'||headTime()>=tl1?tl0:headTime());
+    playing={t:from,last:performance.now(),frame:0,panels:0,belief:null,hold:0};$('play').textContent='⏸';
+    const tick=now=>{if(!playing)return;const dt=now-playing.last;playing.last=now;
+      if(playing.hold){if(now>=playing.hold){playing.hold=0;playing.t=loop.from;$('loopVeil').classList.remove('on');}}
+      else playing.t+=dt*(!loop?Number($('speed').value):playing.t>=loop.a&&playing.t<loop.b?loopSpeed():Math.max(1,loopSpeed()));
+      if(loop&&!playing.hold&&playing.t>=loop.to){playing.t=loop.to;playing.hold=now+HOLD;$('loopVeil').classList.add('on');}
+      if(!loop&&playing.t>=tl1){playing.t=tl1;pause();if(live)position='none';renderSeek();return;}
+      const i=indexAtTime(playing.t);position=`event:${timeline[i].sequence}`;drawMap();drawHead();if(loop)showLoop();
       if(now-playing.panels>250){playing.panels=now;renderSeekNow();
         // The belief behind the game: refreshed whenever a newer decision recorded one.
         let k=i;while(k>0&&timeline[k].kind!=='decision')k--;if(!snapshotBusy&&k!==playing.belief){playing.belief=k;loadSnapshot();}}
       playing.frame=requestAnimationFrame(tick);};
     playing.frame=requestAnimationFrame(tick);
   }
-  function replayShot(){if(!shotSel||!gameStats)return;const t0=gameStats.started_at_unix_ms;play([t0+shotSel[S.launch]-300,t0+(shotSel[S.end]??shotSel[S.launch])+500]);}
+  function shotLoop(shot,title){
+    const t0=gameStats.started_at_unix_ms,pm=pmOf(shot),told=SH.chronicle(shot,{stats:gameStats,pm,decision:null,replay,name:short}),o=told.o;
+    startLoop({a:shot[S.launch],b:shot[S.end]??shot[S.launch]+500,title:title||told.headline,look:SH.LOOK[o.key]||o.help,shot,fatal:(told.fatal||told.fate?.kill)?.[4],focus:new Set([o.key==='target_gone'&&pm?.victim!=null?pm.victim:shot[S.player]]),captions:told.steps.map(c=>({...c,t:c.t+t0}))});
+  }
+  function replayShot(){if(shotSel&&gameStats)shotLoop(shotSel);}
+  function replayMoment(){
+    const m=watched;if(!m||!gameStats)return;if(m.shot){shotLoop(m.shot,m.title);return;}
+    startLoop({a:m.t,b:m.to,title:m.title,look:m.look,focus:new Set([m.player]),captions:SH.happenings(gameStats,m.player,m.t-LEAD_IN,m.to+LEAD_OUT,pmOf,short).map(c=>({...c,t:c.t+gameStats.started_at_unix_ms}))});
+  }
+  $('loopClose').addEventListener('click',()=>{pause();endLoop();});
   $('play').addEventListener('click',()=>play());
   $('back5').addEventListener('click',()=>{pause();stepTime(-5000);});$('fwd5').addEventListener('click',()=>{pause();stepTime(5000);});
   document.addEventListener('keydown',e=>{
@@ -922,9 +967,10 @@
     if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();pause();const dir=e.key==='ArrowLeft'?-1:1;if(e.shiftKey)stepDecision(dir);else if(e.altKey)stepEvent(dir);else stepEvent(dir);}
     else if(e.key===','||e.key==='.'){e.preventDefault();pause();stepTime(e.key===','?-5000:5000);}
     else if(e.key===' '){e.preventDefault();play();}
-    else if(e.key==='r'){e.preventDefault();replayShot();}
+    else if(e.key==='r'){e.preventDefault();watched&&!$('watchList').parentElement.hidden?replayMoment():replayShot();}
+    else if(e.key==='Escape'&&loop){e.preventDefault();pause();endLoop();}
     else if(e.key==='Home'&&timeline.length){e.preventDefault();pause();goto(0);}
-    else if(e.key==='End'){e.preventDefault();pause();position='none';drawScrub();loadSnapshot();writeUrl(false);renderSeek();}
+    else if(e.key==='End'){e.preventDefault();pause();endLoop();position='none';drawScrub();loadSnapshot();writeUrl(false);renderSeek();}
   });
   // ---- The game at the head: clock, live stats (relative to the game so far), shots in flight ----
   let seekFrame=0;
@@ -950,10 +996,10 @@
       const now=m.points[at]?.[1]??null,r=now!=null&&whole?now/whole:1,cls=good&&Math.abs(r-1)>.15?((r>1)===(good>0)?'pos':'neg'):'';
       return el('tr',{},el('td',{},label),el('td',{},SH.spark(m.points,t,tr.dur,color,{seek,max:label==='Accuracy'?1:undefined})),el('td',{className:`now ${cls}`},now==null?'—':show(now)),el('td',{},show(m.until(t))),el('td',{},show(whole)));}));
     const groups=SH.breakdown(tr.shots.filter(x=>x[S.end]!=null&&x[S.end]<=t),pmOf,gameStats),j=$('jump').value;
-    box.replaceChildren(el('div',{className:'headline'},el('b',{},SP().clockT(t)),el('span',{className:'note'},`${who}${gameStats.end_card_ms!=null&&t>=gameStats.end_card_ms?' · end card':''}`),el('label',{},win)),table,
+    box.replaceChildren(...[el('div',{className:'headline'},el('b',{},SP().clockT(t)),el('span',{className:'note'},`${who}${gameStats.end_card_ms!=null&&t>=gameStats.end_card_ms?' · end card':''}`),el('label',{},win)),table,
       postmortems.size&&phaseRows().some(({list})=>t<list.at(-1)?.[1])?el('div',{className:'now-doing'},...phaseRows().flatMap(({id,list})=>{const p=SH.lastAt(list,t),on=p&&t<p[1];return [el('span',{},el('i',{className:'dot',style:`background:${colors[id%colors.length]}`}),short(id)),el('span',{title:on?SH.PHASES[p[2]][2]:''},on?SH.PHASES[p[2]][0]:'—'),el('span',{className:'since'},on?`${fmt((t-p[0])/1000,1)} of ${fmt((p[1]-p[0])/1000,1)} s`:'')];})):null,
       el('h2',{},'Where the shots went so far'),postmortems.size?SH.outcomeTable(groups,key=>{setJump(`out:${key}`);const first=jumpList.find(i=>itemT(i)-tl0<=t);goto(first??jumpList[0],true);},j.startsWith('out:')?j.slice(4):null):el('div',{className:'note'},'Working out why each shot missed…'),
-      el('h2',{},'Every player'),SP().liveTable(gameStats,t,{win:liveWin,bare:true}));
+      el('h2',{},'Every player'),SP().liveTable(gameStats,t,{win:liveWin,bare:true})].filter(Boolean));
   }
   // ---- The Shots pane: the selected shot's story and the filtered list ----
   function showTab(tab){for(const b of document.querySelectorAll('.sidetabs button'))b.setAttribute('aria-selected',String(b.dataset.tab===tab));for(const p of document.querySelectorAll('[data-pane]'))p.hidden=p.dataset.pane!==tab;if(tab==='game')renderSeek();if(tab==='shot')markShot();if(tab==='watch')renderWatch();}
@@ -964,12 +1010,12 @@
     momentCache={key,stats:gameStats,pm:postmortems,list:SH.moments(gameStats,ids,pmOf,short)};watched=null;return momentCache.list;
   }
   // Shows a moment's start; its shot, if it is about one, becomes the selected shot without leaving the list.
-  function watch(m){pause();watched=m;if(m.shot)shotSel=m.shot;goto(indexAtTime(gameStats.started_at_unix_ms+m.t));renderShotPane();renderWatch();}
+  function watch(m){const again=loop&&playing;pause();watched=m;if(m.shot)shotSel=m.shot;goto(indexAtTime(gameStats.started_at_unix_ms+m.t));renderShotPane();renderWatch();if(again)replayMoment();}
   function renderWatch(){
     const box=$('watchList'),el=SH.el;if(box.parentElement.hidden)return;
     if(!gameStats||!pmLoaded){box.replaceChildren(el('div',{className:'note'},'Working through the game…'));return;}
     const list=gameMoments(),at=list.indexOf(watched),step=dir=>{const m=list[at<0?(dir>0?0:list.length-1):at+dir];if(m)watch(m);};
-    box.replaceChildren(el('div',{className:'shotnav'},el('button',{onclick:()=>watched&&play([gameStats.started_at_unix_ms+watched.t-300,gameStats.started_at_unix_ms+watched.to+500]),disabled:!watched,title:'Loop this moment; Space stops'},'↻ Replay moment'),el('span',{className:'grow'}),el('button',{onclick:()=>step(-1)},'‹ Previous'),el('button',{onclick:()=>step(1)},'Next ›')),SH.momentList(list,SP().clockT,watch,watched));
+    box.replaceChildren(el('div',{className:'shotnav'},el('button',{onclick:replayMoment,disabled:!watched,title:'Loop this moment (R); Space pauses, Esc ends'},'↻ Replay moment'),el('span',{className:'grow'}),el('button',{onclick:()=>step(-1)},'‹ Previous'),el('button',{onclick:()=>step(1)},'Next ›')),SH.momentList(list,SP().clockT,watch,watched));
   }
   for(const b of document.querySelectorAll('.sidetabs button'))b.addEventListener('click',()=>showTab(b.dataset.tab));
   const short=id=>botNames.get(String(id))||`player ${id}`;
@@ -980,7 +1026,7 @@
     if(!shotSel)card.replaceChildren(el('div',{className:'note'},'Pick a shot below, on the timeline or on the map.'));
     else{const pm=pmByBegin.get(shotSel[S.begin]);
       card.replaceChildren(SH.story(shotSel,{stats:gameStats,pm,decision:pm&&decisionAt(pm.sequence),replay,name:short,seek:ms=>{pause();goto(indexAtTime(tl0+ms));}}),
-        el('div',{className:'shotnav'},el('button',{onclick:replayShot,title:'Loop this shot in slow motion (R); Space stops'},'↻ Replay shot'),el('span',{className:'grow'}),el('button',{onclick:()=>stepShot(-1)},'‹ Previous'),el('button',{onclick:()=>stepShot(1)},'Next ›')));}
+        el('div',{className:'shotnav'},el('button',{onclick:replayShot,title:'Loop this shot in slow motion (R); Space pauses, Esc ends'},'↻ Replay shot'),el('span',{className:'grow'}),el('button',{onclick:()=>stepShot(-1)},'‹ Previous'),el('button',{onclick:()=>stepShot(1)},'Next ›')));}
     const key=[captureId,$('bot').value,$('jump').value,postmortems.size,replay?1:0].join('|');
     if(key!==listKey){listKey=key;const own=focusIds(),t0=gameStats.started_at_unix_ms;listed=gameStats.shots.filter(x=>own.has(String(x[S.player]))&&shotMatches(x));
       box.replaceChildren(el('h2',{},`${listed.length} shots · ${$('jump').selectedOptions[0]?.text||''}`),el('div',{className:'shotlist'},...listed.map(x=>{const o=outcomeOf(x),pm=pmByBegin.get(x[S.begin]),near=o.key==='hit'?null:SH.closest(replay,x,t0,pm?.victim);
@@ -1110,6 +1156,51 @@
   handle.addEventListener('pointerdown',e=>{handle.setPointerCapture(e.pointerId);handle.dataset.drag='1';});
   handle.addEventListener('pointermove',e=>{if(handle.dataset.drag!=='1')return;setSide(window.innerWidth-e.clientX);drawScrub();});
   handle.addEventListener('pointerup',()=>{handle.dataset.drag='';localStorage.setItem('sideWidth',getComputedStyle(main).getPropertyValue('--side').replace('px',''));});
+  // ---- Games still being recorded: a cheap poll notices new events and refreshes the open view in place ----
+  let live=false,refreshing=false,refreshedAt=0,refreshCost=0,seenSequence=null,seenCapture=null,seenNewest='';
+  // Replaces the open game's data without moving the seeker, the selection or the filter. At “Latest” the map follows the game.
+  async function refreshMap(id){
+    const get=path=>api(`/api/${path}?id=${id}`),[dec,tl,pm,stats,rep]=await Promise.all([get('decisions'),get('timeline'),get('postmortem'),get('game-stats'),SH.loadReplay(id)]);
+    if(id!==captureId||currentView!=='map'||loop)return false;
+    decisions=dec.decisions;decisionIndex=new Map(decisions.map(d=>[d.sequence,d]));for(const d of decisions)if(d.own_id!=null&&d.bot_name!=='scenario')botNames.set(String(d.own_id),d.bot_name);
+    const bot=$('bot');for(const name of new Set(decisions.map(d=>d.bot_name)))if(![...bot.options].some(o=>o.value===name))bot.append(new Option(name,name));
+    timeline=tl.timeline;timelineIndex=new Map(timeline.map((item,i)=>[item.sequence,i]));pointCache=null;tl0=timeline[0]?.timestamp_unix_ms??0;tl1=Math.max(tl0+1,timeline.at(-1)?.timestamp_unix_ms??1);
+    setPostmortems(pm);setStats(stats);killsLoaded=true;replay=rep;if(shotSel)shotSel=shotByBegin.get(shotSel[S.begin])||null;
+    const scroll=document.querySelector('.shotlist')?.scrollTop;listKey=null;renderCauseLegend();updateJumpCount();if(!shotSel&&scroll){const list=document.querySelector('.shotlist');if(list)list.scrollTop=scroll;}
+    renderSeek();renderWatch();if(rowOn.info)loadFogTimeline();if(rowOn.prediction)loadPredictive();
+    if(position==='none')loadSnapshot();else if(snapshot)drawMap();
+    return true;
+  }
+  function showLive(pulse){
+    const box=$('live'),cap=pulse.capture,next=pulse.newest,el=SH.el;live=Boolean(cap?.live);
+    const newer=next?.live&&cap&&next.id>cap.id?el('button',{onclick:()=>openGame(next.id)},`Live now: #${next.id} ›`):null;
+    box.className=live?'':'stale';box.title=live?`Still being recorded. Refreshed ${refreshedAt?`${Math.round((Date.now()-refreshedAt)/1000)} s ago`:'on opening'}; a longer game refreshes less often.`:'';
+    box.replaceChildren(...[live?'● live':currentView==='sessions'&&next?.live?`● #${next.id} is being recorded`:'',newer].filter(Boolean));
+  }
+  const openGame=id=>open(currentView==='sessions'?'game':currentView,id);
+  async function pollLive(){
+    if(!document.hidden&&!refreshing)try{
+      const view=currentView,id=view==='sessions'?null:Number($('capture').value)||null,pulse=await api(`/api/pulse${id?`?id=${id}`:''}`),cap=pulse.capture,next=pulse.newest;
+      if(view===currentView&&(id===null||id===Number($('capture').value))){
+        const wasLive=live;showLive(pulse);
+        // The next map of the same session: a view that follows the game moves on with it.
+        if(wasLive&&!live&&seenCapture===id&&next?.live&&next.id>id&&next.session&&next.session===cap?.session&&(view==='map'?position==='none':window.statsPages?.following()))await openGame(next.id);
+        else{
+          if(seenCapture!==id){seenCapture=id;seenSequence=cap?.last_sequence??null;refreshedAt=0;refreshCost=0;}
+          // Refresh a growing game every 5 s, or five times as long as the last refresh took, so that watching costs little.
+          const due=Date.now()-refreshedAt>Math.max(5000,5*refreshCost),grown=cap&&cap.last_sequence!==seenSequence;
+          if(id&&grown&&(due||!live)&&!(view==='map'&&(loop||!pmLoaded||!killsLoaded))){
+            refreshing=true;const began=Date.now();
+            if(view==='map'?await refreshMap(id):await window.statsPages.refreshGame(id)){seenSequence=cap.last_sequence;refreshedAt=Date.now();refreshCost=refreshedAt-began;}
+          }
+          const newest=`${next?.id}|${next?.last_sequence}`;
+          if(view==='sessions'&&newest!==seenNewest&&due){if(seenNewest)window.statsPages.renderSessions(true);seenNewest=newest;refreshedAt=Date.now();}
+        }
+      }
+    }catch(e){/* the next poll tries again */}
+    refreshing=false;setTimeout(pollLive,2000);
+  }
+  setTimeout(pollLive,2000);
   // Opens the page the URL names (the Games list by default).
   window.inspector={open,CAUSES,MAP_ERROR_KINDS,causeText};
   showTab('game');setView('sessions');

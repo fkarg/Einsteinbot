@@ -381,8 +381,19 @@
     api(`/api/postmortem?id=${id}`).then(d => { if (token !== gameToken) return; game.pm = d.decisions; game.pmByBegin = new Map(d.decisions.filter(r => r.begin_sequence != null).map(r => [r.begin_sequence, r])); decisions.then(() => { renderCauses(); renderPhases(); renderYields(); renderMoments(); renderShotLog(); renderLanes(); }); }).catch(() => { if (token === gameToken) $('causeBars').replaceChildren(el('div', {className: 'note'}, 'Post-mortems unavailable.')); });
     if (!overview.length) await loadSessions().catch(() => {});
     if (token !== gameToken) return;
-    renderHeader(); renderCards(); renderCursor(); renderScoreboard(); laneView = null; renderLanes(); renderKills(); renderAccuracyTime(); renderEnergy(); renderShotsTime(); renderLearning(); renderDecisionMix(); renderOutcomes(); renderAccuracy(); renderMatrix(); renderShotLog();
+    laneView = null; renderAll();
     if (!game.pm) $('causeBars').replaceChildren(el('div', {className: 'note'}, 'Working out why each shot missed… (a few seconds for a long game)'));
+  }
+  function renderAll() { renderHeader(); renderCards(); renderCursor(); renderScoreboard(); renderLanes(); renderKills(); renderAccuracyTime(); renderEnergy(); renderShotsTime(); renderLearning(); renderDecisionMix(); renderOutcomes(); renderAccuracy(); renderMatrix(); renderShotLog(); }
+  // A game that is still being recorded: swaps in the newer data; a pinned cursor, the zoom and the selected shot stay.
+  async function refreshGame(id) {
+    if (!game?.pm || game.id !== id) return false; const token = gameToken;
+    const [stats, dec, pm] = await Promise.all([api(`/api/game-stats?id=${id}`), api(`/api/decisions?id=${id}`), api(`/api/postmortem?id=${id}`)]); if (token !== gameToken) return false;
+    const chosen = game.selectedShot?.[S.begin];
+    game = {id, stats, decisions: dec.decisions, pm: pm.decisions, pmByBegin: new Map(pm.decisions.filter(r => r.begin_sequence != null).map(r => [r.begin_sequence, r]))};
+    if (chosen != null) game.selectedShot = stats.shots.find(x => x[S.begin] === chosen);
+    if (!cursor.pinned) cursor = {t: stats.duration_ms, pinned: false};
+    renderAll(); renderCauses(); renderPhases(); renderYields(); renderMoments(); return true;
   }
   cursorListeners.push(() => { if (game && !$('game').hidden) renderCursorSoon(); });
   let cursorFrame = 0;
@@ -675,7 +686,8 @@
 
   window.statsPages = {
     renderSessions: force => { if (force || !overview.length) loadSessions(); else { renderSessions(); loadSessions(); } },
-    renderGame,
+    renderGame, refreshGame,
+    following: () => !cursor.pinned,
     overview: () => overview,
     liveTable, statsAt, packRows, FATES, S, ENDED, clockT,
   };

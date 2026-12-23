@@ -25,7 +25,7 @@
     .toolbar label { font-size:12px; }
     input[type=checkbox] { accent-color:#6ec8ff; }
     /* The whole map, the player and the timeline (--scrub: its height) fit one screen; the width follows the height so nothing is stretched. */
-    #map { width:min(100%,max(480px,calc((100vh - 216px - var(--scrub,145px))*1.7778))); align-self:center; aspect-ratio:1885.618/1060.66; background:#080d13; border:1px solid #263244; border-radius:5px; }
+    #map { width:min(100%,max(480px,calc((100vh - 216px - var(--loop,0px) - var(--scrub,145px))*1.7778))); align-self:center; aspect-ratio:1885.618/1060.66; background:#080d13; border:1px solid #263244; border-radius:5px; }
     .legend { display:flex; gap:14px; flex-wrap:wrap; color:#aab9cc; font-size:12px; align-items:center; }
     .scale-legend { display:grid; grid-template-columns:auto minmax(120px,1fr) auto auto; align-items:center; gap:8px; color:#aab9cc; font:11px ui-monospace,monospace; }
     .swatch { display:inline-block; width:16px; height:3px; vertical-align:middle; margin-right:5px; border-radius:2px; }
@@ -107,6 +107,11 @@
     .orow.sub { color:#9fb0c5; padding-top:1px; padding-bottom:1px; } .orow.sub .olabel { padding-left:20px; } .orow.sub .obar i { height:5px; opacity:.6; } .orow.sub b { font-weight:400; }
     .moments { font-size:13px; } .moment { display:grid; grid-template-columns:48px 1fr; gap:10px; padding:6px 8px; border-bottom:1px solid #18222f; cursor:pointer; } .moment:hover { background:#1b2c42; } .moment.picked { background:#2a3a1f; } .moment .when { color:#ffe27a; font-variant-numeric:tabular-nums; } .moment small { display:block; color:#9fb0c5; font-size:12px; }
     .now-doing { font-size:12px; display:grid; grid-template-columns:auto 1fr auto; gap:3px 10px; margin:8px 0; } .now-doing span:last-child, .now-doing .since { color:#8799af; text-align:right; }
+    .map-area { position:relative; } .map-area:has(#loopBar:not([hidden])) { --loop:76px; }
+    #loopBar { box-sizing:border-box; align-self:center; display:grid; grid-template-columns:1fr auto; gap:2px 12px; padding:7px 10px; background:#0b121b; border:1px solid #ffe27a88; border-radius:5px; font-size:13px; } #loopBar[hidden] { display:none; } #loopBar b { color:#ffe27a; } #loopText { grid-column:1; min-height:20px; } #loopText.bad { color:#ffb07a; } #loopText.good { color:#7de3a1; } #loopControls { grid-row:1 / span 2; grid-column:2; display:flex; gap:6px; align-items:center; }
+    #loopTrack { grid-column:1 / -1; position:relative; height:6px; background:#263244; border-radius:3px; overflow:hidden; } #loopCore { position:absolute; top:0; bottom:0; background:#6f6436; } #loopHead { position:absolute; top:0; bottom:0; width:3px; background:#ffe27a; }
+    #loopVeil { position:absolute; z-index:1; display:grid; place-items:center; background:#080d13; color:#ffe27a; font-size:22px; font-weight:600; opacity:0; pointer-events:none; transition:opacity .35s; } #loopVeil.on { opacity:.82; }
+    #live { font-size:12px; color:#7de3a1; } #live.stale { color:#8799af; } #live button { padding:2px 8px; margin-left:6px; }
     .headline { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; } .headline b { font-size:16px; } .headline label { margin-left:auto; font-size:12px; }
     details.more > summary { cursor:pointer; color:#d9e5f4; font-weight:600; padding:8px 2px; } details.more[open] > div { display:flex; flex-direction:column; gap:14px; }
     .seekrow { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; } .seekrow button { padding:3px 8px; } .seekrow .clock { font:600 14px ui-monospace,monospace; color:#ffe27a; min-width:120px; }
@@ -132,7 +137,7 @@
     </nav>
     <label>Game <select id="capture"></select></label>
     <label id="botLabel">Bot <select id="bot"><option value="all">All bots</option></select></label>
-    <button id="refresh" title="Reload from the database (a live recording keeps growing)">Refresh</button>
+    <button id="refresh" title="Reload from the database. Games that are still being recorded refresh by themselves.">Refresh</button><span id="live"></span>
     <span id="status"></span>
   </header>
 
@@ -219,11 +224,13 @@
         <button id="resetView" type="button" title="Scroll to zoom about the cursor, Shift+drag to pan, double-click for the full map">Full map</button>
       </div>
       <div id="tip"></div>
+      <div id="loopVeil">↻ Again from the start</div>
+      <div id="loopBar" hidden><span><b id="loopTitle"></b> <span id="loopLook" class="note"></span></span><span id="loopText"></span><span id="loopControls"><label>Speed <select id="loopPace" title="Speed of the moment itself. The second before it always runs at normal speed or faster."><option value="">auto</option><option value="1">1×</option><option value="0.5">½×</option><option value="0.25">¼×</option><option value="0.1">1/10×</option><option value="0.05">1/20×</option></select></label><button id="loopClose" title="End the replay (Esc)">✕</button></span><div id="loopTrack"><i id="loopCore"></i><i id="loopHead"></i></div></div>
       <canvas id="map" width="1200" height="675" aria-label="Gravity and trajectory map"></canvas>
       <div class="scale-legend"><span id="scaleMin">—</span><div class="scale-bar" id="scaleBar"></div><span id="scaleMax">—</span><span id="scaleUnit"></span></div>
       <div class="scale-legend path-scale" id="pathScale"><b>Path residual |r|</b><span id="pathMin">0</span><div class="scale-bar" id="pathScaleBar"></div><span id="pathMax">—</span></div>
       <div class="scrubbar">
-        <button id="play" title="Play / pause (Space)">▶</button><select id="speed" title="Playback speed (game time per real time)"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option></select>
+        <button id="play" title="Play / pause (Space)">▶</button><select id="speed" title="Playback speed (game time per real time)"><option value="0.05">1/20×</option><option value="0.1">1/10×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="10">10×</option></select>
         <button id="back5" title="Back 5 s (,)">−5s</button><button id="prevEvent" title="Previous event (←)">◀</button><button id="nextEvent" title="Next event (→)">▶</button><button id="fwd5" title="Forward 5 s (.)">+5s</button>
         <span id="seekClock" class="clock"></span>
         <button id="prevDecision" title="Previous match of “Jump to” (Shift+←)">⏮</button>
@@ -241,7 +248,7 @@
       <details class="explain"><summary>Keys and reading guide</summary>
         <ul>
           <li>Hover anything for numbers; click to pin it in the sidebar. Scroll zooms, Shift+drag pans, double-click shows the full map.</li>
-          <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; R replays the selected shot in a loop; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
+          <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; R replays the selected shot (or moment) in a loop, Esc ends the loop; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
           <li>“Timeline rows” above the map switches rows on and off. Kills: ▲ a kill by the bot filter (or by any of our bots), ▼ its death, grey dots other kills.</li>
           <li>Outcomes, matches and repairs compare against truth for diagnosis only; distance is not cause.</li>
         </ul>

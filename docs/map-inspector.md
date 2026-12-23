@@ -37,6 +37,10 @@ All time charts share one **time cursor**: hovering a chart or the lanes moves i
 
 The time charts are kills (cumulative or per minute over the trailing window), accuracy over the trailing window (or launches per minute), launches per time bin stacked by fate, our bots' energy (averaged over the trailing window, or every sample), and map learning. Below them: an energy table per player, the scoreboard and a **shot log**; shot outcomes of every player, the decision mix, accuracy by quarter, speed, flight length and distance, and the killer × victim matrix sit under *More*. *‹ previous map* / *next map ›* walk the maps of one session.
 
+## Games being recorded
+
+A game counts as live while its capture has no end and wrote an event in the last 15 seconds. The page asks for that every two seconds (`/api/pulse`, a few index lookups) and refreshes the open view in place: at most every five seconds, or five times as long as the last refresh took, so watching stays cheap next to a playing bot. The seeker, selection, filters, zoom and a pinned cursor stay where they are; at *Latest* the map follows the game. When a map ends, a view that was following it moves on to the session's next map; otherwise the header offers a button to the live game. A running replay is not interrupted. The Games list refreshes the same way.
+
 ## Time
 
 The map comes first: it is sized so that the whole map, the player and the timeline fit one screen. Layers, paths, the *Show* menu (overlays) and the *Timeline rows* menu sit above it, the player and timeline below.
@@ -48,9 +52,13 @@ Timeline rows (switchable, remembered per browser): by default **shots** (every 
 The sidebar has four tabs:
 
 - **This moment** follows the seeker and playback. For the bot filter's bots it shows kills, deaths, accuracy, shots and energy as a line over the whole game, with three values: over the trailing window (10, 30 or 60 s), so far, and for the whole game. Kill, death and accuracy values are green or red when the window is more than 15 % better or worse than the whole game. Below: what each bot is doing at that moment and for how long, where the shots went so far, and every player's table.
-- **Shots** tells one shot's story and lists all shots matching *Jump to*. The story runs from the decision (target, expected flight time, its place among the alternatives) through the launch, the point where it left the predicted path, deaths during the flight and the closest approach to where the target stood, to its end; click a line to go to that moment. *Replay shot* (R) loops it in slow motion with the predicted path dashed. The bot's alternatives follow; path comparison, decision data and experiments are collapsed.
-- **Worth watching** steps through the moments listed on the Game stats page, for the bot filter's bots; *Replay moment* loops one.
+- **Shots** tells one shot's story and lists all shots matching *Jump to*. The story runs from the decision (target, expected flight time, its place among the alternatives) through the launch, the point where it left the predicted path, deaths during the flight and the closest approach to where the target stood, to its end; click a line to go to that moment. *Replay shot* (R) loops it in slow motion with the predicted path dashed (see *Replays*). The bot's alternatives follow; path comparison, decision data and experiments are collapsed.
+- **Worth watching** steps through the moments listed on the Game stats page, for the bot filter's bots; *Replay moment* (R) loops one (see *Replays*).
 - **Map belief** holds what you click on the map and the captured belief.
+
+### Replays
+
+A replay loops one shot or moment. It starts a second early at normal speed, slows down for the moment itself and holds the last frame under a dark veil before it starts over. The bar over the map names the moment, says what to look for and shows each event as it happens; its track shows the moment (bright) between lead-in and lead-out. *Speed* goes down to 1/20×; *auto* makes the moment last about four seconds (longer ones up to 15). The bot to watch wears a pulsing yellow ring, an orange cross marks where the target stood at the launch, the shot that decided the outcome is red, and other players' shots are dimmed. The timeline shades the looped stretch. Space pauses, Esc ends the replay, and *Previous* / *Next* carry on looping with the neighbour.
 
 ### Shot outcomes
 
