@@ -79,8 +79,7 @@ assigned to ordinary estimation at startup.
   whenever that fit reports very little unexplained gravity and
   reconsiders on the next aim.
 
-Clients running together share the working map, and each draws its own
-fresh sketches. One that joins late uses the shared map.
+Clients running together share both the working map and the sketches.
 [Why the split helped](benchmarks.md#live-policy-comparisons) ·
 [Exact rules](runtime-contracts.md#where-the-state-lives)
 

@@ -43,7 +43,7 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Every aiming client runs its own sparse fits. They have no configurable planet prior.
+    /// Whether the clients aim with sparse fits early on. Those have no configurable planet prior.
     pub fn supports_sparse_opening(&self) -> bool {
         self.targeting
             && !self.dummy

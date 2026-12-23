@@ -1,5 +1,4 @@
 mod connect;
-mod opening;
 mod recording;
 mod routes;
 mod startup;
@@ -20,15 +19,15 @@ use crate::firing::{
 };
 use crate::game_stats::{self, Activity, SessionTally};
 use crate::in_flight::FlightPaths;
-use crate::live_map::{LiveMap, MapProgress, TargetBoost};
+use crate::live_map::{LiveMap, MapProgress, TargetBoost, opening};
 use crate::map::PlanetMap;
 use crate::map_change::{BoardChange, BoardModeDetector, BoundarySource, MapChangeDetector};
 use crate::protocol::{ClientCommand, EventParser, Point, RecordedEvent, ServerEvent};
 use crate::rate_limit::{CommandPlanner, HIT_RESERVE, Priority, TIGHT_LEVEL};
 use crate::strategy::{
     BotState, CandidateSearchWork, Decision, EnergyOutlook, HistoryPrefix, MapBelief,
-    PreparedRoute, ShotChoice, ShotReason, TargetingPolicy, TargetingSettings, VerificationTiming,
-    VerifiedRoutes, WaitReason, live_compute_workers,
+    PreparedRoute, ShotChoice, ShotReason, SparsePolicy, TargetingPolicy, TargetingSettings,
+    VerificationTiming, VerifiedRoutes, WaitReason, live_compute_workers,
 };
 use crate::tui;
 use std::collections::BTreeSet;
@@ -171,6 +170,15 @@ fn run_with_startup(
         },
         target_boost,
     );
+    let sparse_policy = config
+        .targeting_settings
+        .sparse_policy
+        .unwrap_or_else(|| opening::live_policy(estimator_workers));
+    let map_feed = if config.supports_sparse_opening() && sparse_policy != SparsePolicy::Ordinary {
+        map_feed.with_opening(sparse_policy, config.targeting_settings.sparse_timings)
+    } else {
+        map_feed
+    };
     let live_map = map_worker.is_some();
     if let Some(id) = lock_event_log(&event_log)?.map(|log| log.capture_id()) {
         map_feed.set_capture(id);
@@ -273,14 +281,6 @@ fn run_with_startup(
         // world events and feeds the map. They are opponents to the capture: not recorded as ours.
         let added_dummy = index >= config.clients;
         config.dummy |= added_dummy;
-        if config.supports_sparse_opening() {
-            config
-                .targeting_settings
-                .sparse_policy
-                .get_or_insert_with(|| opening::live_policy(estimator_workers));
-        } else {
-            config.targeting_settings.sparse_policy = None;
-        }
         let target_pool = target_pool.clone().filter(|_| !config.dummy);
         let routes = routes.clone().filter(|_| !config.dummy);
         let running = Arc::clone(&running);
@@ -546,12 +546,7 @@ fn run_session(
     let mut binary_started = false;
     let mut bot_state = BotState::default();
     let mut oracle_belief = None;
-    let mut opening = targeting_settings
-        .sparse_policy
-        .filter(|policy| {
-            aiming && !oracle_map_for_policy && *policy != crate::strategy::SparsePolicy::Ordinary
-        })
-        .map(|policy| opening::Opening::start(policy, targeting_settings.sparse_timings));
+    let mut sparse_version = 0;
     targeting_settings.angle_step_degrees = [8, 10, 12][bot_index % 3];
     let mut target_wake = None;
     let mut aim = if aiming {
@@ -836,9 +831,6 @@ fn run_session(
                         }
                         tally.lock().unwrap().new_map();
                         oracle_belief = None;
-                        if let Some(o) = &mut opening {
-                            o.reset();
-                        }
                         if let Some(change) = board.new_map() {
                             report_board_change(&event_log, name, now_ms, change, "new_map")?;
                         }
@@ -906,10 +898,6 @@ fn run_session(
                             // this event completed): statistics only.
                             map_feed.set_truth(planets.clone());
                         }
-                    }
-                    // Every client sees every finished shot and feeds its own sparse fits.
-                    if let (Some(o), ServerEvent::ShotFin { .. }) = (&mut opening, &event) {
-                        o.observe(&event, received_at, map_feed.residual_below_threshold());
                     }
                     if feeds_map
                         && matches!(
@@ -1202,7 +1190,8 @@ fn run_session(
                 }
             }
 
-            if opening.as_mut().is_some_and(opening::Opening::poll)
+            let latest_sparse = map_feed.sparse_version();
+            if std::mem::replace(&mut sparse_version, latest_sparse) != latest_sparse
                 && let Some(r) = &mut routes
             {
                 r.reset();
@@ -1235,14 +1224,12 @@ fn run_session(
                     map_feed.snapshot_with_progress()
                 };
                 let full_search_only = std::mem::take(&mut full_search_next);
-                let map_source = if let Some(b) = opening.as_ref().and_then(|o| {
-                    o.select(
-                        targeting_settings.sparse_gate_from,
-                        progress.pending_paths,
-                        belief.as_ref(),
-                    )
-                }) {
-                    belief = Some(b.clone());
+                let map_source = if let Some(sparse) = map_feed.sparse(
+                    targeting_settings.sparse_gate_from,
+                    progress.pending_paths,
+                    belief.as_ref(),
+                ) {
+                    belief = Some(sparse);
                     // The ordinary publication and its cached flights refer to a different map.
                     progress.belief_version = None;
                     report = None;
@@ -1337,18 +1324,17 @@ fn run_session(
                     .then_some(())
                 })?;
                 let mut state = bot_state.snapshot_for_aim();
-                let sparse = opening.as_ref().and_then(|o| {
-                    o.select(
-                        targeting_settings.sparse_gate_from,
-                        progress.pending_paths,
-                        belief.as_ref(),
-                    )
-                });
-                state.set_map_belief(sparse.cloned().or(belief));
+                let sparse = map_feed.sparse(
+                    targeting_settings.sparse_gate_from,
+                    progress.pending_paths,
+                    belief.as_ref(),
+                );
+                let aims_sparse = sparse.is_some();
+                state.set_map_belief(sparse.or(belief));
                 state.set_clock_ms(now_ms);
                 Some((
                     progress.epoch,
-                    if sparse.is_some() {
+                    if aims_sparse {
                         None
                     } else {
                         progress.belief_version

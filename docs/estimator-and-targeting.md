@@ -453,7 +453,7 @@ matrix. Evidence after an LM solve reuses that already-folded QR triangle
 
 #### Which map and which pull?
 
-By default every aiming client uses [`opening.rs`](../src/client/opening.rs).
+By default all aiming clients of a process share [`opening.rs`](../src/live_map/opening.rs).
 It starts warm-started sparse fits (`sparse::fit_with_prev`) after 3, 4, 6, 8, 12,
 16, 24, 32, 44 and 60 distinct completed paths. Ordinary estimation runs
 independently and supplies the fallback until a nonempty sparse map arrives.

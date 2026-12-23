@@ -54,7 +54,7 @@ In a separate four-player test on 12 maps, redrawing the map early gained
 a median **4.5 kills in the first 15 seconds**. The full-round advantage
 was less certain.
 
-With four clients in one process, giving each the fast opening map raised
+With four clients in one process, giving them the fast opening map raised
 scoring in the first 20 seconds from **15 to 34 kills/min** per bot on six
 matched maps. The rest of the round was not measured.
 
