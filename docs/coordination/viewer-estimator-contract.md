@@ -143,7 +143,7 @@ For the wave candidate pilot, `route_search.cached_candidates` reports per-aim c
 
 | Date | Session | Change | Breaking? |
 | --- | --- | --- | --- |
-| 2026-12-23 | estimator | Games with several clients can now record the existing `sparse` map source, one fit per client. Earlier captures keep their recorded sources. | No |
+| 2026-12-23 | estimator | Games with several clients can now record the existing `sparse` map source, from one fit they share. Earlier captures keep their recorded sources. | No |
 | 2026-12-17 | estimator | Default single-client games can now record the existing `sparse` map source. Earlier captures keep their recorded sources. | No |
 | 2026-12-17 | estimator | Devtool play-sparse records `sparse` as a decision map source. Other clients and older captures retain their existing sources. | No |
 | 2026-12-09 | concurrent capture access | Live recording enables SQLite WAL. Read-only viewers can query the same local database during recorder commits. Existing databases switch on their next live recording, which needs a brief window without active reads. | No diagnostic format change. |

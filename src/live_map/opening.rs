@@ -1,4 +1,4 @@
-//! Sparse estimation, one per aiming client. A worker consumes the newest pending prefix.
+//! Sparse estimation beside the ordinary one. A worker consumes the newest pending prefix.
 //! Ordinary estimation continues independently and is always the fallback.
 use crate::{
     estimator::{ResidualGate, sparse},
@@ -29,9 +29,10 @@ pub(super) struct Opening {
     current: Option<MapBelief>,
     policy: SparsePolicy,
     sent: usize,
+    version: u64,
 }
 
-pub(super) fn live_policy(workers: usize) -> SparsePolicy {
+pub(crate) fn live_policy(workers: usize) -> SparsePolicy {
     if workers == 1 {
         SparsePolicy::Refined
     } else {
@@ -42,9 +43,6 @@ pub(super) fn live_policy(workers: usize) -> SparsePolicy {
 /// Earliest path count where a quiet ordinary map (`ResidualGate::ScaleBelowThreshold`)
 /// can take over aiming and pause background sparse refits.
 const QUIET_HANDOFF_PATHS: usize = 48;
-
-/// A shared ordinary map with this many more paths than we have seen dates from before we joined.
-const LATE_JOIN_PATHS: usize = 8;
 
 fn checkpoint(n: usize) -> bool {
     matches!(n, 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96)
@@ -117,6 +115,7 @@ impl Opening {
             current: None,
             policy,
             sent: 0,
+            version: 0,
         }
     }
 
@@ -149,7 +148,14 @@ impl Opening {
         }
     }
 
-    pub fn poll(&mut self) -> bool {
+    /// Take finished fits. The version rises whenever the map to aim with changed, so each
+    /// client can tell on its own whether it has seen the change.
+    pub fn version(&mut self) -> u64 {
+        self.version += u64::from(self.poll());
+        self.version
+    }
+
+    fn poll(&mut self) -> bool {
         if self.finished() {
             return self.current.take().is_some();
         }
@@ -178,12 +184,6 @@ impl Opening {
         pending: usize,
         ordinary: Option<&MapBelief>,
     ) -> Option<&MapBelief> {
-        if ordinary
-            .and_then(|b| b.paths_fitted)
-            .is_some_and(|n| n >= self.seen.len() + LATE_JOIN_PATHS)
-        {
-            return None;
-        }
         // A low residual is evidence for this publication only. Reconsider
         // when new observations expose errors in the ordinary map.
         if self.allows_quiet_handoff()
@@ -285,17 +285,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_client_aims_with_the_shared_map_that_knows_more() {
-        let mut worker = Opening::start(SparsePolicy::Until(96), false);
-        let mut ordinary = MapBelief::new(PlanetMap { planets: vec![] }, None);
-        worker.current = Some(ordinary.clone());
-        ordinary.paths_fitted = Some(LATE_JOIN_PATHS - 1);
-        assert!(worker.select(None, 0, Some(&ordinary)).is_some());
-        ordinary.paths_fitted = Some(300);
-        assert!(worker.select(None, 0, Some(&ordinary)).is_none());
-    }
-
-    #[test]
     fn quiet_ordinary_pauses_sparse_dispatch_and_resumes_with_all_evidence() {
         let (requests, rx) = mpsc::channel();
         let mut worker = Opening {
@@ -386,6 +375,25 @@ mod tests {
         drop(tx);
         assert!(worker.poll());
         assert!(worker.belief().is_none());
+    }
+
+    #[test]
+    fn every_reader_sees_a_new_map_once() {
+        let (tx, results) = mpsc::channel();
+        let mut worker = Opening {
+            results,
+            ..Opening::start(SparsePolicy::Until(60), false)
+        };
+        assert_eq!(worker.version(), 0);
+        tx.send(ResultMap {
+            epoch: 0,
+            n: 5,
+            map: PlanetMap { planets: vec![] },
+        })
+        .unwrap();
+        // The first reader takes the fit, the second still learns of it.
+        assert_eq!(worker.version(), 1);
+        assert_eq!(worker.version(), 1);
     }
 
     #[test]

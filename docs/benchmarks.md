@@ -69,8 +69,11 @@ show faster learning rather than an advantage over other bots.
 | 15–20 | 41.5 | 52.0 | +10.5 ± 29.3 |
 | 0–20 | 15.0 | 33.9 | **+18.9 ± 11.4** (6 of 6 better) |
 
-The runs used the experiment build `65a10bf`. The default adds a rule for late
-joiners. Play after 20 s was not measured. In ten 20 s matches between lone
+The runs used the experiment build `65a10bf`, with one sparse worker per client.
+The default now shares one worker among them. On the same six seeds the shared
+build (this change) and the per-client build (`cbb60d9`) scored 301 and 314 kills:
+−1.6 ± 9.6 kills/min per bot, too few games to exclude a small loss. Mean aim
+search was 49.2 against 49.4 ms. Play after 20 s was not measured. In ten 20 s matches between lone
 clients, `devtool play-sparse 96` beat `ordinary` by 8.4 ± 6.5 kills/min.
 
 ## Cumulative Wave-1 + Wave-2 optimizations (`aa35d26` vs `7866fd2`)

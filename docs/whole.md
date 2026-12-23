@@ -39,7 +39,7 @@ The sparse worker coalesces queued fits and receives each distinct path
 once. It builds quadrature only for selected windows. The two copies of
 the sparse path history grow with the map. Duplicate detection still
 scans prior paths. No change was made to oracle aiming. Several clients in one process
-follow the same rule since 2026-12-23.
+follow the same rule since 2026-12-23 and share one sparse worker.
 
 ## Recorded decisions
 

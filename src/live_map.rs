@@ -1,8 +1,11 @@
 //! Background map fitting; socket workers only enqueue observations and read beliefs.
+pub(crate) mod opening;
+
 use crate::estimator::{Estimator, Part, ResidualGate, SearchLimit, Settings, UpdateReport};
 use crate::game_stats::{Lag, MapRecord, RECENT_MAPS, Settled};
 use crate::protocol::{Planet, ServerEvent};
-use crate::strategy::MapBelief;
+use crate::strategy::{MapBelief, SparsePolicy};
+use opening::Opening;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
@@ -202,6 +205,8 @@ pub(crate) struct LiveMap {
     published: Arc<Mutex<Published>>,
     sender: mpsc::Sender<WorkItem>,
     pub(crate) target_boost: Option<Arc<TargetBoost>>,
+    /// The sparse fits every client aims with early on. Never locked together with `published`.
+    opening: Option<Arc<Mutex<Opening>>>,
     /// Set (under the `published` lock, after the send) when a path or a settle request is
     /// queued: the worker's search slice or polish stops early so the path is published sooner.
     preempt: Arc<AtomicBool>,
@@ -326,6 +331,7 @@ impl LiveMap {
                     sender,
                     preempt: Arc::default(),
                     target_boost: None,
+                    opening: None,
                 },
                 None,
             );
@@ -570,13 +576,42 @@ impl LiveMap {
                 sender,
                 preempt,
                 target_boost,
+                opening: None,
             },
             worker,
         )
     }
 
+    /// Run sparse fits beside the ordinary estimator, on the same finished shots.
+    pub(crate) fn with_opening(mut self, policy: SparsePolicy, timings: bool) -> Self {
+        self.opening = Some(Arc::new(Mutex::new(Opening::start(policy, timings))));
+        self
+    }
+
+    /// Rises whenever the sparse map to aim with changed.
+    pub(crate) fn sparse_version(&self) -> u64 {
+        self.opening
+            .as_ref()
+            .map_or(0, |opening| opening.lock().unwrap().version())
+    }
+
+    /// The sparse map, if it should be aimed with instead of `ordinary`.
+    pub(crate) fn sparse(
+        &self,
+        gate_from: Option<usize>,
+        pending: usize,
+        ordinary: Option<&MapBelief>,
+    ) -> Option<MapBelief> {
+        let opening = self.opening.as_ref()?.lock().unwrap();
+        opening.select(gate_from, pending, ordinary).cloned()
+    }
+
     /// A new map epoch.
     pub(crate) fn reset(&self, positions: &[(u32, f32, f32)]) {
+        // First, so that no client sees the new epoch with the old map's sparse fit.
+        if let Some(opening) = &self.opening {
+            opening.lock().unwrap().reset();
+        }
         let mut state = self.published.lock().unwrap();
         state.fit_cancel.store(true, Ordering::SeqCst);
         state.fit_cancel = Arc::new(AtomicBool::new(false));
@@ -616,6 +651,13 @@ impl LiveMap {
     }
 
     pub(crate) fn observe(&self, event: &ServerEvent) -> Result<u64, mpsc::SendError<WorkItem>> {
+        if let (Some(opening), true) = (&self.opening, is_path(event)) {
+            let quiet = self.residual_below_threshold();
+            opening
+                .lock()
+                .unwrap()
+                .observe(event, Instant::now(), quiet);
+        }
         // Keep watermark assignment and channel order atomic. Otherwise concurrent
         // producers can enqueue watermark 2 before 1 and make `processed` regress.
         let mut state = self.published.lock().unwrap();
@@ -738,7 +780,7 @@ impl LiveMap {
         self.published.lock().unwrap().progress()
     }
 
-    pub(crate) fn residual_below_threshold(&self) -> bool {
+    fn residual_below_threshold(&self) -> bool {
         let state = self.published.lock().unwrap();
         matches!(
             state

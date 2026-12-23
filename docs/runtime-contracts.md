@@ -18,8 +18,8 @@ defines the capture fields and compatibility rules. The sibling checkout at
 | Recording and inspection | [`client/recording.rs`](../src/client/recording.rs), [`event_store.rs`](../src/event_store.rs), [`map_viewer.rs`](../src/bin/map_viewer.rs) | A writer thread saves events and decision snapshots. The local inspector reads those snapshots and uses the library to reconstruct predictions. |
 | Offline evaluation | [`devtool`](../src/bin/devtool/), [`learning_scenarios.rs`](../src/bin/learning_scenarios.rs) | Timed and settled replays, targeting comparisons, and deterministic synthetic scenarios use the same Rust implementations as the live bot. |
 
-Every targeting client with the default count prior also
-runs its own asynchronous [sparse fit](../src/client/opening.rs). It takes the
+With the default count prior, the shared map also runs one asynchronous
+[sparse fit](../src/live_map/opening.rs) for all targeting clients. It takes the
 newest waiting prefix at 3, 4, 6, 8, 12, 16, 24, 32, 44 and 60 distinct
 completed paths, warm-starting each checkpoint from the previous sparse map
 (`sparse::fit_with_prev`, `35.0`-unit dictionary exclusion, `2e-8` fast-path).
@@ -36,9 +36,9 @@ Ordinary continues independently and supplies the fallback. Sparse decisions
 have no ordinary publication version, residual correction, learned reranking
 or fog. Recorded queue progress still describes ordinary work. Known and
 learned counts use ordinary estimation throughout. Clients of one process share
-the ordinary map. One that joined late has seen fewer paths, so it aims with
-that map while it is at least `LATE_JOIN_PATHS = 8` paths ahead.
-Oracle, passive and dummy sessions do not start a sparse worker.
+both maps, which the first client feeds and resets. Each client drops its
+prepared routes when the sparse map's version changes.
+Oracle, passive and dummy sessions do not aim with sparse.
 
 The client uses routes from the progressive
 wave, the frozen shortlist ranker, and the local firing controller. Passive,

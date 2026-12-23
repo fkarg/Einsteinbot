@@ -435,7 +435,7 @@ halves of that lifecycle:
   sparse solve time **2.73×** overall (674.8 to 246.9 ms) and **15–22×** at
   `n >= 32` (down to 2.6–5.0 ms) while raising `n = 96` hit rate from 88.0% to
   99.0% and cutting explored RMSE 100×.
-- *Earlier checkpoints and quiet handoff* ([`opening.rs`](../src/client/opening.rs),
+- *Earlier checkpoints and quiet handoff* ([`opening.rs`](../src/live_map/opening.rs),
   [`live_map.rs`](../src/live_map.rs)): opening checkpoints now start at
   `3 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 44 | 60 | 96`, lifting hits **+30%** at
   `< 16` paths and **+15%** at `< 96` (**21W/9T/0L** across 30 captures even at
