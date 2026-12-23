@@ -851,8 +851,6 @@ pub struct TargetingSettings {
     pub flight_cost_scale: f64,
     /// Flight ticks charged per unit of launch velocity above `EXCESS_SPEED_THRESHOLD`.
     pub excess_speed_ticks: f64,
-    /// Run the sparse opening in every aiming client, not only in a lone one.
-    pub experiment_sparse_clients: bool,
     /// Weight of the victim's inferred bounty (extra score points) when ranking hits; 0 off.
     /// At 1 a kill on the round leader counts as the two points it scores (P24 replays: score
     /// +2% on captures 53 and 55-68, +5% held out on 69-71).
@@ -913,7 +911,6 @@ impl Default for TargetingSettings {
             velocity_cost_ticks: 0.0,
             flight_cost_scale: 1.0,
             excess_speed_ticks: EXCESS_SPEED_TICKS,
-            experiment_sparse_clients: false,
             bounty_value: 0.6,
             residual_correction: true,
             centre_hits: true,

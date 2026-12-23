@@ -1,6 +1,6 @@
 # Which estimator should aim after the opening?
 
-> This study explains the current single-client policy. See the [live selection rules](estimator-and-targeting.md#which-map-and-which-pull) for the exact conditions.
+> This study explains the current policy. See the [live selection rules](estimator-and-targeting.md#which-map-and-which-pull) for the exact conditions.
 > [Research archive](research-archive.md) · [Current limits](performance-ceilings.md) · [Original snapshot](https://github.com/fkarg/Einsteinbot/tree/54004c22ff79aa00e69164049371be9613a73fbe/docs)
 
 **With one ordinary estimator worker, keep refining sparse throughout
@@ -13,7 +13,7 @@ We have no live measurements at two through six estimator workers.
 
 ## Decision rule
 
-For a single blind client with the default planet prior, the bot uses
+For a blind client with the default planet prior, the bot uses
 the actual worker allocation at startup. One to three visible logical
 CPUs currently give ordinary estimation one worker. With more workers
 the bot runs the [original opening](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/switchover.md) without extra
@@ -38,7 +38,8 @@ work ordinary has finished. The bot continues to pay for both estimators.
 The sparse worker coalesces queued fits and receives each distinct path
 once. It builds quadrature only for selected windows. The two copies of
 the sparse path history grow with the map. Duplicate detection still
-scans prior paths. No change was made to multi-client or oracle aiming.
+scans prior paths. No change was made to oracle aiming. Several clients in one process
+follow the same rule since 2026-12-23.
 
 ## Recorded decisions
 

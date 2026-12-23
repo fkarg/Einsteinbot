@@ -53,6 +53,26 @@ All rounds here lasted 40 seconds.
   paired rounds (`seeds 521500–521517`) in the same setup against `c73af71`.
   Full breakdowns and offline workloads follow immediately below.
 
+### Sparse opening for several clients
+
+Until 2026-12-23 only a lone client ran the sparse opening. Now every aiming
+client does. Four clients in one process played six seeded 20 s openings both
+ways on an M4 laptop, energy rate 2, planets hidden. Kills/min per bot, mean
+paired difference with 95% *t* intervals. They count the whole lobby, so they
+show faster learning rather than an advantage over other bots.
+
+| Seconds | Off | On | Difference |
+| --- | ---: | ---: | ---: |
+| 0–5 | 0.0 | 2.5 | +2.5 ± 3.0 |
+| 5–10 | 2.0 | 28.0 | +26.0 ± 15.9 |
+| 10–15 | 16.5 | 53.0 | +36.5 ± 13.8 |
+| 15–20 | 41.5 | 52.0 | +10.5 ± 29.3 |
+| 0–20 | 15.0 | 33.9 | **+18.9 ± 11.4** (6 of 6 better) |
+
+The runs used the experiment build `65a10bf`. The default adds a rule for late
+joiners. Play after 20 s was not measured. In ten 20 s matches between lone
+clients, `devtool play-sparse 96` beat `ordinary` by 8.4 ± 6.5 kills/min.
+
 ## Cumulative Wave-1 + Wave-2 optimizations (`aa35d26` vs `7866fd2`)
 
 All numbers below compare `--release` builds of `7866fd2` against the `aa35d26`

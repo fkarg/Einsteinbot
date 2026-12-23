@@ -43,10 +43,9 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// The sparse fitter has no shared publication or configurable planet prior.
+    /// Every aiming client runs its own sparse fits. They have no configurable planet prior.
     pub fn supports_sparse_opening(&self) -> bool {
-        (self.clients == 1 || self.targeting_settings.experiment_sparse_clients)
-            && self.targeting
+        self.targeting
             && !self.dummy
             && !self.oracle_map_for_policy
             && self.planets.is_none()
@@ -669,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_opening_requires_one_blind_client_with_the_standard_prior() {
+    fn sparse_opening_requires_blind_clients_with_the_standard_prior() {
         let config = resolve(
             CliOptions::default(),
             EnvOptions::default(),
@@ -678,7 +677,6 @@ mod tests {
         .unwrap();
         assert!(config.supports_sparse_opening());
         for args in [
-            vec!["--clients", "2"],
             vec!["--oracle-map"],
             vec!["--no-target"],
             vec!["--dummy"],
@@ -689,11 +687,8 @@ mod tests {
             else {
                 panic!("expected options")
             };
-            let mut config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
+            let config = resolve(cli, EnvOptions::default(), FileOptions::default()).unwrap();
             assert!(!config.supports_sparse_opening());
-            // The experiment lifts only the limit to one client.
-            config.targeting_settings.experiment_sparse_clients = true;
-            assert_eq!(config.supports_sparse_opening(), config.clients == 2);
         }
     }
 
@@ -808,12 +803,7 @@ mod tests {
         let alias = config(&["--clients", "3", "--dummys", "4"]).unwrap();
         assert_eq!(alias.dummies, mixed.dummies);
         assert_eq!((mixed.clients, mixed.dummies, mixed.dummy), (3, 4, false));
-        // One real client keeps its solo opening, however many dummies join it.
-        assert!(
-            config(&["--dummies", "4"])
-                .unwrap()
-                .supports_sparse_opening()
-        );
+        assert!(mixed.supports_sparse_opening());
         assert!(config(&["--clients", "12", "--dummies", "4"]).is_ok());
         assert!(config(&["--clients", "12", "--dummies", "5"]).is_err());
     }

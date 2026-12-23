@@ -53,7 +53,7 @@ Einsteinbot keeps a working map and nudges its planets as evidence
 arrives. That's the **ordinary estimator**. It can get very precise
 once it has the right planets.
 
-A single bot with default settings also tries a second approach.
+A bot with default settings also tries a second approach.
 The **sparse solver** periodically starts with a blank map. It looks for
 a few planets that explain as many bends as possible. Starting over
 gives it a chance to escape a bad first guess.
@@ -79,7 +79,8 @@ assigned to ordinary estimation at startup.
   whenever that fit reports very little unexplained gravity and
   reconsiders on the next aim.
 
-Running several clients together uses just the shared ordinary estimate.
+Clients running together share the working map, and each draws its own
+fresh sketches. One that joins late uses the shared map.
 [Why the split helped](benchmarks.md#live-policy-comparisons) ·
 [Exact rules](runtime-contracts.md#where-the-state-lives)
 

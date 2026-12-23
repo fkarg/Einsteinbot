@@ -156,8 +156,7 @@ fn play_sparse(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     if !config.supports_sparse_opening() {
         return Err(
-            "sparse trial requires one non-oracle targeting client with the default planet prior"
-                .into(),
+            "sparse trial requires non-oracle targeting with the default planet prior".into(),
         );
     }
     config.targeting_settings.sparse_policy = policy;
