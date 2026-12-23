@@ -33,7 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked --no-run
+      # One command: a second one recompiles the bot in a fresh checkout.
       # Skipped: tests that judge elapsed time, which a busy shared runner can fail.
       - run: >
           cargo test --locked --
