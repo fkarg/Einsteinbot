@@ -26,6 +26,7 @@ Optimization targets: kills/min, and by proxy map accuracy (for the estimator), 
 
 - [How Einsteinbot learns and aims](docs/how-it-works.md) for the model and policy overview.
 - [Experiments and lessons](docs/experiment-guide.md) for measured tradeoffs, failed ideas, and links to the original records in Git history.
+- [Experiments waiting for jolly](docs/jolly-queue.md) for larger runs with their expectations and decision rules. Queue work here that a laptop should not run.
 - [Runtime contracts](docs/runtime-contracts.md) for implementation guarantees and module interactions.
 - [Usage and development builds](docs/usage.md) for setup, options, capture behavior, and tools.
 - Commit periodically. Live bot binary has the tuned optimum, pareto-optimal alternatives with different tradeoffs may persist as an arm in devtool.
