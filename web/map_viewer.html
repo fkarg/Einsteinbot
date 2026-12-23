@@ -97,7 +97,15 @@
     .heat { padding:1px 5px; border-radius:3px; }
     .table.games td { padding:3px 6px; } .table.games tr.in-session td:first-child { padding-left:16px; color:#8799af; }
     tr.session-head td { background:#111a27; color:#d9e5f4; font-weight:600; cursor:pointer; border-top:2px solid #263244; }
-    #seekPanel { border:1px solid #263244; border-radius:6px; padding:8px 9px; margin-bottom:6px; }
+    .sidetabs { display:flex; gap:4px; margin-bottom:12px; border-bottom:1px solid #263244; } .sidetabs button { background:none; border:0; border-bottom:2px solid transparent; border-radius:0; color:#9fb0c5; padding:6px 10px; } .sidetabs button[aria-selected=true] { color:#ffe27a; border-color:#ffe27a; }
+    .story { border:1px solid #34445a; background:#111a27; border-radius:8px; padding:11px 12px; } .storyhead { font-size:15px; } .story p { margin:6px 0; color:#b6c5d8; font-size:13px; } .story ol { list-style:none; margin:8px 0 0; padding:0; font-size:13px; }
+    .story li { display:grid; grid-template-columns:62px 1fr; gap:10px; padding:4px 6px; border-left:2px solid #34445a; cursor:pointer; color:#c9d5e4; } .story li:hover { background:#1b2c42; } .story li.bad { border-color:#ff7a2f; } .story li.good { border-color:#7de3a1; } .story .when { color:#8799af; text-align:right; font-variant-numeric:tabular-nums; }
+    .shotnav { display:flex; gap:6px; margin:8px 0 12px; } .shotnav .grow { flex:1; } .shotlist { max-height:46vh; overflow:auto; border:1px solid #263244; border-radius:6px; font-size:12px; font-variant-numeric:tabular-nums; }
+    .srow { display:grid; grid-template-columns:48px minmax(60px,1fr) minmax(0,1.7fr) 44px; gap:8px; padding:4px 8px; cursor:pointer; border-bottom:1px solid #18222f; white-space:nowrap; } .srow > * { overflow:hidden; text-overflow:ellipsis; } .srow:hover { background:#1b2c42; } .srow.picked { background:#2a3a1f; color:#ffe27a; } .srow .end { text-align:right; color:#8799af; }
+    .trends { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; } .trends th { font-weight:500; color:#8799af; text-align:right; padding:2px 4px; } .trends td { text-align:right; padding:4px; border-top:1px solid #1c2735; } .trends :is(th,td):first-child { text-align:left; white-space:nowrap; } .trends td.now { font-weight:650; font-size:13px; } .spark { width:130px; height:24px; display:block; cursor:pointer; }
+    .orow { display:grid; grid-template-columns:minmax(130px,1.5fr) 1fr 38px 40px; gap:8px; align-items:center; padding:3px 4px; font-size:12px; cursor:pointer; border-radius:4px; font-variant-numeric:tabular-nums; } .orow:hover { background:#1b2c42; } .orow.picked { outline:1px solid #ffe27a; } .olabel { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .obar i { display:block; height:9px; border-radius:2px; } .orow b,.ocount { text-align:right; } .ocount { color:#8799af; }
+    .headline { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; } .headline b { font-size:16px; } .headline label { margin-left:auto; font-size:12px; }
+    details.more > summary { cursor:pointer; color:#d9e5f4; font-weight:600; padding:8px 2px; } details.more[open] > div { display:flex; flex-direction:column; gap:14px; }
     .seekrow { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; } .seekrow button { padding:3px 8px; } .seekrow .clock { font:600 14px ui-monospace,monospace; color:#ffe27a; min-width:120px; }
     @media(max-width:1300px) { .gamegrid { grid-template-columns:1fr; } .gameside { position:static; } }
     tr.session-head:hover td { background:#17263a; }
@@ -130,7 +138,7 @@
       <label>Show <select id="sessionKind"><option value="live">live games</option><option value="all">live games and current scenarios</option><option value="scenario">synthetic scenarios (latest revision)</option><option value="history">scenario history (every revision)</option></select></label>
       <label>Revision <select id="sessionRevision"><option value="">all</option></select></label>
       <label title="Hide captures shorter than 20 s or with fewer than 10 shots (aborted starts, reconnects)"><input type="checkbox" id="hideShort" checked> hide stubs</label>
-      <label><input type="checkbox" id="groupSessions" checked> group by session</label>
+      <label>Group by <select id="groupBy"><option value="session">session</option><option value="revision">revision</option><option value="none">nothing (sortable)</option></select></label>
       <span id="sessionPending" class="note"></span>
     </div>
     <div id="sessionCards" class="cards"></div>
@@ -149,6 +157,7 @@
     <div id="gameCards" class="cards"></div>
     <div class="gamegrid">
       <div class="gamemain">
+        <div class="panel"><h3>Where our shots went <span class="note">Each shot counts once, so a column adds up to 100%. Click a row or a cell to watch those shots.</span></h3><div id="causeBars" style="overflow-x:auto"></div></div>
         <div class="panel"><h3>Every shot <span class="note">One lane per player; each launch is a bar from launch to end, coloured by what became of it (hover the legend). Green ticks above a lane: its kills; red below: its deaths. Click a bar for the shot; hover anywhere to move the time cursor.</span><span class="note" id="laneZoom"></span></h3>
           <canvas id="laneChart" class="lanes"></canvas>
           <div id="laneLegend" class="stack-legend"></div>
@@ -160,7 +169,7 @@
         </div>
         <div class="grid2">
           <div class="panel"><h3>Launches by fate <select id="shotsWho"><option value="ours">our bots</option><option value="others">other players</option></select><span class="note" id="shotsBin"></span></h3><canvas id="shotsChart" class="chart"></canvas><div id="shotsLegend" class="stack-legend"></div></div>
-          <div class="panel"><h3>Energy <span class="note">Our bots, modelled from the upstream rules and exact at every report of their own energy; per player in the table.</span></h3><canvas id="energyChart" class="chart"></canvas><div id="energyLegend" class="stack-legend"></div></div>
+          <div class="panel"><h3>Energy <select id="energyMode"><option value="mean">average (trailing window)</option><option value="raw">every sample</option></select></h3><canvas id="energyChart" class="chart"></canvas><div id="energyLegend" class="stack-legend"></div></div>
         </div>
         <div class="grid2">
           <div class="panel"><h3>Map learning <span class="note">Estimated and missing truth planets per decision.</span></h3><canvas id="learnChart" class="chart"></canvas><div id="learnLegend" class="stack-legend"></div></div>
@@ -170,14 +179,15 @@
       <aside class="gameside"><div class="panel" id="cursorPanel"></div></aside>
     </div>
     <div class="panel"><h3>Scoreboard <span class="note">Kills are respawns right after a shot ended at the victim (the protocol sends no score). Accuracy = opponent hits / launches. Highlighted rows are our bots. Click a column to sort.</span></h3><div style="overflow:auto"><table id="scoreboard" class="table"></table></div></div>
-    <div class="grid2">
-      <div class="panel"><h3>Why shots missed <span class="note">Post-mortem cause of every decision, per bot. Click a segment to step through those decisions in the map.</span></h3><div id="causeBars"></div></div>
-      <div class="panel"><h3>What each bot decided <span class="note">Recorded targeting decisions: shots by reason, waits by recorded reason.</span></h3><div id="decisionBars"></div></div>
-    </div>
-    <div class="panel"><h3>Shot outcomes</h3><div id="outcomeBars"></div></div>
-    <div class="grid4" id="accuracyPanels"></div>
     <div class="panel"><h3>Shot log <select id="logWho"></select><select id="logFate"><option value="all">all fates</option><option value="hits">hits</option><option value="misses">misses that ended</option><option value="lost">lost (no end)</option><option value="6">lost: shooter died</option><option value="5">evicted</option><option value="7">end card</option></select><span class="note">Click a row to show it in the lanes above.</span></h3><div id="shotLog" class="scrollbox"></div></div>
+    <details class="more"><summary>More: shot outcomes of every player, decision mix, accuracy breakdowns, who killed whom</summary><div>
+    <div class="grid2">
+      <div class="panel"><h3>Shot outcomes by player</h3><div id="outcomeBars"></div></div>
+      <div class="panel"><h3>What each bot decided <span class="note">Shots by reason, waits by recorded reason.</span></h3><div id="decisionBars"></div></div>
+    </div>
+    <div class="grid4" id="accuracyPanels"></div>
     <div class="panel"><h3>Who killed whom <span class="note">Rows: killer, columns: victim.</span></h3><div id="killMatrix" style="overflow:auto"></div></div>
+    </div></details>
   </section>
 
   <main hidden>
@@ -210,7 +220,7 @@
         <span id="seekClock" class="clock"></span>
         <button id="prevDecision" title="Previous match of “Jump to” (Shift+←)">⏮</button>
         <label title="What ⏮/⏭ and Shift+arrows step to">Jump to <select id="jump">
-          <option value="all">any decision</option><option value="misses">missed predicted hits</option><option value="map_error">map errors</option><option value="early_blind">early-map blind</option><option value="target_gone">target already gone</option><option value="timing">timing mismatches</option><option value="hits">hits</option><option value="lost">shots lost / not fired</option><option value="waits">waits</option><option value="kills">kills (by the bot filter)</option><option value="deaths">deaths (of the bot filter)</option><option value="worst">worst predicted beliefs</option>
+          <option value="shots">our shots</option><option value="hits">hits</option><option value="misses">misses that ended</option><option value="lost">shots that never ended</option><optgroup label="By outcome" id="jumpOutcomes"></optgroup><option value="kills">kills (by the bot filter)</option><option value="deaths">deaths (of the bot filter)</option><option value="waits">decisions to wait</option><option value="worst">worst predicted beliefs</option><option value="all">any decision</option>
         </select></label><button id="nextDecision" title="Next match of “Jump to” (Shift+→)">⏭</button><span id="jumpCount" class="note"></span>
         <button id="latest" title="Latest state (End)">Latest</button>
       </div>
@@ -223,7 +233,7 @@
       <details class="explain"><summary>Keys and reading guide</summary>
         <ul>
           <li>Hover anything for numbers; click to pin it in the sidebar. Scroll zooms, Shift+drag pans, double-click shows the full map.</li>
-          <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
+          <li>Space plays and pauses at the chosen speed; ←/→ step events, ,/. step 5 s, Shift+←/→ (or ⏮/⏭) step to the next match of “Jump to”; R replays the selected shot in a loop; Home/End jump to the start or the latest state. Scroll over the timeline to zoom it, double-click to reset. The URL always points at the current view, so it can be shared or bookmarked.</li>
           <li>“Timeline rows” above the map switches rows on and off. Kills: ▲ a kill by the bot filter (or by any of our bots), ▼ its death, grey dots other kills.</li>
           <li>Outcomes, matches and repairs compare against truth for diagnosis only; distance is not cause.</li>
         </ul>
@@ -232,56 +242,67 @@
     <div id="sideHandle" title="Drag to resize the sidebar"></div>
     <aside>
       <div id="decisionLabel"></div>
-      <div id="seekPanel"></div>
-      <div id="decisionPanel" hidden>
-        <h2>Why it turned out this way</h2>
-        <div id="postmortem" class="pm"></div>
-        <h2>Decision</h2>
-        <div id="choice" class="metrics"></div>
-        <h2>Shot review</h2>
-        <div id="shotReview" class="review">
-          <div id="reviewSummary" class="metrics"></div>
-          <div id="reviewPaths"></div>
-          <div id="reviewNote" class="note"></div>
-          <div id="reviewRepairs"></div>
-        </div>
+      <div class="sidetabs" role="tablist">
+        <button type="button" role="tab" data-tab="game" title="The game at the seeker's moment, compared with the game so far and the whole game">This moment</button>
+        <button type="button" role="tab" data-tab="shot" title="One shot from decision to end, and the list of shots">Shots</button>
+        <button type="button" role="tab" data-tab="map" title="What the bot believed about the map, and whatever you click on it">Map belief</button>
       </div>
-      <h2>Selection</h2><div id="selection" class="metrics">Hover the map for a summary; click a planet, player, contact or trajectory to pin it.</div>
-      <h2>Captured belief</h2>
-      <div id="pills" class="pills"></div>
-      <div id="glyphs" class="glyphs"></div>
-      <div id="glyphLegend" class="glyph-legend" hidden title="One glyph per truth planet in truth order, then one violet diamond per estimate that matches no truth planet. Hover a glyph for the numbers; click it to select the planet.">
-        <span>fill: centre off</span><div class="ramp" style="--tol:54.6%"><b style="left:0">0</b><b style="left:54.6%">10</b><b style="left:100%">80</b></div>
-        <span>ring: radius off</span><div class="ramp" style="--tol:48.3%"><b style="left:0">0</b><b style="left:48.3%">5</b><b style="left:100%">40</b></div>
-        <span></span><span>units (log) · <span style="color:#ff4d6a">◌</span> missing · <span style="color:#c58cff">◇</span> extra estimate</span>
+      <div data-pane="game"><div id="seekPanel"></div></div>
+      <div data-pane="shot" hidden>
+        <div id="shotCard"></div>
+        <div id="decisionPanel" hidden>
+          <div id="postmortem" class="pm"></div>
+          <details class="explain"><summary>Predicted and observed paths</summary>
+            <div id="shotReview" class="review">
+              <div id="reviewSummary" class="metrics"></div>
+              <div id="reviewPaths"></div>
+              <div id="reviewNote" class="note"></div>
+              <div id="reviewRepairs"></div>
+            </div>
+          </details>
+          <details class="explain"><summary>Decision data and evidence</summary><div id="choice" class="metrics"></div><div id="pmNotes"></div></details>
+          <details class="explain" id="experiments" hidden><summary>Experiments (counterfactuals with today's code)</summary>
+            <div id="degradePanel" class="review" hidden>
+              <h2>Degrade the truth map</h2>
+              <div class="note">Starts from perfect information, damages the map one way, lets the bot choose a shot on the damaged map, and flies it on the true map. The last column shows what the perfect-information shot itself would do if the damaged map were the real world.</div>
+              <div class="controls">
+                <label>Damage<select id="degradeKind"><option value="drop">Drop a planet near the path</option><option value="displace">Move the nearest planet</option><option value="resize">Resize the nearest planet</option><option value="phantom">Add a planet that is not there</option><option value="noise">Jitter every planet</option></select></label>
+                <button id="degradeRun" type="button">Run</button>
+              </div>
+              <div id="degradeResult"></div>
+            </div>
+            <h2>Free simulation and audits</h2>
+            <div class="controls">
+              <label>Gravity model<select id="model"><option value="belief">Recorded physical map</option><option value="actual">Truth map (actual)</option></select></label>
+              <label>Velocity<input id="velocity" type="number" min="2" max="50" step="1" value="8"></label>
+              <label>Angle (degrees)<input id="angle" type="number" min="-180" max="180" step="1" value="0"></label>
+              <button id="simulate">Simulate this shot</button>
+              <button id="compare">Compare recorded choice with actual-map targeting</button>
+              <button id="audit">Audit Rust physics against recorded paths</button>
+            </div>
+            <p class="note">Runs use the current Rust engine on a stationary snapshot of the captured players. The actual-map result is a counterfactual from current code, not the policy that made the recorded choice.</p>
+            <div id="comparison" class="metrics"></div>
+          </details>
+        </div>
+        <div id="shotList"></div>
       </div>
-      <div id="glyphNote" class="note"></div>
-      <div id="metrics" class="metrics"></div>
-      <details class="explain"><summary>Estimator update timing</summary><div id="updateReport" class="review"></div></details>
-      <details class="explain" id="experiments" hidden><summary>Experiments (counterfactuals with today's code)</summary>
-        <div id="degradePanel" class="review" hidden>
-          <h2>Degrade the truth map</h2>
-          <div class="note">Starts from perfect information, damages the map one way, lets the bot choose a shot on the damaged map, and flies it on the true map. The last column shows what the perfect-information shot itself would do if the damaged map were the real world.</div>
-          <div class="controls">
-            <label>Damage<select id="degradeKind"><option value="drop">Drop a planet near the path</option><option value="displace">Move the nearest planet</option><option value="resize">Resize the nearest planet</option><option value="phantom">Add a planet that is not there</option><option value="noise">Jitter every planet</option></select></label>
-            <button id="degradeRun" type="button">Run</button>
-          </div>
-          <div id="degradeResult"></div>
+      <div data-pane="map" hidden>
+        <h2>Selection</h2><div id="selection" class="metrics">Hover the map for a summary; click a planet, player, contact or trajectory to pin it.</div>
+        <h2>Captured belief</h2>
+        <div id="pills" class="pills"></div>
+        <div id="glyphs" class="glyphs"></div>
+        <div id="glyphLegend" class="glyph-legend" hidden title="One glyph per truth planet in truth order, then one violet diamond per estimate that matches no truth planet. Hover a glyph for the numbers; click it to select the planet.">
+          <span>fill: centre off</span><div class="ramp" style="--tol:54.6%"><b style="left:0">0</b><b style="left:54.6%">10</b><b style="left:100%">80</b></div>
+          <span>ring: radius off</span><div class="ramp" style="--tol:48.3%"><b style="left:0">0</b><b style="left:48.3%">5</b><b style="left:100%">40</b></div>
+          <span></span><span>units (log) · <span style="color:#ff4d6a">◌</span> missing · <span style="color:#c58cff">◇</span> extra estimate</span>
         </div>
-        <h2>Free simulation and audits</h2>
-        <div class="controls">
-          <label>Gravity model<select id="model"><option value="belief">Recorded physical map</option><option value="actual">Truth map (actual)</option></select></label>
-          <label>Velocity<input id="velocity" type="number" min="2" max="50" step="1" value="8"></label>
-          <label>Angle (degrees)<input id="angle" type="number" min="-180" max="180" step="1" value="0"></label>
-          <button id="simulate">Simulate this shot</button>
-          <button id="compare">Compare recorded choice with actual-map targeting</button>
-          <button id="audit">Audit Rust physics against recorded paths</button>
-        </div>
-        <p class="note">Runs use the current Rust engine on a stationary snapshot of the captured players. The actual-map result is a counterfactual from current code, not the policy that made the recorded choice.</p>
-        <div id="comparison" class="metrics"></div>
-      </details>
+        <div id="glyphNote" class="note"></div>
+        <div id="metrics" class="metrics"></div>
+        <details class="explain"><summary>Estimator update timing</summary><div id="updateReport" class="review"></div></details>
+      </div>
     </aside>
   </main>
+  <script src="/shots.js"></script>
   <script src="/map_viewer.js"></script>
   <script src="/game_stats.js"></script>
 </body>

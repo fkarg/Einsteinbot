@@ -21,6 +21,8 @@ mod degrade;
 mod fog;
 #[path = "map_viewer/postmortem.rs"]
 mod postmortem;
+#[path = "map_viewer/replay.rs"]
+mod replay;
 #[path = "map_viewer/review.rs"]
 mod review;
 #[path = "map_viewer/scenario.rs"]
@@ -30,6 +32,7 @@ mod stats;
 
 const PAGE: &str = include_str!("../../web/map_viewer.html");
 const SCRIPT: &str = include_str!("../../web/map_viewer.js");
+const SHOTS_SCRIPT: &str = include_str!("../../web/shots.js");
 const STATS_SCRIPT: &str = include_str!("../../web/game_stats.js");
 const DEFAULT_PORT: u16 = 8765;
 const PLAYER_RADIUS: f64 = 4.0;
@@ -107,6 +110,14 @@ fn handle(mut stream: TcpStream, db_path: &PathBuf) -> Result<(), Box<dyn Error>
     if path == "/map_viewer.js" {
         return respond(&mut stream, 200, "text/javascript; charset=utf-8", SCRIPT);
     }
+    if path == "/shots.js" {
+        return respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            SHOTS_SCRIPT,
+        );
+    }
     if path == "/game_stats.js" {
         return respond(
             &mut stream,
@@ -120,6 +131,7 @@ fn handle(mut stream: TcpStream, db_path: &PathBuf) -> Result<(), Box<dyn Error>
         "/api/captures" => list_captures(db_path),
         "/api/overview" => capture_overview(db_path),
         "/api/degrade" => degrade::degrade(db_path, &parameters),
+        "/api/replay" => replay::replay_request(db_path, &parameters),
         "/api/shot-review" => review::shot_review(db_path, &parameters),
         "/api/predictive" => review::predictive_error(db_path, &parameters),
         "/api/fog-timeline" => fog::fog_timeline_request(db_path, &parameters),
@@ -1028,135 +1040,10 @@ fn selected_snapshot(path: &PathBuf, parameters: &BTreeMap<&str, &str>) -> Resul
         "actual_planets": actual_planets,
         "planet_match": planet_match,
         "world": world_state(&events, data["bot_state"]["own_id"].as_u64()),
-        "flying": flying_shots(&connection, capture_id, sequence)?,
         "field_grid": field_grid,
         "fog_grid": fog_grid,
         "view": {"x":view.x,"y":view.y,"width":view.width,"height":view.height},
     }))
-}
-
-/// Shots in flight at event `sequence` with the recorded path each will take: `done` is the share of
-/// its samples flown by then, interpolated between the launch's and the end's receive times.
-/// Launches still in a slot at `sequence` that never end (later evicted or lost when the shooter
-/// died, or stopped by the end card) are only counted in `unended`.
-fn flying_shots(connection: &Connection, capture_id: i64, sequence: i64) -> Result<Value, String> {
-    let now: Option<i64> = connection
-        .query_row(
-            "SELECT timestamp_unix_ms FROM events WHERE capture_id=?1 AND sequence<=?2 ORDER BY sequence DESC LIMIT 1",
-            params![capture_id, sequence],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    let Some(now) = now else {
-        return Ok(json!({"shots": [], "unended": 0}));
-    };
-    // A path lasts at most 2000 samples (about 35 s at the slowest local step rates).
-    let mut statement = connection
-        .prepare(
-            "SELECT sequence, timestamp_unix_ms, event_type, json_extract(event_json,'$.event.player_id'),
-                    json_extract(event_json,'$.event.angle'), json_extract(event_json,'$.event.velocity')
-             FROM events WHERE capture_id=?1 AND direction='inbound' AND timestamp_unix_ms>=?2
-               AND event_type IN ('shot_begin','shot_fin','planets','player_leave') ORDER BY sequence",
-        )
-        .map_err(|error| error.to_string())?;
-    type Shot = (i64, i64, u32, f64, f64);
-    // Launches still in a shot slot, with their position in the shooter's 16-slot ring: every
-    // launch (debris too) ends the shooter's 16th-latest shot silently.
-    let mut pending: Vec<(Shot, u64)> = Vec::new();
-    let mut ring: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut flying: Vec<(Shot, i64, i64)> = Vec::new();
-    let rows = statement
-        .query_map(params![capture_id, now - 40_000], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<f64>>(4)?,
-                row.get::<_, Option<f64>>(5)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    for row in rows {
-        let (seq, ms, kind, player, angle, velocity) = row.map_err(|error| error.to_string())?;
-        let (player, angle, velocity) = (
-            player.map(|p| p as u32),
-            angle.unwrap_or(f64::NAN),
-            velocity.unwrap_or(f64::NAN),
-        );
-        let same = |entry: &(Shot, u64)| {
-            Some(entry.0.2) == player && entry.0.3 == angle && entry.0.4 == velocity
-        };
-        match (kind.as_str(), seq <= sequence) {
-            ("planets", true) => pending.clear(),
-            ("planets", false) => break,
-            ("player_leave", true) => pending.retain(|entry| Some(entry.0.2) != player),
-            ("shot_begin", before) => {
-                let Some(player) = player else { continue };
-                let count = ring.entry(player).or_default();
-                *count += 1;
-                let count = *count;
-                pending.retain(|entry| entry.0.2 != player || entry.1 + 16 > count);
-                if before {
-                    pending.push(((seq, ms, player, angle, velocity), count));
-                }
-            }
-            ("shot_fin", true) => {
-                if let Some(index) = pending.iter().position(same) {
-                    pending.remove(index);
-                }
-            }
-            ("shot_fin", false) => {
-                if let Some(index) = pending.iter().position(same) {
-                    flying.push((pending.remove(index).0, seq, ms));
-                }
-            }
-            _ => {}
-        }
-        if seq > sequence && (pending.is_empty() || ms > now + 40_000) {
-            break;
-        }
-    }
-    let unended = pending.len();
-    let mut points = connection
-        .prepare("SELECT json_extract(event_json,'$.event.points') FROM events WHERE capture_id=?1 AND sequence=?2")
-        .map_err(|error| error.to_string())?;
-    let mut shots = Vec::new();
-    for ((begin_seq, begin_ms, player, angle, velocity), fin_seq, fin_ms) in flying {
-        let text: Option<String> = points
-            .query_row(params![capture_id, fin_seq], |row| row.get(0))
-            .optional()
-            .map_err(|error| error.to_string())?
-            .flatten();
-        let path: Vec<Point> = text
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        let done = if fin_ms > begin_ms {
-            ((now - begin_ms) as f64 / (fin_ms - begin_ms) as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let thinned: Vec<f64> = thin_path(&path, PATH_THINNING)
-            .iter()
-            .flat_map(|p| [p.x, p.y].map(|v| (f64::from(v) * 10.0).round() / 10.0))
-            .collect();
-        let head = path
-            .get(((path.len().saturating_sub(1)) as f64 * done).round() as usize)
-            .map(|p| [p.x, p.y]);
-        shots.push(json!({
-            "player_id": player,
-            "angle": angle,
-            "velocity": velocity,
-            "debris": velocity == 3.0 && angle.fract() != 0.0,
-            "begin_sequence": begin_seq,
-            "fin_sequence": fin_seq,
-            "done": done,
-            "head": head,
-            "points": thinned,
-        }));
-    }
-    Ok(json!({"shots": shots, "unended": unended, "at_unix_ms": now}))
 }
 
 #[derive(Clone, Copy)]
@@ -1306,11 +1193,16 @@ fn make_field_grid(
 
 /// Standard base64 (with padding) of `values` as little-endian f32 bytes.
 fn base64_f32(values: &[f32]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
+    base64(&bytes)
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let word = (u32::from(chunk[0]) << 16)

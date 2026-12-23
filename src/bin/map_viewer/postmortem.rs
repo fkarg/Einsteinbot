@@ -12,6 +12,10 @@ use einsteinbot::simulation::{PredictedTrajectory, simulate_corrected_targeting_
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+/// A shot whose path comes this close to where the target stood would have hit it. Of 3614
+/// recorded hits (captures 278-284) all but rounding passed within 5 units; no plain miss came
+/// within 4.
+const PASS_DISTANCE: f64 = 5.0;
 /// A planet whose estimate is this far (or farther) from the true centre counts as missing.
 const MISSING_OFFSET: f64 = 10.0;
 /// ... and this far as off; below it the planet is right and small errors were amplified.
@@ -82,12 +86,14 @@ impl Class {
 /// The cause of a decision with a shot. `victim` is the predicted victim of a hit decision (None
 /// for approach and information shots), `observed_victim` the player the observed shot ended on,
 /// `truth_hits_victim` whether the shot flown on the true map with the players frozen would hit
-/// the predicted victim (`None`: no truth map), `paths_fitted` the belief's paths.
+/// the predicted victim (`None`: no truth map), `passed_victim` whether the observed shot crossed
+/// the place the victim stood at the decision, `paths_fitted` the belief's paths.
 pub fn classify(
     victim: Option<u32>,
     after: &Aftermath,
     observed_victim: Option<u32>,
     truth_hits_victim: Option<bool>,
+    passed_victim: bool,
     paths_fitted: usize,
 ) -> Class {
     if after.fin.is_none() {
@@ -115,9 +121,25 @@ pub fn classify(
         Some(true) => Class::TimingMismatch,
         Some(false) if paths_fitted < EARLY_PATHS => Class::EarlyBlind,
         Some(false) => Class::MapError,
-        None if victim_moved => Class::TargetGone,
+        // Without a truth map the shot itself must show that the aim was right.
+        None if victim_moved && passed_victim => Class::TargetGone,
         None => Class::MissNoTruth,
     }
+}
+
+/// Whether a path comes within `PASS_DISTANCE` of `target` anywhere along its segments.
+fn passes(path: &[Point], target: Vec2) -> bool {
+    path.windows(2).any(|pair| {
+        let [a, b] = [&pair[0], &pair[1]].map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)));
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length = dx * dx + dy * dy;
+        let along = if length > 0.0 {
+            (((target.x - a.x) * dx + (target.y - a.y) * dy) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (target.x - a.x - along * dx).hypot(target.y - a.y - along * dy) <= PASS_DISTANCE
+    })
 }
 
 /// What a map error was, from the true planet nearest the point where prediction and truth part:
@@ -297,6 +319,11 @@ fn analyse(
     let truth_hits_victim = truth_path
         .as_ref()
         .map(|t| victim.is_some_and(|v| t.termination == Termination::PlayerCollision(v)));
+    let passed_victim = after.fin.as_ref().is_some_and(|(_, path)| {
+        players
+            .iter()
+            .any(|(id, position)| Some(*id) == victim && passes(path, *position))
+    });
     let owned;
     let paths = match epoch {
         Some(paths) => paths,
@@ -307,7 +334,14 @@ fn analyse(
     };
     let lag = map_lag(data, feed, sequence);
     let (fitted, _) = super::fog::fitted_count(paths, sequence, data, &lag);
-    let class = classify(victim, &after, observed_victim, truth_hits_victim, fitted);
+    let class = classify(
+        victim,
+        &after,
+        observed_victim,
+        truth_hits_victim,
+        passed_victim,
+        fitted,
+    );
     let mut out = json!({
         "sequence": sequence,
         "class": class.name(),
@@ -511,60 +545,77 @@ mod tests {
     #[test]
     fn classes_follow_what_happened_to_our_shot_and_the_target() {
         assert_eq!(
-            classify(Some(2), &Aftermath::default(), None, None, 30),
+            classify(Some(2), &Aftermath::default(), None, None, true, 30),
             Class::NotFired
         );
         let mut died = fired(false);
         died.own_moved_after_begin = true;
         assert_eq!(
-            classify(Some(2), &died, None, Some(true), 30),
+            classify(Some(2), &died, None, Some(true), true, 30),
             Class::WeDied
         );
         assert_eq!(
-            classify(Some(2), &fired(false), None, None, 30),
+            classify(Some(2), &fired(false), None, None, true, 30),
             Class::NoFin
         );
         assert_eq!(
-            classify(Some(2), &fired(true), Some(2), None, 30),
+            classify(Some(2), &fired(true), Some(2), None, true, 30),
             Class::Hit
         );
         assert_eq!(
-            classify(Some(2), &fired(true), Some(3), None, 30),
+            classify(Some(2), &fired(true), Some(3), None, true, 30),
             Class::HitOther
         );
         assert_eq!(
-            classify(None, &fired(true), None, Some(false), 30),
+            classify(None, &fired(true), None, Some(false), true, 30),
             Class::NoPredictedHit
         );
         let mut gone = fired(true);
         gone.moved = vec![2];
         assert_eq!(
-            classify(Some(2), &gone, None, Some(true), 30),
+            classify(Some(2), &gone, None, Some(true), true, 30),
             Class::TargetGone
         );
-        assert_eq!(classify(Some(2), &gone, None, None, 30), Class::TargetGone);
+        assert_eq!(
+            classify(Some(2), &gone, None, None, true, 30),
+            Class::TargetGone
+        );
+        // A blind game: the target left, but the shot never crossed the place it had stood.
+        assert_eq!(
+            classify(Some(2), &gone, None, None, false, 30),
+            Class::MissNoTruth
+        );
         let mut moved = fired(true);
         moved.own_moved_before_begin = true;
         assert_eq!(
-            classify(Some(2), &moved, None, Some(true), 30),
+            classify(Some(2), &moved, None, Some(true), true, 30),
             Class::LaunchMoved
         );
         assert_eq!(
-            classify(Some(2), &fired(true), None, Some(true), 30),
+            classify(Some(2), &fired(true), None, Some(true), true, 30),
             Class::TimingMismatch
         );
         assert_eq!(
-            classify(Some(2), &fired(true), None, Some(false), 30),
+            classify(Some(2), &fired(true), None, Some(false), true, 30),
             Class::MapError
         );
         assert_eq!(
-            classify(Some(2), &fired(true), None, Some(false), 5),
+            classify(Some(2), &fired(true), None, Some(false), true, 5),
             Class::EarlyBlind
         );
         assert_eq!(
-            classify(Some(2), &fired(true), None, None, 30),
+            classify(Some(2), &fired(true), None, None, true, 30),
             Class::MissNoTruth
         );
+    }
+
+    #[test]
+    fn a_pass_is_measured_along_the_segments_between_samples() {
+        let path = [Point { x: 0.0, y: 0.0 }, Point { x: 40.0, y: 0.0 }];
+        assert!(passes(&path, Vec2::new(20.0, 4.9)));
+        assert!(!passes(&path, Vec2::new(20.0, 5.1)));
+        assert!(!passes(&path, Vec2::new(46.0, 0.0)));
+        assert!(!passes(&path[..1], Vec2::new(0.0, 0.0)));
     }
 
     #[test]
@@ -609,7 +660,10 @@ mod tests {
         let after = aftermath(&events, 9, 1, 8.0, -30.0);
         assert_eq!((after.begin, after.fin.is_none()), (Some(12), true));
         assert!(after.own_moved_after_begin);
-        assert_eq!(classify(Some(2), &after, None, None, 30), Class::WeDied);
+        assert_eq!(
+            classify(Some(2), &after, None, None, true, 30),
+            Class::WeDied
+        );
     }
 
     #[test]
