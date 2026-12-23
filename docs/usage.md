@@ -142,7 +142,7 @@ cargo run -- --config einsteinbot.toml
 | oracle map | `--oracle-map`, `--no-oracle-map` | `EINSTEINBOT_ORACLE_MAP` | off |
 | background target preparation | `--precompute-targets` selects legacy Newton preparation, `--no-precompute-targets` turns preparation off | `EINSTEINBOT_PRECOMPUTE_TARGETS` | progressive wave with ordinary online targeting |
 | clients | `--clients N` | `EINSTEINBOT_CLIENTS` | 1 |
-| added dummies | `--dummies N` | `EINSTEINBOT_DUMMIES` | 0 |
+| added dummies | `--dummies N` (or `--dummys N`) | `EINSTEINBOT_DUMMIES` | 0 |
 | planet count | `--planets N` | `EINSTEINBOT_PLANETS` | estimated |
 | learn planet count | `--learn-planets` | `EINSTEINBOT_LEARN_PLANETS` | off |
 | carry the learned count to the next map | `--no-carry-planets` | `EINSTEINBOT_CARRY_PLANETS` | on |

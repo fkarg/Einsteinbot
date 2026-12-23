@@ -375,7 +375,7 @@ where
             "--flex-overtake" => options.flex.overtake = true,
             "--flex-long-goodbye" => options.flex.long_goodbye = true,
             "--clients" => options.clients = Some(value(&mut args, &arg)?),
-            "--dummies" => options.dummies = Some(value(&mut args, &arg)?),
+            "--dummies" | "--dummys" => options.dummies = Some(value(&mut args, &arg)?),
             "--planets" => options.planets = Some(value(&mut args, &arg)?),
             "--learn-planets" => options.learn_planets = Some(true),
             "--no-carry-planets" => options.carry_planets = Some(false),
@@ -802,6 +802,8 @@ mod tests {
         };
         assert_eq!(config(&[]).unwrap().dummies, 0);
         let mixed = config(&["--clients", "3", "--dummies", "4"]).unwrap();
+        let alias = config(&["--clients", "3", "--dummys", "4"]).unwrap();
+        assert_eq!(alias.dummies, mixed.dummies);
         assert_eq!((mixed.clients, mixed.dummies, mixed.dummy), (3, 4, false));
         // One real client keeps its solo opening, however many dummies join it.
         assert!(
