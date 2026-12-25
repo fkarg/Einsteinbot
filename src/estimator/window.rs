@@ -123,6 +123,44 @@ pub(super) struct PathData {
     radau_weights: [f64; 4],
 }
 
+/// Test-only ceilings for the measurement model (`diagnose_measurement_ceiling`): while a thread
+/// has twins installed, `PathData::new` replaces parts of a path by its exact fp64 flight.
+#[cfg(test)]
+pub(super) mod exact_twin {
+    use super::{Point, V2};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Arm {
+        /// Exact tick positions instead of their f32 rounding.
+        pub ticks: bool,
+        /// True substep positions instead of the interpolated ones.
+        pub nodes: bool,
+        /// Sum all `2n - 1` substeps (required by `nodes`) instead of the quadrature rules.
+        pub all_nodes: bool,
+    }
+    type Key = [u32; 4];
+    type Twins = HashMap<Key, Arc<Vec<V2>>>;
+    thread_local! {
+        static INSTALLED: RefCell<Option<(Arm, Arc<Twins>)>> = const { RefCell::new(None) };
+    }
+    pub fn key(p: &[Point]) -> Key {
+        [p[0].x, p[0].y, p[1].x, p[1].y].map(f32::to_bits)
+    }
+    pub fn install(value: Option<(Arm, Arc<Twins>)>) {
+        INSTALLED.with(|cell| *cell.borrow_mut() = value);
+    }
+    pub(super) fn lookup(points: &[Point]) -> Option<(Arm, Arc<Vec<V2>>)> {
+        INSTALLED.with(|cell| {
+            let cell = cell.borrow();
+            let (arm, twins) = cell.as_ref()?;
+            Some((*arm, twins.get(&key(points)).expect("twin").clone()))
+        })
+    }
+}
+
 pub(super) fn without_duplicate_launch(points: &[Point]) -> &[Point] {
     // The engine records a debris shot's first dot without stepping it when the shot was
     // created after its slot was simulated that tick: the launch dot is then duplicated.
@@ -148,6 +186,13 @@ impl PathData {
             .iter()
             .map(|p| [f64::from(p.x), f64::from(p.y)])
             .collect();
+        #[cfg(test)]
+        let exact = exact_twin::lookup(points);
+        #[cfg(test)]
+        let ticks = match &exact {
+            Some((arm, twin)) if arm.ticks => (0..t).map(|s| twin[s * n]).collect(),
+            _ => ticks,
+        };
         let angle = angle_degrees.to_radians();
         let v0 = [velocity * angle.cos(), -velocity * angle.sin()];
         let tangents: Vec<V2> = (0..t).map(|s| tangent(&ticks, v0, s)).collect();
@@ -270,6 +315,24 @@ impl PathData {
                 far2,
                 radau_min2,
             });
+        }
+        #[cfg(test)]
+        let (mut nodes, mut floor, mut fast_max_far2) = (nodes, floor, fast_max_far2);
+        #[cfg(test)]
+        if let Some((arm, twin)) = &exact {
+            if arm.nodes {
+                nodes = twin[..=(t - 1) * n].to_vec();
+                floor.white = [vec![0.0; rows], vec![0.0; rows]];
+            }
+            if arm.ticks {
+                floor.ticks = Some([0, 1].map(|_| vec![1e-24; t]));
+            }
+            if arm.all_nodes {
+                fast_max_far2 = f64::INFINITY;
+                for row in &mut far {
+                    (row.far2, row.radau_min2) = (f64::INFINITY, f64::INFINITY);
+                }
+            }
         }
         let shape = vec![(0.0, f64::INFINITY); rows];
         let whitener = Gains::pair(&floor, &shape, 0.0);

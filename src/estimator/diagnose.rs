@@ -13,6 +13,7 @@ use super::work::TEST_THREADS;
 use super::*;
 use crate::event_store::EventLog;
 use crate::protocol::{Planet, RecordedEvent};
+use std::collections::{HashMap, HashSet};
 
 struct Case {
     name: String,
@@ -448,4 +449,235 @@ fn quality(case: &Case, n: usize, theta: &[[f64; 3]]) -> String {
         recall(2.0),
         recall(15.0),
     )
+}
+
+/// One recorded launch flown again in fp64 on the disclosed planets.
+struct Twin {
+    obs: ShotObservation,
+    /// Exact position after every substep, the launch included.
+    substeps: Arc<Vec<[f64; 2]>>,
+}
+
+/// The server's integrator (`stepIntegrate` in NewtonWars `simulation.c`) from the recorded
+/// launch point for at most the recorded number of ticks, ending at the first planet hit.
+fn fly(truth: &[Planet], recorded: &ShotObservation, n: usize) -> Option<Twin> {
+    let points = window::without_duplicate_launch(&recorded.points);
+    let ticks = points.len().checked_sub(2)?;
+    let acc = |p: [f64; 2]| {
+        truth.iter().fold([0.0; 2], |a, q| {
+            let d = [q.x - p[0], q.y - p[1]];
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            [0, 1].map(|i| a[i] + d[i] / l * (q.mass / (l * l)))
+        })
+    };
+    let (angle, h) = (recorded.angle_degrees.to_radians(), 1.0 / n as f64);
+    let mut v = [
+        recorded.velocity * angle.cos(),
+        -recorded.velocity * angle.sin(),
+    ];
+    let mut p = [f64::from(points[0].x), f64::from(points[0].y)];
+    let mut a = acc(p);
+    let mut substeps = vec![p];
+    'flight: for _ in 0..ticks {
+        for _ in 0..n {
+            p = [0, 1].map(|i| p[i] + v[i] * h + a[i] * (0.5 * h * h));
+            let b = acc(p);
+            v = [0, 1].map(|i| v[i] + (a[i] + b[i]) * (0.5 * h));
+            a = b;
+            substeps.push(p);
+            if (truth.iter()).any(|q| (q.x - p[0]).hypot(q.y - p[1]) <= q.radius) {
+                break 'flight;
+            }
+        }
+    }
+    // The regular ticks, then the untimed terminal point that every consumer drops.
+    let regular = (substeps.len() - 1) / n + 1;
+    let round = |p: [f64; 2]| Point {
+        x: p[0] as f32,
+        y: p[1] as f32,
+    };
+    let mut points: Vec<Point> = (0..regular).map(|s| round(substeps[s * n])).collect();
+    points.push(round(*substeps.last()?));
+    (regular >= 8).then(|| Twin {
+        obs: ShotObservation {
+            points,
+            ..recorded.clone()
+        },
+        substeps: Arc::new(substeps),
+    })
+}
+
+/// How much better could the map get with a perfect model of the f32 rounding, or with the true
+/// positions between ticks? Real launches from captures, flown again in fp64, give the
+/// production estimator the same flights with parts of the measurement made exact.
+/// `GAMES` (capture ids, first map each), `CHECKS` (paths at which to score), `WORKERS`, `ARMS`.
+#[test]
+#[ignore]
+fn diagnose_measurement_ceiling() {
+    use super::window::exact_twin::{self, Arm};
+    use crate::simulation::simulate_corrected_targeting_shot;
+    let arm = |ticks, nodes, all_nodes| Arm {
+        ticks,
+        nodes,
+        all_nodes,
+    };
+    let arms = [
+        ("production", arm(false, false, false)),
+        ("all_nodes", arm(false, false, true)),
+        ("exact_ticks", arm(true, false, true)),
+        ("exact_between", arm(false, true, true)),
+        ("exact_both", arm(true, true, true)),
+    ];
+    TEST_THREADS.store(1, Ordering::Relaxed);
+    let world = WorldParameters::default();
+    let checks = env_list("CHECKS", "16,32");
+    let most = *checks.iter().max().unwrap();
+    let held_out = 60;
+    let games: Vec<(usize, Vec<Planet>, Vec<Twin>)> = env_list("GAMES", "33,60")
+        .into_iter()
+        .map(|id| {
+            let db = rusqlite::Connection::open_with_flags(
+                "einsteinbot.sqlite3",
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut query = db
+                .prepare("SELECT event_json FROM events WHERE capture_id = ?1 AND event_type IN ('planets', 'shot_fin') ORDER BY sequence")
+                .unwrap();
+            let mut rows = query.query([id as i64]).unwrap();
+            let (mut truth, mut twins, mut keys) = (vec![], vec![], HashSet::new());
+            let mut off = vec![];
+            while let Some(row) = rows.next().unwrap() {
+                let text: String = row.get(0).unwrap();
+                let RecordedEvent::Inbound(event) = serde_json::from_str(&text).unwrap() else {
+                    continue;
+                };
+                match &event {
+                    ServerEvent::Planets { planets } if truth.is_empty() => truth = planets.clone(),
+                    ServerEvent::Planets { planets } if *planets != truth => break,
+                    ServerEvent::ShotFin { .. } if !truth.is_empty() => {
+                        let recorded = ShotObservation::try_from(&event).unwrap();
+                        let Some(twin) = fly(&truth, &recorded, world.substeps_per_tick) else {
+                            continue;
+                        };
+                        if keys.insert(exact_twin::key(&twin.obs.points)) {
+                            let real = window::without_duplicate_launch(&recorded.points);
+                            off.push(
+                                (twin.obs.points.iter().zip(real).take(8))
+                                    .map(|(a, b)| f64::from((a.x - b.x).hypot(a.y - b.y)))
+                                    .fold(0.0, f64::max),
+                            );
+                            twins.push(twin);
+                        }
+                    }
+                    _ => {}
+                }
+                if twins.len() == most + held_out {
+                    break;
+                }
+            }
+            assert!(
+                twins.len() > most,
+                "capture {id}: only {} usable paths",
+                twins.len()
+            );
+            off.sort_by(f64::total_cmp);
+            println!(
+                "GAME {id} twins={} deviation from recording over 8 ticks: median={:.1e} p90={:.1e}",
+                twins.len(),
+                off[off.len() / 2],
+                off[off.len() * 9 / 10]
+            );
+            (id, truth, twins)
+        })
+        .collect();
+    let wanted = env_list("ARMS", "0,1,2,3,4");
+    let jobs: Vec<(usize, usize)> = (0..games.len())
+        .flat_map(|g| wanted.iter().map(move |&a| (g, a)))
+        .collect();
+    work::par_map(&jobs, env_list("WORKERS", "8")[0], |&(g, a)| {
+        let (id, truth, twins) = &games[g];
+        let (label, arm) = arms[a];
+        let started = Instant::now();
+        let map: HashMap<_, _> = twins
+            .iter()
+            .map(|t| (exact_twin::key(&t.obs.points), t.substeps.clone()))
+            .collect();
+        exact_twin::install(Some((arm, Arc::new(map))));
+        let mut estimator = Estimator::new(Settings {
+            slice_ceiling: None,
+            audit_enabled: false,
+            threads: 1,
+            ..Settings::default()
+        });
+        let never = AtomicBool::new(false);
+        for (i, twin) in twins[..most.min(twins.len())].iter().enumerate() {
+            estimator.observe(
+                &ServerEvent::ShotFin {
+                    player_id: twin.obs.player_id,
+                    angle: twin.obs.angle_degrees,
+                    velocity: twin.obs.velocity,
+                    points: twin.obs.points.clone(),
+                },
+                &never,
+            );
+            estimator.settle(&never);
+            if !checks.contains(&(i + 1)) {
+                continue;
+            }
+            let belief = estimator.belief().unwrap();
+            let found = &belief.map.planets;
+            // Distance of every truth planet to the nearest found one.
+            let mut near: Vec<f64> = truth
+                .iter()
+                .map(|t| {
+                    (found.iter().map(|p| (p.x - t.x).hypot(p.y - t.y)))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .collect();
+            near.sort_by(f64::total_cmp);
+            let recall = |limit: f64| near.iter().filter(|d| **d <= limit).count();
+            // Later launches of the same game, flown on the belief as the aiming code does.
+            // A shot is good while it stays within a player radius (4 units) of the true flight.
+            let mut worst: Vec<f64> = twins[most..]
+                .iter()
+                .map(|t| {
+                    let regular = t.obs.points.len() - 1;
+                    let predicted = simulate_corrected_targeting_shot(
+                        &belief.map,
+                        belief.residual_correction.as_ref(),
+                        &t.obs,
+                        world,
+                        regular,
+                        &[],
+                        0.0,
+                    )
+                    .unwrap();
+                    if predicted.points.len() < regular {
+                        return f64::INFINITY;
+                    }
+                    (predicted.points.iter().zip(&t.obs.points[..regular]))
+                        .map(|(a, b)| f64::from((a.x - b.x).hypot(a.y - b.y)))
+                        .fold(0.0, f64::max)
+                })
+                .collect();
+            worst.sort_by(f64::total_cmp);
+            println!(
+                "ARM {label} game={id} n={} k={} rec2={} rec15={} pos_err={:.3e} good={}/{} worst_med={:.3e} worst_q25={:.3e} scale={:.1e} white={:.1e} secs={:.1}",
+                i + 1,
+                found.len(),
+                recall(2.0),
+                recall(15.0),
+                near[recall(15.0) / 2],
+                worst.iter().filter(|d| **d <= 4.0).count(),
+                worst.len(),
+                worst[worst.len() / 2],
+                worst[worst.len() / 4],
+                estimator.model.scale,
+                estimator.model.white,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        exact_twin::install(None);
+    });
 }
