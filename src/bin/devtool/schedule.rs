@@ -353,6 +353,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             .count();
         (planets.len(), hit)
     };
+    // Median and largest distance of a true planet to the nearest one of the published map.
+    let position_error = |e: &Estimator| {
+        let planets = &e.belief()?.map.planets;
+        let mut errors: Vec<f64> = (world.truth.iter())
+            .map(|t| {
+                (planets.iter().map(|p| (p.x - t.x).hypot(p.y - t.y))).fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        errors.sort_by(f64::total_cmp);
+        Some([*errors.get(errors.len() / 2)?, *errors.last()?])
+    };
     let t0 = Instant::now();
     let cpu0 = crate::eval::cpu_seconds();
     // The live map's `observe` sets the flag when a path is queued; here a timer sets it at each
@@ -417,6 +428,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             pending_at_arrival += usize::from(estimator.search_pending());
             record_work(&estimator);
         }
+        // What an aim just before this arrival used.
+        let error = position_error(&estimator);
         record(observe_path(
             &mut estimator,
             world.events[cursor..index].iter().map(|ev| &ev.event),
@@ -429,7 +442,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let (k, hit) = recall(&estimator);
         println!(
             "{}",
-            json!({"path": n + 1, "publish_lag_ms": lag, "t_ms": t0.elapsed().as_secs_f64() * 1e3, "k": k, "recall2": hit})
+            json!({"path": n + 1, "publish_lag_ms": lag, "t_ms": t0.elapsed().as_secs_f64() * 1e3, "k": k, "recall2": hit, "position_error": error, "full_refits": completions.len()})
         );
     }
     timer

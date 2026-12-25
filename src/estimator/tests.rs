@@ -1414,3 +1414,56 @@ fn a_refresh_takes_the_refit_back_into_the_maintained_map() {
     assert_eq!(refreshed.maintained_planets(), published(&refreshed));
     assert_ne!(kept.maintained_planets(), published(&kept));
 }
+
+/// A settled map only records the paths it explains. A path it does not explain brings a refit, and
+/// when that does not explain it either, ordinary work resumes.
+#[test]
+fn a_settled_map_is_only_reopened_by_a_path_it_cannot_explain() {
+    let (planets, shots) = synthetic_world(7001, 4, 40);
+    let truth = PlanetMap { planets };
+    let hour = Some(Duration::from_secs(3600));
+    let mut est = Estimator::new(Settings {
+        slice_ceiling: hour,
+        settled_refit: hour,
+        threads: 1,
+        ..Settings::default()
+    });
+    let stop = AtomicBool::new(false);
+    let observe = |est: &mut Estimator, event: &ServerEvent| {
+        est.observe(event, &stop);
+    };
+    let settle = |est: &mut Estimator| {
+        est.settle(&AtomicBool::new(false));
+    };
+    for shot in &shots {
+        let event = ServerEvent::ShotFin {
+            player_id: shot.player_id,
+            angle: shot.angle_degrees,
+            velocity: shot.velocity,
+            points: shot.points.clone(),
+        };
+        observe(&mut est, &event);
+        settle(&mut est);
+    }
+    let map = est.maintained_planets();
+    assert_eq!(map.len(), truth.planets.len());
+    let recorded = est.slice_stops().settled_paths;
+    let start = (900.0, 500.0);
+    observe(&mut est, &shot_in(&truth, start, 77.0, 9.0));
+    assert_eq!(est.slice_stops().settled_paths, recorded + 1);
+    assert_eq!(est.slice_stops().doubted_paths, 0);
+    assert!(!est.search_pending());
+    assert_eq!(est.maintained_planets(), map);
+
+    let mut more = truth.clone();
+    more.planets.push(planet_at([960.0, 380.0, 25.0]));
+    observe(&mut est, &shot_in(&more, start, 77.0, 9.0));
+    assert_eq!(est.slice_stops().doubted_paths, 1);
+    assert_eq!(est.maintained_planets(), map);
+    assert!(est.search_pending());
+    settle(&mut est);
+    assert_eq!(est.slice_stops().unsettled, 1);
+    let recorded = est.slice_stops().settled_paths;
+    observe(&mut est, &shot_in(&truth, start, 80.0, 9.0));
+    assert_eq!(est.slice_stops().settled_paths, recorded);
+}

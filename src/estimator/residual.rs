@@ -217,7 +217,7 @@ impl ResidualCorrection {
 }
 
 /// Largest process sd anywhere under `noise` (0 without an admissible region).
-fn peak_sd(noise: &Noise) -> f64 {
+pub(super) fn peak_sd(noise: &Noise) -> f64 {
     if noise.rho0 <= 0.0 || !noise.rho0.is_finite() {
         return 0.0;
     }

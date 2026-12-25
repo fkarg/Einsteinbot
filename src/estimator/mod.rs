@@ -71,6 +71,9 @@ use std::time::{Duration, Instant};
 use window::PathData;
 use work::{Stats, cores};
 
+/// No refit is forced to its end before this: planets are still being found then, and a long refit
+/// holds that up.
+const UNCUT_REFITS_FROM: Duration = Duration::from_secs(20);
 /// Default cap on the number of planets in a map when the count is not known: the top of the
 /// count prior's plausible range (24 + 2 sd). Raised from 24 once overlapping planets were
 /// excluded (P21): with them excluded, caps 24, 32 and 64 gave the same maps on 24-planet replays,
@@ -286,6 +289,15 @@ pub struct Settings {
     /// shapes the published map. Taking every refit back finds planets sooner but also adds
     /// planets that do not exist, some of them for the rest of the map.
     pub refresh_every: Option<usize>,
+    /// Once a refit taken back leaves quiet noise, the map is settled: new paths are only recorded,
+    /// without local adjustment or search, and a refit follows after this long. Local adjustments
+    /// use thinned rows and undo the refit's accuracy. A path the settled map does not explain
+    /// brings the refit forward; ordinary work resumes if the refit does not explain it either.
+    /// An unsettled map gets a refit that nothing cuts after this long, from `UNCUT_REFITS_FROM`
+    /// on. `None`, or without a `slice_ceiling` (replays that must not depend on the clock): every
+    /// path is adjusted to and searched on.
+    #[serde(rename = "settled_refit_ms", with = "tuning::optional_ms")]
+    pub settled_refit: Option<Duration>,
     /// Allow a quiet slice to test a planet contradicted by paths or spawns.
     pub targeted_removal: bool,
     /// Spend the first quiet check after this many ordinary slices, if possible.
@@ -318,6 +330,7 @@ impl Default for Settings {
             slices_per_path: DEFAULT_SLICES_PER_PATH,
             recovery_slices: 24,
             refresh_every: Some(16),
+            settled_refit: Some(Duration::from_secs(3)),
             targeted_removal: true,
             removal_after_slices: None,
             spawn_removal: SpawnRemoval::Off,
@@ -330,6 +343,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The refit interval of a settled map, if this estimator settles maps.
+    fn settling(&self) -> Option<Duration> {
+        self.slice_ceiling.and(self.settled_refit)
+    }
+
     /// The planet cap: the known count, else `max_planets`.
     pub fn cap(&self) -> usize {
         self.planets.unwrap_or(self.max_planets)
@@ -393,6 +411,14 @@ pub struct Estimator {
     paths_since_polish: usize,
     /// Paths at the last refresh (`Settings::refresh_every`).
     refreshed_at: usize,
+    /// The map of the last refresh; the map is settled while it is still the maintained one.
+    refreshed: Vec<[f64; 3]>,
+    /// When that was.
+    refreshed_when: Option<Instant>,
+    /// The first path the settled map did not explain, until the next refit.
+    doubtful: Option<usize>,
+    /// When the first work on this map began.
+    begun: Option<Instant>,
     /// Why the search has work left, if it has.
     limit: Option<SearchLimit>,
     pub settings: Settings,
@@ -464,6 +490,11 @@ pub struct PolishWork {
 /// measurements (each slice or cut refit counts once).
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct SliceStops {
+    /// Paths recorded without adjusting a settled map (`Settings::settled_refit`).
+    pub settled_paths: u64,
+    /// Paths it did not explain, and how often a refit did not either.
+    pub doubted_paths: u64,
+    pub unsettled: u64,
     pub removal_checks: u64,
     pub early_checks: u64,
     pub removal_trials: u64,
@@ -541,6 +572,10 @@ impl Default for Estimator {
             polish_due: false,
             paths_since_polish: 0,
             refreshed_at: 0,
+            refreshed: Vec::new(),
+            doubtful: None,
+            begun: None,
+            refreshed_when: None,
             limit: None,
             settings: Settings::default(),
             stats: Stats::default(),
@@ -674,6 +709,7 @@ impl Estimator {
             return None;
         }
         let before = self.searched;
+        let mut settled = self.settings.settling().is_some();
         self.stats = Stats::default();
         for (part, elapsed) in self.pending_timings.drain(..) {
             self.stats.add(part, elapsed);
@@ -706,11 +742,28 @@ impl Estimator {
             let slice = self
                 .settings
                 .slice(cancelled, &never, &self.stats, &noise, &self.spawns);
+            let kept = settled
+                && self.search.idle()
+                && !self.refreshed.is_empty()
+                && self.search.theta == self.refreshed;
+            settled = kept;
+            if kept
+                && self.doubtful.is_none()
+                && !self.search.explains(&self.shots[self.searched], &noise)
+            {
+                self.doubtful = Some(self.searched);
+                self.slice_stops.doubted_paths += 1;
+            }
             if let Some(done) = self.search.pending_joint() {
                 self.slice_stops.arrivals_during_joint += 1;
                 self.slice_stops.reopened_fits += done as u64;
             }
-            self.search.add_path(&self.shots[self.searched], &slice);
+            if settled {
+                self.search.record_path(&self.shots[self.searched]);
+                self.slice_stops.settled_paths += 1;
+            } else {
+                self.search.add_path(&self.shots[self.searched], &slice);
+            }
             if let Some(contact) = &self.shots[self.searched].contact {
                 std::sync::Arc::make_mut(&mut self.impact_contacts).insert(contact.point.clone());
             }
@@ -720,9 +773,14 @@ impl Estimator {
                 return None;
             }
         }
-        self.slices_left = self.settings.slices_per_path;
-        self.recovery_used = 0;
-        self.polish_due = true;
+        if !settled {
+            self.slices_left = self.settings.slices_per_path;
+            self.recovery_used = 0;
+        }
+        self.polish_due |= !settled
+            || self.doubtful.is_some()
+            || (self.refreshed_when.zip(self.settings.settling()))
+                .is_some_and(|(at, after)| at.elapsed() >= after);
         self.limit = (!self.search.idle()).then_some(SearchLimit::WorkBudget);
         if self.settings.search.sparse_bridge
             && self.search.theta.len() < self.settings.cap()
@@ -1008,7 +1066,14 @@ impl Estimator {
         } else {
             POLISH_STARVED_PATHS
         };
-        let starved = polish_ready && self.paths_since_polish >= force_after;
+        let begun = *self.begun.get_or_insert_with(Instant::now);
+        let uncut = polish_ready
+            && (self.doubtful.is_some()
+                || self.settings.settling().is_some_and(|after| {
+                    begun.elapsed() >= UNCUT_REFITS_FROM
+                        && self.refreshed_when.is_none_or(|at| at.elapsed() >= after)
+                }));
+        let starved = uncut || polish_ready && self.paths_since_polish >= force_after;
         let recovering = !aim_pressure && self.recovery_pending();
         if recovering || (!starved && !self.search.idle() && self.slices_left > 0) {
             // Never delay an arrival, an aim, or a starved polish. Borrow
@@ -1107,7 +1172,9 @@ impl Estimator {
             let noise = self.noise();
             noise::apply(&mut self.shots, &noise);
             // A starved refit is not pre-empted by paths, but every refit keeps the wall ceiling.
-            let deadline = self.settings.slice_ceiling.map(|ceiling| started + ceiling);
+            let deadline = (self.settings.slice_ceiling)
+                .filter(|_| !uncut)
+                .map(|ceiling| started + ceiling);
             let never = AtomicBool::new(false);
             let preempt = if starved { &never } else { preempt };
             let full = Fit::new(
@@ -1186,11 +1253,12 @@ impl Estimator {
                 .max(self.paths_since_polish);
             self.paths_since_polish = 0;
             let belief = self.publish(&theta, evidence, true);
-            if self
-                .settings
-                .refresh_every
-                .is_some_and(|every| self.shots.len() >= self.refreshed_at + every)
-                && self.search.idle()
+            if (self.doubtful.is_some()
+                || self
+                    .settings
+                    .refresh_every
+                    .is_some_and(|every| self.shots.len() >= self.refreshed_at + every))
+                && (self.search.idle() || uncut)
                 && !theta.is_empty()
             {
                 self.refresh(theta);
@@ -1205,7 +1273,10 @@ impl Estimator {
     /// too large and later refits trust the paths too little.
     fn refresh(&mut self, theta: Vec<[f64; 3]>) {
         self.refreshed_at = self.shots.len();
-        self.search.theta = theta;
+        self.refreshed_when = Some(Instant::now());
+        let searching = !self.search.idle();
+        let refreshed = theta.clone();
+        self.search.replace(theta);
         // Its key is the map just replaced.
         self.polish = None;
         let planets = self.maintained_planets();
@@ -1218,6 +1289,22 @@ impl Estimator {
         // Oldest first: the next path replaces the oldest.
         self.series.reverse();
         self.model = noise::estimate(&self.series, None);
+        if self.settings.settling().is_none() {
+            return;
+        }
+        let noise = self.noise_for(&planets);
+        let doubtful = self.doubtful.take();
+        let explained = doubtful.is_none_or(|k| self.search.explains(&self.shots[k], &noise));
+        if explained && residual::peak_sd(&noise) < residual::GATE_ACCELERATION {
+            self.refreshed = refreshed;
+        } else {
+            self.slice_stops.unsettled += u64::from(!self.refreshed.is_empty());
+            self.refreshed.clear();
+            if searching || !explained {
+                self.search.resume();
+                self.slices_left = self.settings.slices_per_path;
+            }
+        }
     }
 
     /// Run `step` until nothing is pending; the latest published belief if any was.

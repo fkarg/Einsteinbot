@@ -82,3 +82,11 @@ From 78 recorded 60 s matches:
 
 - **A cheaper first blind shot.** Shots in the first two seconds kill 4–12 % of the time, but cost only about 17 energy per bot. That is at most 0.9 kills a match, too little for 80 matches to show.
 - **A faster first shot after a respawn.** Its median delay is 68 ms, and 2 % of lives end without a shot.
+
+## Settled maps in live play
+
+Once its map is finished, the bot only records new paths and refits every 3 s (`settled_refit`). Replays show a far more accurate late map for about a third of the estimator's CPU, but no live match has measured kills. Compare a build of the commit that added it (Var) with one of its parent (Base). `scripts/queue/builds.py` writes the line-ups. Use full rounds, since the map settles after 20 to 40 s, and several cores per bot, because with one core bots aim mostly on sparse maps.
+
+| # | Question | Line-up, seed | Time | Expected | If yes | If no |
+| --- | --- | --- | ---: | --- | --- | --- |
+| 9 | Do settled maps cost kills? | `roster-builds`, 83000, 24 with `--seconds 300`, one match at a time | 2 h | 0 to +2, most of it in the last two thirds | Level or better: keep | Clearly worse: set `settled_refit` to `None` and look for shots on a map that was wrong while settled |

@@ -61,6 +61,9 @@ pub(super) const REMOVAL_EVALUATIONS: u64 = 24;
 pub(super) const LOCAL_RADIUS: f64 = 100.0;
 /// Evaluations of a local refit.
 pub(super) const LOCAL_EVALUATIONS: u64 = 300;
+/// Whitened squares per row up to which a settled map counts as explaining a path (1 on average
+/// for a correct map).
+const EXPLAINED_CHI2_PER_ROW: f64 = 2.0;
 /// Alone fits per batch (a batch is the unit between wall-clock checks).
 const BATCH: usize = 8;
 /// A joint partial that is still improving after this many slices of work counts as finished.
@@ -713,6 +716,12 @@ impl Search {
         self.cap_trial_done = false;
     }
 
+    /// Replace the map by its own full-row refit and drop the search pending on the old one.
+    pub(super) fn replace(&mut self, theta: Vec<[f64; 3]>) {
+        self.theta = theta;
+        self.finish();
+    }
+
     /// Adopt a proposal map and run a death check first to prune any unsupported planet.
     pub(super) fn adopt_with_deaths(&mut self, theta: Vec<[f64; 3]>) {
         let non_empty = !theta.is_empty();
@@ -838,9 +847,7 @@ impl Search {
     /// they were.
     pub(super) fn add_path(&mut self, shot: &Shot, slice: &Slice) {
         self.pressured = slice.tuning.adaptive_joint && self.pending;
-        self.rows.append(self.paths.len(), shot);
-        self.paths.push(shot.clone());
-        self.contacts.extend(shot.contact.clone());
+        self.record_path(shot);
         let near = |t: &[f64; 3]| {
             shot.path.as_ref().is_some_and(|p| {
                 (0..p.row_count()).any(|r| {
@@ -879,6 +886,11 @@ impl Search {
         {
             self.contact_path = Some(self.paths.len() - 1);
         }
+        self.resume();
+    }
+
+    /// Search again on the evidence there is.
+    pub(super) fn resume(&mut self) {
         self.pending = true;
         self.seeded = false;
         self.cap_trial_done = false;
@@ -886,6 +898,27 @@ impl Search {
             partial.done = false;
             partial.rounds = 0;
         }
+    }
+
+    /// Whether the map explains `shot` as well as the noise allows, its contact included.
+    pub(super) fn explains(&self, shot: &Shot, noise: &Noise) -> bool {
+        let Some(path) = &shot.path else {
+            return unmatched_contact(shot, &self.theta).is_none();
+        };
+        let rows = 2 * path.row_count();
+        let shot = super::noise::with_noise(std::slice::from_ref(shot), noise);
+        let never = AtomicBool::new(false);
+        let chi2 = Fit::new(&shot, WorldParameters::default(), &never, false, vec![])
+            .trajectory_chi2(&self.theta);
+        chi2 <= EXPLAINED_CHI2_PER_ROW * rows as f64
+            && unmatched_contact(&shot[0], &self.theta).is_none()
+    }
+
+    /// Keep a path as evidence without adjusting the map to it.
+    pub(super) fn record_path(&mut self, shot: &Shot) {
+        self.rows.append(self.paths.len(), shot);
+        self.paths.push(shot.clone());
+        self.contacts.extend(shot.contact.clone());
     }
 
     /// Test a contradicted planet on the same thinned rows, noise and contacts.
