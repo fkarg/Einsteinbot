@@ -9,6 +9,7 @@
 //! `LIVE` (default 40,36,33) the live captures (`-` for none), `PATHS` (default 8) the number of
 //! paths (live captures get one more), `THREADS` the thread limit.
 use super::fit::{Fit, planet_at, theta_of};
+use super::window::exact_twin::{self, Arm};
 use super::work::TEST_THREADS;
 use super::*;
 use crate::event_store::EventLog;
@@ -458,38 +459,55 @@ struct Twin {
     substeps: Arc<Vec<[f64; 2]>>,
 }
 
-/// The server's integrator (`stepIntegrate` in NewtonWars `simulation.c`) from the recorded
-/// launch point for at most the recorded number of ticks, ending at the first planet hit.
-fn fly(truth: &[Planet], recorded: &ShotObservation, n: usize) -> Option<Twin> {
-    let points = window::without_duplicate_launch(&recorded.points);
-    let ticks = points.len().checked_sub(2)?;
+/// The server's integrator (`stepIntegrate` in NewtonWars `simulation.c`): the position after
+/// every substep, launch included, up to the first planet hit, the margin or `ticks` ticks.
+fn integrate(
+    planets: &[Planet],
+    start: [f64; 2],
+    angle_degrees: f64,
+    velocity: f64,
+    ticks: usize,
+) -> Vec<[f64; 2]> {
+    let world = WorldParameters::default();
+    let n = world.substeps_per_tick;
     let acc = |p: [f64; 2]| {
-        truth.iter().fold([0.0; 2], |a, q| {
+        planets.iter().fold([0.0; 2], |a, q| {
             let d = [q.x - p[0], q.y - p[1]];
             let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
             [0, 1].map(|i| a[i] + d[i] / l * (q.mass / (l * l)))
         })
     };
-    let (angle, h) = (recorded.angle_degrees.to_radians(), 1.0 / n as f64);
-    let mut v = [
-        recorded.velocity * angle.cos(),
-        -recorded.velocity * angle.sin(),
-    ];
-    let mut p = [f64::from(points[0].x), f64::from(points[0].y)];
+    let (angle, h) = (angle_degrees.to_radians(), 1.0 / n as f64);
+    let mut v = [velocity * angle.cos(), -velocity * angle.sin()];
+    let mut p = start;
     let mut a = acc(p);
     let mut substeps = vec![p];
-    'flight: for _ in 0..ticks {
-        for _ in 0..n {
-            p = [0, 1].map(|i| p[i] + v[i] * h + a[i] * (0.5 * h * h));
-            let b = acc(p);
-            v = [0, 1].map(|i| v[i] + (a[i] + b[i]) * (0.5 * h));
-            a = b;
-            substeps.push(p);
-            if (truth.iter()).any(|q| (q.x - p[0]).hypot(q.y - p[1]) <= q.radius) {
-                break 'flight;
-            }
+    let extent = [world.battlefield_width, world.battlefield_height];
+    for _ in 0..ticks * n {
+        p = [0, 1].map(|i| p[i] + v[i] * h + a[i] * (0.5 * h * h));
+        let b = acc(p);
+        v = [0, 1].map(|i| v[i] + (a[i] + b[i]) * (0.5 * h));
+        a = b;
+        substeps.push(p);
+        if (planets.iter()).any(|q| (q.x - p[0]).hypot(q.y - p[1]) <= q.radius)
+            || (0..2).any(|i| p[i] < -world.margin || p[i] > extent[i] + world.margin)
+        {
+            break;
         }
     }
+    substeps
+}
+
+/// `recorded` flown again on the disclosed planets, for at most its recorded number of ticks.
+fn fly(truth: &[Planet], recorded: &ShotObservation, n: usize) -> Option<Twin> {
+    let points = window::without_duplicate_launch(&recorded.points);
+    let substeps = integrate(
+        truth,
+        [f64::from(points[0].x), f64::from(points[0].y)],
+        recorded.angle_degrees,
+        recorded.velocity,
+        points.len().checked_sub(2)?,
+    );
     // The regular ticks, then the untimed terminal point that every consumer drops.
     let regular = (substeps.len() - 1) / n + 1;
     let round = |p: [f64; 2]| Point {
@@ -507,6 +525,60 @@ fn fly(truth: &[Planet], recorded: &ShotObservation, n: usize) -> Option<Twin> {
     })
 }
 
+/// The disclosed planets and the first `limit` distinct launches, flown again, of the first map
+/// of capture `id`.
+fn load_twins(id: usize, limit: usize) -> (Vec<Planet>, Vec<Twin>) {
+    let world = WorldParameters::default();
+    let db = rusqlite::Connection::open_with_flags(
+        "einsteinbot.sqlite3",
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut query = db
+                .prepare("SELECT event_json FROM events WHERE capture_id = ?1 AND event_type IN ('planets', 'shot_fin') ORDER BY sequence")
+                .unwrap();
+    let mut rows = query.query([id as i64]).unwrap();
+    let (mut truth, mut twins, mut keys) = (vec![], vec![], HashSet::new());
+    let mut off = vec![];
+    while let Some(row) = rows.next().unwrap() {
+        let text: String = row.get(0).unwrap();
+        let RecordedEvent::Inbound(event) = serde_json::from_str(&text).unwrap() else {
+            continue;
+        };
+        match &event {
+            ServerEvent::Planets { planets } if truth.is_empty() => truth = planets.clone(),
+            ServerEvent::Planets { planets } if *planets != truth => break,
+            ServerEvent::ShotFin { .. } if !truth.is_empty() => {
+                let recorded = ShotObservation::try_from(&event).unwrap();
+                let Some(twin) = fly(&truth, &recorded, world.substeps_per_tick) else {
+                    continue;
+                };
+                if keys.insert(exact_twin::key(&twin.obs.points)) {
+                    let real = window::without_duplicate_launch(&recorded.points);
+                    off.push(
+                        (twin.obs.points.iter().zip(real).take(8))
+                            .map(|(a, b)| f64::from((a.x - b.x).hypot(a.y - b.y)))
+                            .fold(0.0, f64::max),
+                    );
+                    twins.push(twin);
+                }
+            }
+            _ => {}
+        }
+        if twins.len() == limit {
+            break;
+        }
+    }
+    off.sort_by(f64::total_cmp);
+    println!(
+        "GAME {id} twins={} deviation from recording over 8 ticks: median={:.1e} p90={:.1e}",
+        twins.len(),
+        off[off.len() / 2],
+        off[off.len() * 9 / 10]
+    );
+    (truth, twins)
+}
+
 /// How much better could the map get with a perfect model of the f32 rounding, or with the true
 /// positions between ticks? Real launches from captures, flown again in fp64, give the
 /// production estimator the same flights with parts of the measurement made exact.
@@ -514,7 +586,6 @@ fn fly(truth: &[Planet], recorded: &ShotObservation, n: usize) -> Option<Twin> {
 #[test]
 #[ignore]
 fn diagnose_measurement_ceiling() {
-    use super::window::exact_twin::{self, Arm};
     use crate::simulation::simulate_corrected_targeting_shot;
     let arm = |ticks, nodes, all_nodes| Arm {
         ticks,
@@ -536,58 +607,8 @@ fn diagnose_measurement_ceiling() {
     let games: Vec<(usize, Vec<Planet>, Vec<Twin>)> = env_list("GAMES", "33,60")
         .into_iter()
         .map(|id| {
-            let db = rusqlite::Connection::open_with_flags(
-                "einsteinbot.sqlite3",
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let mut query = db
-                .prepare("SELECT event_json FROM events WHERE capture_id = ?1 AND event_type IN ('planets', 'shot_fin') ORDER BY sequence")
-                .unwrap();
-            let mut rows = query.query([id as i64]).unwrap();
-            let (mut truth, mut twins, mut keys) = (vec![], vec![], HashSet::new());
-            let mut off = vec![];
-            while let Some(row) = rows.next().unwrap() {
-                let text: String = row.get(0).unwrap();
-                let RecordedEvent::Inbound(event) = serde_json::from_str(&text).unwrap() else {
-                    continue;
-                };
-                match &event {
-                    ServerEvent::Planets { planets } if truth.is_empty() => truth = planets.clone(),
-                    ServerEvent::Planets { planets } if *planets != truth => break,
-                    ServerEvent::ShotFin { .. } if !truth.is_empty() => {
-                        let recorded = ShotObservation::try_from(&event).unwrap();
-                        let Some(twin) = fly(&truth, &recorded, world.substeps_per_tick) else {
-                            continue;
-                        };
-                        if keys.insert(exact_twin::key(&twin.obs.points)) {
-                            let real = window::without_duplicate_launch(&recorded.points);
-                            off.push(
-                                (twin.obs.points.iter().zip(real).take(8))
-                                    .map(|(a, b)| f64::from((a.x - b.x).hypot(a.y - b.y)))
-                                    .fold(0.0, f64::max),
-                            );
-                            twins.push(twin);
-                        }
-                    }
-                    _ => {}
-                }
-                if twins.len() == most + held_out {
-                    break;
-                }
-            }
-            assert!(
-                twins.len() > most,
-                "capture {id}: only {} usable paths",
-                twins.len()
-            );
-            off.sort_by(f64::total_cmp);
-            println!(
-                "GAME {id} twins={} deviation from recording over 8 ticks: median={:.1e} p90={:.1e}",
-                twins.len(),
-                off[off.len() / 2],
-                off[off.len() * 9 / 10]
-            );
+            let (truth, twins) = load_twins(id, most + held_out);
+            assert!(twins.len() > most, "capture {id}: too few usable paths");
             (id, truth, twins)
         })
         .collect();
@@ -680,4 +701,376 @@ fn diagnose_measurement_ceiling() {
         }
         exact_twin::install(None);
     });
+}
+
+/// Substep positions between the received ticks under `planets`, using nothing the bot lacks: per
+/// tick interval the integrator's recurrence `x[m+1] - 2 x[m] + x[m-1] = h^2 a(x[m])` with both
+/// ends at the received ticks, solved by fixed-point iteration from the chord.
+fn between_ticks(planets: &[Planet], points: &[Point], n: usize) -> Vec<[f64; 2]> {
+    let map = PlanetMap {
+        planets: planets.to_vec(),
+    };
+    let ticks: Vec<[f64; 2]> = points[..points.len() - 1]
+        .iter()
+        .map(|p| [f64::from(p.x), f64::from(p.y)])
+        .collect();
+    let h2 = 1.0 / (n * n) as f64;
+    let mut out = vec![ticks[0]];
+    for ends in ticks.windows(2) {
+        let chord =
+            |m: usize, i: usize| ends[0][i] + (ends[1][i] - ends[0][i]) * m as f64 / n as f64;
+        let mut x: Vec<[f64; 2]> = (0..=n).map(|m| [0, 1].map(|i| chord(m, i))).collect();
+        for _ in 0..8 {
+            // Twice-summed accelerations, then the straight line that restores the far end.
+            let (mut slope, mut offset) = ([0.0; 2], vec![[0.0; 2]; n + 1]);
+            for m in 1..n {
+                let p = crate::map::Vec2 {
+                    x: x[m][0],
+                    y: x[m][1],
+                };
+                let a = map.acceleration(p).map_or([0.0; 2], |a| [a.x, a.y]);
+                slope = [0, 1].map(|i| slope[i] + h2 * a[i]);
+                offset[m + 1] = [0, 1].map(|i| offset[m][i] + slope[i]);
+            }
+            for m in 1..n {
+                x[m] =
+                    [0, 1].map(|i| chord(m, i) + offset[m][i] - offset[n][i] * m as f64 / n as f64);
+            }
+        }
+        out.extend_from_slice(&x[1..]);
+    }
+    out
+}
+
+/// The late-round version of `diagnose_measurement_ceiling`: the complete map fitted on `PATHS`
+/// (default 240) launches, judged on fans of 36 directions from up to 40 later player launches,
+/// flown to a planet, the margin or the server's 2000-tick limit. `launch` is the true map with the launch point moved
+/// within its f32 rounding: the bot knows its own position no better, so no map can beat it.
+#[test]
+#[ignore]
+fn diagnose_late_measurement_ceiling() {
+    use super::noise::{ModelError, Noise, Series, WINDOW, apply, estimate};
+    const DEBRIS_SPEED: f64 = 3.0;
+    const HORIZONS: [usize; 6] = [50, 100, 200, 400, 800, 1600];
+    let arms = [
+        ("launch", None),
+        ("production", Some((false, false, false))),
+        ("all_nodes", Some((false, false, true))),
+        ("exact_ticks", Some((true, false, true))),
+        ("exact_between", Some((false, true, true))),
+        ("exact_both", Some((true, true, true))),
+        // Realizable: substeps from the received ticks and the current map (`between_ticks`).
+        ("map_between", Some((false, true, true))),
+    ];
+    TEST_THREADS.store(1, Ordering::Relaxed);
+    let world = WorldParameters::default();
+    let n = world.substeps_per_tick;
+    let paths = env_list("PATHS", "240")[0];
+    let ids = env_list("GAMES", "56,62");
+    // (truth, fitted launches, held-out launches with their true flights)
+    let games = work::par_map(&ids, env_list("WORKERS", "5")[0], |&id| {
+        let (truth, mut twins) = load_twins(id, paths + 600);
+        if twins.len() <= paths {
+            println!("SKIP game={id}: only {} usable paths", twins.len());
+            return (truth, vec![], vec![]);
+        }
+        let later = twins.split_off(paths);
+        let held: Vec<(ShotObservation, Vec<[f64; 2]>)> = later
+            .into_iter()
+            .filter(|t| t.obs.velocity != DEBRIS_SPEED)
+            .take(40)
+            .flat_map(|t| (0..36).map(move |k| (t.obs.clone(), k)))
+            .map(|(mut obs, k)| {
+                obs.angle_degrees += 10.0 * f64::from(k);
+                let p = &obs.points[0];
+                let start = [f64::from(p.x), f64::from(p.y)];
+                let flight = integrate(&truth, start, obs.angle_degrees, obs.velocity, 2000);
+                (obs, flight)
+            })
+            .collect();
+        (truth, twins, held)
+    });
+    let jobs: Vec<(usize, usize)> = (0..games.len())
+        .filter(|g| !games[*g].2.is_empty())
+        .flat_map(|g| (0..arms.len()).map(move |a| (g, a)))
+        .collect();
+    work::par_map(&jobs, env_list("WORKERS", "5")[0], |&(g, a)| {
+        let (truth, twins, held) = &games[g];
+        let started = Instant::now();
+        let mut model = ModelError::PRIOR;
+        let map = if let Some((ticks, nodes, all_nodes)) = arms[a].1 {
+            let arm = Arm {
+                ticks,
+                nodes,
+                all_nodes,
+            };
+            let prepare = |planets: &[Planet]| -> Vec<Shot> {
+                let positions: HashMap<_, _> = twins
+                    .iter()
+                    .map(|t| {
+                        let substeps = if arms[a].0 == "map_between" {
+                            Arc::new(between_ticks(planets, &t.obs.points, n))
+                        } else {
+                            t.substeps.clone()
+                        };
+                        (exact_twin::key(&t.obs.points), substeps)
+                    })
+                    .collect();
+                exact_twin::install(Some((arm, Arc::new(positions))));
+                let shots = twins.iter().map(|t| exact_shot(t.obs.clone())).collect();
+                exact_twin::install(None);
+                shots
+            };
+            // Start off the truth, so that reaching it is the fit's work.
+            let mut theta: Vec<[f64; 3]> = theta_of_planets(truth);
+            for (i, t) in theta.iter_mut().flatten().enumerate() {
+                *t += 0.1 * (i as f64 * 2.4).sin();
+            }
+            let never = AtomicBool::new(false);
+            for _ in 0..4 {
+                let planets: Vec<Planet> = theta.iter().map(|t| planet_at(*t)).collect();
+                let mut shots = prepare(&planets);
+                let mut noise = Noise::new(model, &planets, &shots, None);
+                let series: Vec<Series> = (shots.iter().rev())
+                    .filter_map(|s| s.path.as_ref())
+                    .take(WINDOW)
+                    .map(|p| Series::new(p, &planets, &noise))
+                    .collect();
+                model = estimate(&series, None);
+                noise.model = model;
+                apply(&mut shots, &noise);
+                theta = Fit::new(&shots, world, &never, false, vec![])
+                    .refine(
+                        &theta,
+                        &fit::Budget {
+                            evaluations: 200,
+                            deadline: None,
+                            threads: 1,
+                        },
+                    )
+                    .unwrap()
+                    .0;
+            }
+            theta.iter().map(|t| planet_at(*t)).collect()
+        } else {
+            truth.clone()
+        };
+        let mut errors: Vec<f64> = (map.iter().zip(truth))
+            .map(|(p, t)| (p.x - t.x).hypot(p.y - t.y))
+            .collect();
+        errors.sort_by(f64::total_cmp);
+        // First tick at which the predicted flight is more than a player radius off.
+        let lost = |moved: bool| -> Vec<(usize, usize)> {
+            held.iter()
+                .enumerate()
+                .map(|(i, (obs, flight))| {
+                    let p = &obs.points[0];
+                    let shift = |v: f32, phase: f64| {
+                        let half = f64::from(v.next_up() - v) / 2.0;
+                        f64::from(v)
+                            + if moved {
+                                half * (i as f64 * phase).sin()
+                            } else {
+                                0.0
+                            }
+                    };
+                    let start = [shift(p.x, 2.4), shift(p.y, 3.7)];
+                    let predicted = integrate(&map, start, obs.angle_degrees, obs.velocity, 2000);
+                    let ticks = (flight.len() - 1) / n;
+                    let lost = (0..=ticks)
+                        .find(|s| {
+                            predicted.get(s * n).is_none_or(|q| {
+                                let f = flight[s * n];
+                                (q[0] - f[0]).hypot(q[1] - f[1]) > 4.0
+                            })
+                        })
+                        .unwrap_or(usize::MAX);
+                    (ticks, lost)
+                })
+                .collect()
+        };
+        for moved in [false, true] {
+            if arms[a].1.is_none() && !moved {
+                continue;
+            }
+            let flights = lost(moved);
+            let score: Vec<String> = HORIZONS
+                .iter()
+                .map(|&h| {
+                    let long = flights.iter().filter(|(ticks, _)| *ticks >= h);
+                    let good = long.clone().filter(|(_, lost)| *lost > h).count();
+                    format!("{good}/{}", long.count())
+                })
+                .collect();
+            println!(
+                "LATE {} game={} moved={moved} pos_med={:.2e} pos_max={:.2e} scale={:.1e} white={:.1e} secs={:.1} good={}",
+                arms[a].0,
+                ids[g],
+                errors[errors.len() / 2],
+                errors[errors.len() - 1],
+                model.scale,
+                model.white,
+                started.elapsed().as_secs_f64(),
+                score.join(" ")
+            );
+        }
+    });
+}
+
+/// How far the live estimator's own late map is from what its data allow: the production
+/// estimator replayed on `PATHS` (default 240) launches, its published map (alone, and with the
+/// residual correction it aims with), and that map after 1, 2 and 4 more full-row fits that each
+/// re-estimate the noise first. Scored on fans as `diagnose_late_measurement_ceiling`; no arm
+/// uses anything the bot lacks.
+#[test]
+#[ignore]
+fn diagnose_late_refit() {
+    use super::noise::{ModelError, Noise, Series, WINDOW, apply, estimate};
+    use crate::simulation::simulate_corrected_targeting_shot;
+    const HORIZONS: [usize; 4] = [100, 200, 400, 800];
+    TEST_THREADS.store(1, Ordering::Relaxed);
+    let world = WorldParameters::default();
+    let n = world.substeps_per_tick;
+    let paths = env_list("PATHS", "240")[0];
+    work::par_map(
+        &env_list("GAMES", "56,62"),
+        env_list("WORKERS", "8")[0],
+        |&id| {
+            let (truth, mut twins) = load_twins(id, paths + 600);
+            if twins.len() <= paths {
+                println!("SKIP game={id}: only {} usable paths", twins.len());
+                return;
+            }
+            let held: Vec<(ShotObservation, Vec<[f64; 2]>)> = (twins.split_off(paths).into_iter())
+                .filter(|t| t.obs.velocity != 3.0)
+                .take(40)
+                .flat_map(|t| (0..36).map(move |k| (t.obs.clone(), k)))
+                .map(|(mut obs, k)| {
+                    obs.angle_degrees += 10.0 * f64::from(k);
+                    let p = &obs.points[0];
+                    let start = [f64::from(p.x), f64::from(p.y)];
+                    let flight = integrate(&truth, start, obs.angle_degrees, obs.velocity, 2000);
+                    (obs, flight)
+                })
+                .collect();
+            let score = |label: &str,
+                         planets: &[Planet],
+                         correction: Option<&ResidualCorrection>,
+                         model: ModelError,
+                         secs: f64| {
+                let mut errors: Vec<f64> = truth
+                    .iter()
+                    .map(|t| {
+                        (planets.iter().map(|p| (p.x - t.x).hypot(p.y - t.y)))
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .collect();
+                errors.sort_by(f64::total_cmp);
+                let map = PlanetMap {
+                    planets: planets.to_vec(),
+                };
+                let (mut good, mut long) = ([0; 4], [0; 4]);
+                for (obs, flight) in &held {
+                    let ticks = (flight.len() - 1) / n;
+                    let predicted = simulate_corrected_targeting_shot(
+                        &map,
+                        correction,
+                        obs,
+                        world,
+                        ticks + 1,
+                        &[],
+                        0.0,
+                    )
+                    .unwrap()
+                    .points;
+                    let lost = (0..=ticks)
+                        .find(|s| {
+                            predicted.get(*s).is_none_or(|q| {
+                                let f = flight[s * n];
+                                (f64::from(q.x) - f[0]).hypot(f64::from(q.y) - f[1]) > 4.0
+                            })
+                        })
+                        .unwrap_or(usize::MAX);
+                    for (i, h) in HORIZONS.into_iter().enumerate() {
+                        if ticks >= h {
+                            long[i] += 1;
+                            good[i] += usize::from(lost > h);
+                        }
+                    }
+                }
+                println!(
+                    "REFIT {label} game={id} k={} pos_med={:.2e} pos_max={:.2e} scale={:.1e} white={:.1e} secs={secs:.2} good={}",
+                    planets.len(),
+                    errors[errors.len() / 2],
+                    errors[errors.len() - 1],
+                    model.scale,
+                    model.white,
+                    (good.iter().zip(long))
+                        .map(|(g, l)| format!("{g}/{l}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            };
+            let mut estimator = Estimator::new(Settings {
+                slice_ceiling: None,
+                audit_enabled: false,
+                threads: 1,
+                ..Settings::default()
+            });
+            let never = AtomicBool::new(false);
+            let started = Instant::now();
+            for twin in &twins {
+                estimator.observe(
+                    &ServerEvent::ShotFin {
+                        player_id: twin.obs.player_id,
+                        angle: twin.obs.angle_degrees,
+                        velocity: twin.obs.velocity,
+                        points: twin.obs.points.clone(),
+                    },
+                    &never,
+                );
+                estimator.settle(&never);
+            }
+            let secs = started.elapsed().as_secs_f64();
+            let belief = estimator.belief().unwrap().clone();
+            score("bot", &belief.map.planets, None, estimator.model, secs);
+            score(
+                "bot_corrected",
+                &belief.map.planets,
+                belief.residual_correction.as_ref(),
+                estimator.model,
+                secs,
+            );
+            let mut shots: Vec<Shot> = twins.iter().map(|t| exact_shot(t.obs.clone())).collect();
+            let mut theta = theta_of_planets(&belief.map.planets);
+            let started = Instant::now();
+            let mut model = estimator.model;
+            for round in 1..=4 {
+                let planets: Vec<Planet> = theta.iter().map(|t| planet_at(*t)).collect();
+                let mut noise = Noise::new(model, &planets, &shots, None);
+                let series: Vec<Series> = (shots.iter().rev())
+                    .filter_map(|s| s.path.as_ref())
+                    .take(WINDOW)
+                    .map(|p| Series::new(p, &planets, &noise))
+                    .collect();
+                model = estimate(&series, None);
+                noise.model = model;
+                apply(&mut shots, &noise);
+                let budget = fit::Budget {
+                    evaluations: 200,
+                    deadline: None,
+                    threads: 1,
+                };
+                theta = Fit::new(&shots, world, &never, false, vec![])
+                    .refine(&theta, &budget)
+                    .unwrap()
+                    .0;
+                if round != 3 {
+                    let planets: Vec<Planet> = theta.iter().map(|t| planet_at(*t)).collect();
+                    let secs = started.elapsed().as_secs_f64();
+                    score(&format!("refit{round}"), &planets, None, model, secs);
+                }
+            }
+        },
+    );
 }
