@@ -35,6 +35,9 @@ const CLEARANCE: f64 = 20.0;
 const MIN_DISTANCE: f64 = 20.0;
 /// Raster cell size (world units).
 const CELL: f64 = 15.0;
+/// Percentage of a path's rows that must lie in new raster cells for it to be smoothed
+/// (`covering_paths`).
+const NEW_PERCENT: usize = 25;
 /// A sensitivity check for off-path extrapolation, in world units.
 const SHORT_RANGE_LENGTH: f64 = 150.0;
 
@@ -241,6 +244,16 @@ pub(super) fn build(
     noise: &Noise,
     threads: usize,
 ) -> Result<ResidualCorrection, ResidualGate> {
+    build_covering(planets, shots, noise, threads, NEW_PERCENT)
+}
+
+pub(super) fn build_covering(
+    planets: &[Planet],
+    shots: &[Shot],
+    noise: &Noise,
+    threads: usize,
+    new_percent: usize,
+) -> Result<ResidualCorrection, ResidualGate> {
     if peak_sd(noise) < GATE_ACCELERATION {
         return Err(if noise.rho0 > 0.0 {
             ResidualGate::ScaleBelowThreshold
@@ -248,7 +261,8 @@ pub(super) fn build(
             ResidualGate::NoEvidence
         });
     }
-    let rows = observed_rows(planets, shots, noise, threads, false);
+    let paths = covering_paths(shots, new_percent);
+    let rows = observed_rows(planets, &paths, noise, threads, false);
     if rows.is_empty() {
         return Err(ResidualGate::NoEvidence);
     }
@@ -272,11 +286,35 @@ fn median_length(rows: &[Row]) -> f64 {
     length
 }
 
+/// The paths of `shots` that still added coverage when they came: at least `new_percent` of their
+/// rows lie in raster cells without a row of the paths taken before. The field averages the rows
+/// of a cell, so the others change little but cost a smoothing pass each. Depends only on the
+/// paths and their order.
+pub(super) fn covering_paths(shots: &[Shot], new_percent: usize) -> Vec<&PathData> {
+    let (origin, nx, ny) = raster();
+    let mut covered = vec![false; nx * ny];
+    let mut cells = Vec::new();
+    (shots.iter().filter_map(|shot| shot.path.as_ref()))
+        .filter(|path| {
+            cells.clear();
+            cells.extend(
+                (0..path.row_count()).filter_map(|r| raster_index(path.center(r), origin, nx, ny)),
+            );
+            let new = cells.iter().filter(|&&k| !covered[k]).count();
+            let taken = 100 * new >= new_percent * cells.len();
+            if taken {
+                cells.iter().for_each(|&k| covered[k] = true);
+            }
+            taken
+        })
+        .collect()
+}
+
 /// The observed rows of every path with the smoothed process, in path order; with `variance`
 /// also their relative posterior variance.
 fn observed_rows(
     planets: &[Planet],
-    shots: &[Shot],
+    paths: &[&PathData],
     noise: &Noise,
     threads: usize,
     variance: bool,
@@ -289,9 +327,8 @@ fn observed_rows(
             (p.x, p.y, r * r)
         })
         .collect();
-    let paths: Vec<&PathData> = shots.iter().filter_map(|shot| shot.path.as_ref()).collect();
     // Paths are smoothed independently, so in parallel; the rows keep the path order.
-    par_map(&paths, threads, |path| {
+    par_map(paths, threads, |path| {
         let n = path.row_count();
         let centers: Vec<[f64; 2]> = (0..n).map(|r| path.center(r)).collect();
         let missing: Vec<bool> = centers
@@ -686,7 +723,8 @@ pub(super) fn posterior(
     noise: &Noise,
     threads: usize,
 ) -> ResidualPosterior {
-    let rows = observed_rows(planets, shots, noise, threads, true);
+    let paths = covering_paths(shots, NEW_PERCENT);
+    let rows = observed_rows(planets, &paths, noise, threads, true);
     let length = if rows.is_empty() {
         f64::INFINITY
     } else {
@@ -694,17 +732,11 @@ pub(super) fn posterior(
     };
     let (origin, nx, ny) = raster();
     let cell = CELL;
-    let index = |c: [f64; 2]| -> Option<usize> {
-        let i = ((c[0] - origin[0]) / cell).round();
-        let j = ((c[1] - origin[1]) / cell).round();
-        (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny)
-            .then(|| j as usize * nx + i as usize)
-    };
     // Channels: weight, weighted relative x, weighted relative y.
     let mut grid = vec![[0.0f64; 3]; nx * ny];
     let mut observed = vec![false; nx * ny];
     for row in &rows {
-        if let Some(k) = index(row.center) {
+        if let Some(k) = raster_index(row.center, origin, nx, ny) {
             grid[k][0] += 1.0;
             grid[k][1] += row.relative[0];
             grid[k][2] += row.relative[1];
@@ -767,6 +799,14 @@ fn raster() -> ([f64; 2], usize, usize) {
     (origin, nx, ny)
 }
 
+/// The raster node nearest to `c`, if it is on the raster.
+fn raster_index(c: [f64; 2], origin: [f64; 2], nx: usize, ny: usize) -> Option<usize> {
+    let i = ((c[0] - origin[0]) / CELL).round();
+    let j = ((c[1] - origin[1]) / CELL).round();
+    (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny)
+        .then(|| j as usize * nx + i as usize)
+}
+
 /// Spread the row values over a raster of the battlefield and its margin: each cell holding rows
 /// gets the Gaussian-weighted average (sd one cell) of the rows around it; every other cell the
 /// value of the nearest such cell times the Matern-3/2 correlation of the distance to it at
@@ -779,17 +819,11 @@ fn spread(
 ) -> ResidualCorrection {
     let cell = CELL;
     let (origin, nx, ny) = raster();
-    let index = |c: [f64; 2]| -> Option<usize> {
-        let i = ((c[0] - origin[0]) / cell).round();
-        let j = ((c[1] - origin[1]) / cell).round();
-        (i >= 0.0 && j >= 0.0 && (i as usize) < nx && (j as usize) < ny)
-            .then(|| j as usize * nx + i as usize)
-    };
     // Channels: weight, weighted x, weighted y.
     let mut grid = vec![[0.0f64; 3]; nx * ny];
     let mut observed = vec![false; nx * ny];
     for row in rows {
-        if let Some(k) = index(row.center) {
+        if let Some(k) = raster_index(row.center, origin, nx, ny) {
             grid[k][0] += 1.0;
             grid[k][1] += row.mean[0];
             grid[k][2] += row.mean[1];
@@ -1121,6 +1155,25 @@ mod tests {
             .map(|t| (got[t] - truth[t]).abs())
             .fold(0.0, f64::max);
         assert!(worst < 0.1 * 3e-3, "worst error {worst}");
+    }
+
+    /// A path through ground that earlier paths covered is not smoothed again; one through new
+    /// ground is, and so is every path when no new rows are asked for.
+    #[test]
+    fn only_paths_through_new_ground_are_smoothed() {
+        use super::super::tests::{shot_in, shot_with_contact};
+        let flat = PlanetMap { planets: vec![] };
+        let shots: Vec<Shot> = [(300.0, 500.0), (300.0, 502.0), (300.0, 800.0)]
+            .map(|start| shot_with_contact(&shot_in(&flat, start, 0.0, 10.0), &[]))
+            .into();
+        let taken = |percent| -> Vec<[f64; 2]> {
+            (covering_paths(&shots, percent).iter())
+                .map(|path| path.center(0))
+                .collect()
+        };
+        let first = |k: usize| shots[k].path.as_ref().unwrap().center(0);
+        assert_eq!(taken(NEW_PERCENT), [first(0), first(2)]);
+        assert_eq!(taken(0), [first(0), first(1), first(2)]);
     }
 
     fn rows_on_line(mean: [f64; 2]) -> Vec<Row> {

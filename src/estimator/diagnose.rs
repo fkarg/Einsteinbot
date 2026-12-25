@@ -1205,3 +1205,95 @@ fn diagnose_refresh() {
         }
     });
 }
+
+/// Cost and use of the residual correction when only covering paths are smoothed
+/// (`residual::covering_paths`): the true map without `DROP` planets, `PATHS` launches, scored on
+/// fans of later launches. `PERCENT` lists the share of new rows a path needs, 0 for every path.
+#[test]
+#[ignore]
+fn diagnose_covering_paths() {
+    use super::noise::{ModelError, Noise, Series, WINDOW, estimate};
+    use crate::simulation::simulate_corrected_targeting_shot;
+    TEST_THREADS.store(1, Ordering::Relaxed);
+    let world = WorldParameters::default();
+    let n = world.substeps_per_tick;
+    let drop = env_list("DROP", "2")[0];
+    let counts = env_list("PATHS", "64,250,1000");
+    let most = *counts.iter().max().unwrap();
+    work::par_map(
+        &env_list("GAMES", "87,186"),
+        env_list("WORKERS", "8")[0],
+        |&id| {
+            let (truth, mut twins) = load_twins(id, most + 300);
+            if twins.len() <= most {
+                println!("SKIP game={id}: only {} usable paths", twins.len());
+                return;
+            }
+            let held: Vec<(ShotObservation, Vec<[f64; 2]>)> = (twins.split_off(most).into_iter())
+                .filter(|t| t.obs.velocity != 3.0)
+                .take(20)
+                .flat_map(|t| (0..36).map(move |k| (t.obs.clone(), k)))
+                .map(|(mut obs, k)| {
+                    obs.angle_degrees += 10.0 * f64::from(k);
+                    let p = &obs.points[0];
+                    let start = [f64::from(p.x), f64::from(p.y)];
+                    let flight = integrate(&truth, start, obs.angle_degrees, obs.velocity, 100);
+                    (obs, flight)
+                })
+                .collect();
+            let shots: Vec<Shot> = twins.iter().map(|t| exact_shot(t.obs.clone())).collect();
+            let map = PlanetMap {
+                planets: truth[drop..].to_vec(),
+            };
+            for &paths in &counts {
+                let shots = &shots[..paths];
+                let mut noise = Noise::new(ModelError::PRIOR, &map.planets, shots, None);
+                let series: Vec<Series> = (shots.iter().rev())
+                    .filter_map(|s| s.path.as_ref())
+                    .take(WINDOW)
+                    .map(|p| Series::new(p, &map.planets, &noise))
+                    .collect();
+                noise.model = estimate(&series, None);
+                for percent in env_list("PERCENT", "0,10,25,50") {
+                    let started = Instant::now();
+                    let correction =
+                        residual::build_covering(&map.planets, shots, &noise, 1, percent);
+                    let ms = started.elapsed().as_secs_f64() * 1e3;
+                    let score = |correction: Option<&ResidualCorrection>| {
+                        let mut good = [0; 2];
+                        for (obs, flight) in &held {
+                            let ticks = (flight.len() - 1) / n;
+                            let predicted = simulate_corrected_targeting_shot(
+                                &map,
+                                correction,
+                                obs,
+                                world,
+                                ticks + 1,
+                                &[],
+                                0.0,
+                            )
+                            .unwrap()
+                            .points;
+                            for (good, h) in good.iter_mut().zip([40, 100]) {
+                                *good += usize::from((0..=ticks.min(h)).all(|s| {
+                                    predicted.get(s).is_some_and(|q| {
+                                        let f = flight[s * n];
+                                        (f64::from(q.x) - f[0]).hypot(f64::from(q.y) - f[1]) <= 4.0
+                                    })
+                                }));
+                            }
+                        }
+                        good
+                    };
+                    println!(
+                        "COVER game={id} paths={paths} percent={percent} used={} ms={ms:.2} good={:?} uncorrected={:?} of={}",
+                        residual::covering_paths(shots, percent).len(),
+                        score(correction.as_ref().ok()),
+                        score(None),
+                        held.len()
+                    );
+                }
+            }
+        },
+    );
+}
