@@ -1074,3 +1074,134 @@ fn diagnose_late_refit() {
         },
     );
 }
+
+/// The production estimator with and without `Settings::refresh_every`, on the launches and fans of
+/// `diagnose_late_refit`, scored at `CHECKS` paths with the correction the bot aims with.
+/// `ARMS`: refresh periods in paths, or `off`.
+#[test]
+#[ignore]
+fn diagnose_refresh() {
+    use super::noise::ModelError;
+    use crate::simulation::simulate_corrected_targeting_shot;
+    const HORIZONS: [usize; 4] = [100, 200, 400, 800];
+    TEST_THREADS.store(1, Ordering::Relaxed);
+    let world = WorldParameters::default();
+    let n = world.substeps_per_tick;
+    let paths = env_list("PATHS", "240")[0];
+    let arms = std::env::var("ARMS").unwrap_or_else(|_| "off,16".into());
+    let jobs: Vec<(usize, &str)> = env_list("GAMES", "56,62")
+        .into_iter()
+        .flat_map(|id| arms.split(',').map(move |arm| (id, arm)))
+        .collect();
+    work::par_map(&jobs, env_list("WORKERS", "8")[0], |&(id, arm)| {
+        let (truth, mut twins) = load_twins(id, paths + 600);
+        if twins.len() <= paths {
+            println!("SKIP game={id}: only {} usable paths", twins.len());
+            return;
+        }
+        let held: Vec<(ShotObservation, Vec<[f64; 2]>)> = (twins.split_off(paths).into_iter())
+            .filter(|t| t.obs.velocity != 3.0)
+            .take(40)
+            .flat_map(|t| (0..36).map(move |k| (t.obs.clone(), k)))
+            .map(|(mut obs, k)| {
+                obs.angle_degrees += 10.0 * f64::from(k);
+                let p = &obs.points[0];
+                let start = [f64::from(p.x), f64::from(p.y)];
+                let flight = integrate(&truth, start, obs.angle_degrees, obs.velocity, 2000);
+                (obs, flight)
+            })
+            .collect();
+        let score = |label: &str,
+                     planets: &[Planet],
+                     correction: Option<&ResidualCorrection>,
+                     model: ModelError,
+                     secs: f64| {
+            let mut errors: Vec<f64> = truth
+                .iter()
+                .map(|t| {
+                    (planets.iter().map(|p| (p.x - t.x).hypot(p.y - t.y)))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .collect();
+            errors.sort_by(f64::total_cmp);
+            let map = PlanetMap {
+                planets: planets.to_vec(),
+            };
+            let (mut good, mut long) = ([0; 4], [0; 4]);
+            for (obs, flight) in &held {
+                let ticks = (flight.len() - 1) / n;
+                let predicted = simulate_corrected_targeting_shot(
+                    &map,
+                    correction,
+                    obs,
+                    world,
+                    ticks + 1,
+                    &[],
+                    0.0,
+                )
+                .unwrap()
+                .points;
+                let lost = (0..=ticks)
+                    .find(|s| {
+                        predicted.get(*s).is_none_or(|q| {
+                            let f = flight[s * n];
+                            (f64::from(q.x) - f[0]).hypot(f64::from(q.y) - f[1]) > 4.0
+                        })
+                    })
+                    .unwrap_or(usize::MAX);
+                for (i, h) in HORIZONS.into_iter().enumerate() {
+                    if ticks >= h {
+                        long[i] += 1;
+                        good[i] += usize::from(lost > h);
+                    }
+                }
+            }
+            println!(
+                "REFIT {label} game={id} k={} pos_med={:.2e} pos_max={:.2e} scale={:.1e} white={:.1e} secs={secs:.2} good={}",
+                planets.len(),
+                errors[errors.len() / 2],
+                errors[errors.len() - 1],
+                model.scale,
+                model.white,
+                (good.iter().zip(long))
+                    .map(|(g, l)| format!("{g}/{l}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        };
+        let checks = env_list("CHECKS", "64,128,240");
+        let mut estimator = Estimator::new(Settings {
+            slice_ceiling: None,
+            audit_enabled: false,
+            threads: 1,
+            refresh_every: arm.parse().ok(),
+            ..Settings::default()
+        });
+        let never = AtomicBool::new(false);
+        let mut spent = Duration::ZERO;
+        for (i, twin) in twins.iter().enumerate() {
+            let started = Instant::now();
+            estimator.observe(
+                &ServerEvent::ShotFin {
+                    player_id: twin.obs.player_id,
+                    angle: twin.obs.angle_degrees,
+                    velocity: twin.obs.velocity,
+                    points: twin.obs.points.clone(),
+                },
+                &never,
+            );
+            estimator.settle(&never);
+            spent += started.elapsed();
+            if checks.contains(&(i + 1)) {
+                let belief = estimator.belief().unwrap();
+                score(
+                    &format!("{arm} n={}", i + 1),
+                    &belief.map.planets,
+                    belief.residual_correction.as_ref(),
+                    estimator.model,
+                    spent.as_secs_f64(),
+                );
+            }
+        }
+    });
+}

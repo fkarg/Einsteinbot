@@ -270,8 +270,8 @@ pub struct Settings {
     /// Evaluations of one search slice (checked between batches of refits, so a slice may exceed
     /// it a little). Deterministic: the same paths and limits give the same belief whatever the
     /// load, as long as `slice_ceiling` does not cut a slice and no audit is adopted. The polish
-    /// of the published map may be cut by the ceiling, but it only shapes what is published: the
-    /// noise and the search use the maintained map.
+    /// of the published map may be cut by the ceiling; a completed one can become the maintained
+    /// map (`refresh_every`).
     pub slice_evaluations: u64,
     /// Wall-clock ceiling of a slice (`None`: no ceiling); the best map so far is kept when it is hit.
     #[serde(rename = "slice_ceiling_ms", with = "tuning::optional_ms")]
@@ -281,6 +281,11 @@ pub struct Settings {
     /// Extra interruptible search slices after the normal budget and polish,
     /// only during quiet periods with unexplained contacts or a contradicted disk.
     pub recovery_slices: usize,
+    /// Take a completed full-row refit back into the maintained map and the noise estimate
+    /// (`refresh`) when at least this many paths came since the last time. `None`: the refit only
+    /// shapes the published map. Taking every refit back finds planets sooner but also adds
+    /// planets that do not exist, some of them for the rest of the map.
+    pub refresh_every: Option<usize>,
     /// Allow a quiet slice to test a planet contradicted by paths or spawns.
     pub targeted_removal: bool,
     /// Spend the first quiet check after this many ordinary slices, if possible.
@@ -312,6 +317,7 @@ impl Default for Settings {
             slice_ceiling: Some(DEFAULT_SLICE_CEILING),
             slices_per_path: DEFAULT_SLICES_PER_PATH,
             recovery_slices: 24,
+            refresh_every: Some(16),
             targeted_removal: true,
             removal_after_slices: None,
             spawn_removal: SpawnRemoval::Off,
@@ -383,6 +389,8 @@ pub struct Estimator {
     polish_due: bool,
     /// Paths given to the search since the last completed polish.
     paths_since_polish: usize,
+    /// Paths at the last refresh (`Settings::refresh_every`).
+    refreshed_at: usize,
     /// Why the search has work left, if it has.
     limit: Option<SearchLimit>,
     pub settings: Settings,
@@ -529,6 +537,7 @@ impl Default for Estimator {
             recovery_used: 0,
             polish_due: false,
             paths_since_polish: 0,
+            refreshed_at: 0,
             limit: None,
             settings: Settings::default(),
             stats: Stats::default(),
@@ -1173,9 +1182,39 @@ impl Estimator {
                 .longest_gap_paths
                 .max(self.paths_since_polish);
             self.paths_since_polish = 0;
-            return Some(self.publish(&theta, evidence, true));
+            let belief = self.publish(&theta, evidence, true);
+            if self
+                .settings
+                .refresh_every
+                .is_some_and(|every| self.shots.len() >= self.refreshed_at + every)
+                && self.search.idle()
+                && !theta.is_empty()
+            {
+                self.refresh(theta);
+            }
+            return Some(belief);
         }
         None
+    }
+
+    /// Make the full-row refit `theta` the maintained map and measure the noise against it. Without
+    /// this the noise window holds residuals of older, less accurate maps, so the model error stays
+    /// too large and later refits trust the paths too little.
+    fn refresh(&mut self, theta: Vec<[f64; 3]>) {
+        self.refreshed_at = self.shots.len();
+        self.search.theta = theta;
+        // Its key is the map just replaced.
+        self.polish = None;
+        let planets = self.maintained_planets();
+        let noise = self.noise_for(&planets);
+        self.series = (self.shots.iter().rev())
+            .filter_map(|shot| shot.path.as_ref())
+            .take(noise::WINDOW)
+            .map(|path| noise::Series::new(path, &planets, &noise))
+            .collect();
+        // Oldest first: the next path replaces the oldest.
+        self.series.reverse();
+        self.model = noise::estimate(&self.series, None);
     }
 
     /// Run `step` until nothing is pending; the latest published belief if any was.

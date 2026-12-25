@@ -1381,3 +1381,36 @@ fn early_removal_borrows_one_recovery_slice_and_preserves_ordinary_work() {
     assert_eq!(est.recovery_used, 1);
     assert!(est.search_pending());
 }
+
+/// A refresh makes the published full-row refit the maintained map, and measuring the noise
+/// against it lowers the model error that older maps left in the window.
+#[test]
+fn a_refresh_takes_the_refit_back_into_the_maintained_map() {
+    let (_, shots) = synthetic_world(7001, 4, 16);
+    let run = |refresh_every| {
+        let mut est = Estimator::new(Settings {
+            slice_ceiling: None,
+            threads: 1,
+            refresh_every,
+            ..Settings::default()
+        });
+        for shot in &shots {
+            let event = ServerEvent::ShotFin {
+                player_id: shot.player_id,
+                angle: shot.angle_degrees,
+                velocity: shot.velocity,
+                points: shot.points.clone(),
+            };
+            est.observe(&event, &AtomicBool::new(false));
+            est.settle(&AtomicBool::new(false));
+        }
+        est
+    };
+    let (kept, refreshed) = (run(None), run(Some(16)));
+    assert_eq!(refreshed.refreshed_at, 16);
+    assert_eq!(refreshed.series.len(), noise::WINDOW);
+    assert!(refreshed.model.scale < kept.model.scale);
+    let published = |est: &Estimator| est.belief().unwrap().map.planets.clone();
+    assert_eq!(refreshed.maintained_planets(), published(&refreshed));
+    assert_ne!(kept.maintained_planets(), published(&kept));
+}
