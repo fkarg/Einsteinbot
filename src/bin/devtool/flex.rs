@@ -179,7 +179,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                 .copied();
             let prefix_end = observations.partition_point(|(s, _)| *s < seq);
             let correction = data["map_belief"]["residual_correction"].is_object();
-            let belief = if record.sparse_prefix.is_some() {
+            let model = record.model;
+            let mut belief = if record.sparse {
                 record.belief(&[])
             } else if correction && prefix_end >= paths {
                 let paths: Vec<_> = observations[..paths]
@@ -195,6 +196,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     None,
                 )
             };
+            belief.residual_model = model;
+            belief.paths_fitted = Some(paths);
             residual_unavailable += usize::from(correction && belief.residual_correction.is_none());
             state.set_map_belief(Some(belief.clone()));
             state.set_clock_ms(ts);

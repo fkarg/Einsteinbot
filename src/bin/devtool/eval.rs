@@ -350,7 +350,8 @@ fn replay(world: &World, config: &Config, args: &Args) -> Replay {
             usize::from(belief.is_some_and(|b| b.search_limit == Some(SearchLimit::TimeBudget)));
         slowest_ms = slowest_ms.max(ms);
         let record = BeliefRecord {
-            sparse_prefix: None,
+            paths_fitted: belief.and_then(|b| b.paths_fitted),
+            sparse: false,
             planets: belief.map_or(vec![], |b| b.map.planets.clone()),
             model: belief.and_then(|b| b.residual_model),
         };
@@ -532,7 +533,8 @@ fn evaluate(world: &World, config: &Config, args: &Args) -> Value {
                             .count();
                         Some(n.checked_sub(1).map_or(
                             BeliefRecord {
-                                sparse_prefix: None,
+                                paths_fitted: None,
+                                sparse: false,
                                 planets: vec![],
                                 model: None,
                             },
@@ -677,12 +679,14 @@ mod tests {
         let replay = Replay {
             after_path: vec![
                 BeliefRecord {
-                    sparse_prefix: None,
+                    paths_fitted: None,
+                    sparse: false,
                     planets: vec![],
                     model: None,
                 },
                 BeliefRecord {
-                    sparse_prefix: None,
+                    paths_fitted: None,
+                    sparse: false,
                     planets: vec![planet],
                     model: None,
                 },

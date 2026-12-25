@@ -337,53 +337,63 @@ fn short_angle_comparison_counts_wire_savings_and_changed_hits() {
     assert_eq!(report["hits_gained"], 1);
 }
 
-/// Per-decision belief of a capture replay: the planets and the model scalars (the residual
-/// correction is rebuilt from them and the map's paths before the decision, as recorded beliefs
-/// carry no rows).
+/// What a recorded or replayed belief needs to be rebuilt as the live client had it.
 #[derive(Clone, Debug)]
 pub struct BeliefRecord {
     pub planets: Vec<Planet>,
     pub model: Option<ResidualModel>,
-    pub sparse_prefix: Option<usize>,
-}
-
-#[test]
-fn recorded_sparse_belief_keeps_its_prefix_without_a_residual() {
-    let record = BeliefRecord::recorded(&json!({
-        "map_source":"sparse", "map_belief":{"paths_fitted":12, "planets":[]}
-    }));
-    let belief = record.belief(&[]);
-    assert_eq!(belief.paths_fitted, Some(12));
-    assert!(belief.residual_correction.is_none());
+    /// Paths of the map the belief had fitted; `None` in captures that do not record it. The
+    /// policy screens shots and ranks hits only on a belief that has it.
+    pub paths_fitted: Option<usize>,
+    /// From the sparse opening, which has no residual correction.
+    pub sparse: bool,
 }
 
 impl BeliefRecord {
     pub fn recorded(data: &Value) -> Self {
+        let belief = &data["map_belief"];
         Self {
-            planets: serde_json::from_value(data["map_belief"]["planets"].clone())
-                .unwrap_or_default(),
-            model: serde_json::from_value(data["map_belief"]["residual_model"].clone()).ok(),
-            sparse_prefix: (data["map_source"] == "sparse").then(|| {
-                data["map_belief"]["paths_fitted"]
-                    .as_u64()
-                    .expect("sparse fit has a prefix") as usize
-            }),
+            planets: serde_json::from_value(belief["planets"].clone()).unwrap_or_default(),
+            model: serde_json::from_value(belief["residual_model"].clone()).ok(),
+            paths_fitted: belief["paths_fitted"].as_u64().map(|n| n as usize),
+            sparse: data["map_source"] == "sparse",
         }
     }
 
+    /// The belief, with the residual correction of the paths it had fitted: the first
+    /// `paths_fitted` of `paths`, the map's paths so far in order of arrival.
     pub fn belief(&self, paths: &[ShotObservation]) -> MapBelief {
         let map = PlanetMap {
             planets: self.planets.clone(),
         };
-        if let Some(n) = self.sparse_prefix {
-            let mut belief = MapBelief::new(map, None);
-            belief.paths_fitted = Some(n);
-            return belief;
-        }
-        let (_, built) = residual_correction(&map, paths, self.model);
+        let correction = if self.sparse {
+            None
+        } else {
+            let fitted = self.paths_fitted.unwrap_or(paths.len()).min(paths.len());
+            residual_correction(&map, &paths[..fitted], self.model)
+                .1
+                .ok()
+        };
         let mut belief = MapBelief::new(map, None);
-        belief.residual_correction = built.ok();
+        belief.residual_correction = correction;
+        belief.residual_model = self.model;
+        belief.paths_fitted = self.paths_fitted;
         belief
+    }
+}
+
+#[test]
+fn recorded_beliefs_keep_what_the_policy_searches_with() {
+    let model = json!({"scale":1e-3, "length":300.0, "white":1e-4, "total_planets":24});
+    for source in ["sparse", "ordinary"] {
+        let belief = BeliefRecord::recorded(&json!({
+            "map_source": source,
+            "map_belief": {"paths_fitted":40, "planets":[], "residual_model":model}
+        }))
+        .belief(&[]);
+        assert_eq!(belief.paths_fitted, Some(40));
+        assert_eq!(belief.residual_model.map(|m| m.length), Some(300.0));
+        assert!(belief.residual_correction.is_none());
     }
 }
 
