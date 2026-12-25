@@ -1008,7 +1008,7 @@ impl Series {
         }
         let raw = [0, 1].map(|axis| {
             let mut out = vec![0.0; rows];
-            path.raw_residual(axis, &prediction[axis], &mut out);
+            path.raw_residual(axis, 0, &prediction[axis], &mut out);
             out
         });
         let missing = (0..rows)

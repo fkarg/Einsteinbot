@@ -635,11 +635,24 @@ impl PathData {
     /// 3-pt symmetric quadrature, 7-pt split Gauss-Radau for near passes, and exact `2n - 1`
     /// fallback for extreme grazing passes.
     pub fn add_planet(&self, x: f64, y: f64, mass: f64, rows: &mut [Vec<f64>; 2]) {
-        let n = self.far.len();
+        self.add_planet_to(0..self.far.len(), x, y, mass, rows);
+    }
+
+    /// `add_planet` for the path's rows `range` only; `rows` holds just those.
+    pub fn add_planet_to(
+        &self,
+        range: std::ops::Range<usize>,
+        x: f64,
+        y: f64,
+        mass: f64,
+        rows: &mut [Vec<f64>; 2],
+    ) {
+        let first = range.start;
+        let n = range.len();
         let [fx, fy] = rows;
         let (fx, fy) = (&mut fx[..n], &mut fy[..n]);
         let [outer, centre] = self.quad_weights;
-        let far_rows = &self.far[..n];
+        let far_rows = &self.far[range];
         if bbox_min_dist2(self.fast_bounds, x, y) > self.fast_max_far2 {
             // Branchless whole-path 3-pt fast loop.
             for r in 0..n {
@@ -678,7 +691,7 @@ impl PathData {
                     outer * (ady * a_scale + bdy * b_scale) + centre * (cdy * c_scale),
                 ]
             } else {
-                self.eval_near_field(r, x, y, mass, cdx, cdy, cd2, far.radau_min2)
+                self.eval_near_field(first + r, x, y, mass, cdx, cdy, cd2, far.radau_min2)
             };
             fx[r] += sum[0];
             fy[r] += sum[1];
@@ -870,7 +883,7 @@ impl PathData {
     /// Whitened residual (normalized innovations of `y - prediction`) of one axis, from per-row
     /// predictions.
     pub fn residual(&self, axis: usize, prediction: &[f64], out: &mut [f64]) {
-        self.raw_residual(axis, prediction, out);
+        self.raw_residual(axis, 0, prediction, out);
         self.whiten(axis, out);
     }
 
@@ -884,8 +897,8 @@ impl PathData {
     }
 
     /// Unwhitened `y - prediction` of one axis.
-    pub fn raw_residual(&self, axis: usize, prediction: &[f64], out: &mut [f64]) {
-        for ((o, y), p) in out.iter_mut().zip(&self.y[axis]).zip(prediction) {
+    pub fn raw_residual(&self, axis: usize, first: usize, prediction: &[f64], out: &mut [f64]) {
+        for ((o, y), p) in out.iter_mut().zip(&self.y[axis][first..]).zip(prediction) {
             *o = y - p;
         }
     }

@@ -1206,12 +1206,12 @@ fn diagnose_refresh() {
     });
 }
 
-/// Cost and use of the residual correction when only covering paths are smoothed
-/// (`residual::covering_paths`): the true map without `DROP` planets, `PATHS` launches, scored on
-/// fans of later launches. `PERCENT` lists the share of new rows a path needs, 0 for every path.
+/// Cost and use of the residual correction built from new ground only (`residual::NewGround`)
+/// against all rows: the true map without `DROP` planets and with the rest `NUDGE` thousandths of a
+/// unit off, `PATHS` launches, scored on fans of later launches.
 #[test]
 #[ignore]
-fn diagnose_covering_paths() {
+fn diagnose_new_ground() {
     use super::noise::{ModelError, Noise, Series, WINDOW, estimate};
     use crate::simulation::simulate_corrected_targeting_shot;
     TEST_THREADS.store(1, Ordering::Relaxed);
@@ -1243,7 +1243,18 @@ fn diagnose_covering_paths() {
                 .collect();
             let shots: Vec<Shot> = twins.iter().map(|t| exact_shot(t.obs.clone())).collect();
             let map = PlanetMap {
-                planets: truth[drop..].to_vec(),
+                planets: (truth[drop..].iter().enumerate())
+                    .map(|(k, p)| {
+                        // Misplaced by `NUDGE` thousandths of a unit, in a direction per planet.
+                        let nudge = env_list("NUDGE", "0")[0] as f64 / 1e3;
+                        let (dy, dx) = (2.4 * k as f64).sin_cos();
+                        Planet {
+                            x: p.x + nudge * dx,
+                            y: p.y + nudge * dy,
+                            ..p.clone()
+                        }
+                    })
+                    .collect(),
             };
             for &paths in &counts {
                 let shots = &shots[..paths];
@@ -1254,10 +1265,16 @@ fn diagnose_covering_paths() {
                     .map(|p| Series::new(p, &map.planets, &noise))
                     .collect();
                 noise.model = estimate(&series, None);
-                for percent in env_list("PERCENT", "0,10,25,50") {
+                for all in [true, false] {
+                    let sections = if all {
+                        (shots.iter().enumerate())
+                            .filter_map(|(k, s)| Some((k, 0..s.path.as_ref()?.row_count())))
+                            .collect()
+                    } else {
+                        residual::NewGround::of(shots).sections
+                    };
                     let started = Instant::now();
-                    let correction =
-                        residual::build_covering(&map.planets, shots, &noise, 1, percent);
+                    let correction = residual::build(&map.planets, shots, &sections, &noise, 1);
                     let ms = started.elapsed().as_secs_f64() * 1e3;
                     let score = |correction: Option<&ResidualCorrection>| {
                         let mut good = [0; 2];
@@ -1286,8 +1303,9 @@ fn diagnose_covering_paths() {
                         good
                     };
                     println!(
-                        "COVER game={id} paths={paths} percent={percent} used={} ms={ms:.2} good={:?} uncorrected={:?} of={}",
-                        residual::covering_paths(shots, percent).len(),
+                        "COVER game={id} paths={paths} cells={} used={} ms={ms:.2} good={:?} uncorrected={:?} of={}",
+                        usize::from(!all),
+                        sections.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
                         score(correction.as_ref().ok()),
                         score(None),
                         held.len()

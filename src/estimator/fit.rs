@@ -1782,7 +1782,7 @@ impl<'a> Fit<'a> {
             let field = self.field(index, path, theta);
             let (mut raw, mut white) = ([vec![0.0; r], vec![0.0; r]], [vec![0.0; r], vec![0.0; r]]);
             for axis in 0..2 {
-                path.raw_residual(axis, &field[axis], &mut raw[axis]);
+                path.raw_residual(axis, 0, &field[axis], &mut raw[axis]);
                 white[axis].copy_from_slice(&raw[axis]);
                 path.whiten(axis, &mut white[axis]);
             }

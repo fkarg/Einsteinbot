@@ -18,11 +18,11 @@
 //! correction is below `GATE_ACCELERATION`, nothing is built or applied (`ResidualGate`).
 use super::Shot;
 use super::noise::{ModelError, Noise, nearest_free_rect_xy};
-use super::window::PathData;
 use super::work::par_map;
 use crate::map::Vec2;
 use crate::protocol::Planet;
 use crate::simulation::WorldParameters;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// An acceleration that moves a shot by about one unit over 100 ticks (`a t^2 / 2`), about five
@@ -35,9 +35,6 @@ const CLEARANCE: f64 = 20.0;
 const MIN_DISTANCE: f64 = 20.0;
 /// Raster cell size (world units).
 const CELL: f64 = 15.0;
-/// Percentage of a path's rows that must lie in new raster cells for it to be smoothed
-/// (`covering_paths`).
-const NEW_PERCENT: usize = 25;
 /// A sensitivity check for off-path extrapolation, in world units.
 const SHORT_RANGE_LENGTH: f64 = 150.0;
 
@@ -241,18 +238,9 @@ struct Row {
 pub(super) fn build(
     planets: &[Planet],
     shots: &[Shot],
+    sections: &[Section],
     noise: &Noise,
     threads: usize,
-) -> Result<ResidualCorrection, ResidualGate> {
-    build_covering(planets, shots, noise, threads, NEW_PERCENT)
-}
-
-pub(super) fn build_covering(
-    planets: &[Planet],
-    shots: &[Shot],
-    noise: &Noise,
-    threads: usize,
-    new_percent: usize,
 ) -> Result<ResidualCorrection, ResidualGate> {
     if peak_sd(noise) < GATE_ACCELERATION {
         return Err(if noise.rho0 > 0.0 {
@@ -261,8 +249,7 @@ pub(super) fn build_covering(
             ResidualGate::NoEvidence
         });
     }
-    let paths = covering_paths(shots, new_percent);
-    let rows = observed_rows(planets, &paths, noise, threads, false);
+    let rows = observed_rows(planets, shots, sections, noise, threads, false);
     if rows.is_empty() {
         return Err(ResidualGate::NoEvidence);
     }
@@ -286,35 +273,71 @@ fn median_length(rows: &[Row]) -> f64 {
     length
 }
 
-/// The paths of `shots` that still added coverage when they came: at least `new_percent` of their
-/// rows lie in raster cells without a row of the paths taken before. The field averages the rows
-/// of a cell, so the others change little but cost a smoothing pass each. Depends only on the
-/// paths and their order.
-pub(super) fn covering_paths(shots: &[Shot], new_percent: usize) -> Vec<&PathData> {
-    let (origin, nx, ny) = raster();
-    let mut covered = vec![false; nx * ny];
-    let mut cells = Vec::new();
-    (shots.iter().filter_map(|shot| shot.path.as_ref()))
-        .filter(|path| {
-            cells.clear();
-            cells.extend(
-                (0..path.row_count()).filter_map(|r| raster_index(path.center(r), origin, nx, ny)),
-            );
-            let new = cells.iter().filter(|&&k| !covered[k]).count();
-            let taken = 100 * new >= new_percent * cells.len();
-            if taken {
-                cells.iter().for_each(|&k| covered[k] = true);
-            }
-            taken
-        })
-        .collect()
+/// Rows of one shot's path.
+pub(super) type Section = (usize, Range<usize>);
+
+/// The path sections the correction is built from: the runs of rows in raster cells that no earlier
+/// path has a row in. The field averages the rows around a cell, so more paths through covered
+/// ground cost a smoothing pass each and only let busy cells outweigh their neighbours. Depends
+/// only on the paths and their order, so the estimator extends it path by path (`cover`).
+pub(super) struct NewGround {
+    covered: Vec<bool>,
+    /// Shots taken in (the first ones of the slice given to `cover`).
+    shots: usize,
+    pub sections: Vec<Section>,
 }
 
-/// The observed rows of every path with the smoothed process, in path order; with `variance`
+impl NewGround {
+    pub fn new() -> Self {
+        let (_, nx, ny) = raster();
+        Self {
+            covered: vec![false; nx * ny],
+            shots: 0,
+            sections: Vec::new(),
+        }
+    }
+
+    pub fn of(shots: &[Shot]) -> Self {
+        let mut ground = Self::new();
+        ground.cover(shots);
+        ground
+    }
+
+    /// Take in the shots of `shots` not taken in yet.
+    pub fn cover(&mut self, shots: &[Shot]) {
+        let (origin, nx, ny) = raster();
+        for (k, shot) in shots.iter().enumerate().skip(self.shots) {
+            let Some(path) = &shot.path else { continue };
+            let first = self.sections.len();
+            let mut cells = Vec::new();
+            for r in 0..path.row_count() {
+                let Some(cell) = raster_index(path.center(r), origin, nx, ny) else {
+                    continue;
+                };
+                if self.covered[cell] {
+                    continue;
+                }
+                cells.push(cell);
+                match self.sections[first..].last_mut() {
+                    Some((_, rows)) if rows.end == r => rows.end = r + 1,
+                    _ => self.sections.push((k, r..r + 1)),
+                }
+            }
+            // Only now, so a path keeps all its rows in a cell it is the first to reach.
+            for cell in cells {
+                self.covered[cell] = true;
+            }
+        }
+        self.shots = shots.len();
+    }
+}
+
+/// The observed rows of `sections` of the paths of `shots` with the smoothed process, in order; with `variance`
 /// also their relative posterior variance.
 fn observed_rows(
     planets: &[Planet],
-    paths: &[&PathData],
+    shots: &[Shot],
+    sections: &[Section],
     noise: &Noise,
     threads: usize,
     variance: bool,
@@ -327,10 +350,11 @@ fn observed_rows(
             (p.x, p.y, r * r)
         })
         .collect();
-    // Paths are smoothed independently, so in parallel; the rows keep the path order.
-    par_map(paths, threads, |path| {
-        let n = path.row_count();
-        let centers: Vec<[f64; 2]> = (0..n).map(|r| path.center(r)).collect();
+    // Sections are smoothed independently, so in parallel; the rows keep their order.
+    par_map(sections, threads, |(shot, section)| {
+        let path = shots[*shot].path.as_ref().expect("a section has a path");
+        let n = section.len();
+        let centers: Vec<[f64; 2]> = section.clone().map(|r| path.center(r)).collect();
         let missing: Vec<bool> = centers
             .iter()
             .map(|c| {
@@ -346,18 +370,22 @@ fn observed_rows(
         }
         let mut prediction = [vec![0.0; n], vec![0.0; n]];
         for p in planets {
-            path.add_planet(p.x, p.y, p.mass, &mut prediction);
+            path.add_planet_to(section.clone(), p.x, p.y, p.mass, &mut prediction);
         }
         let shape: Vec<(f64, f64)> = centers.iter().map(|c| noise.shape(*c)).collect();
-        let steps = build_steps(&path.floor().arc, &shape);
+        let steps = build_steps(&path.floor().arc[section.clone()], &shape);
         let mut raw = vec![0.0; n];
         let posteriors = [0, 1].map(|axis| {
-            path.raw_residual(axis, &prediction[axis], &mut raw);
-            let ticks = path.floor().ticks.as_ref().map(|v| v[axis].as_slice());
+            path.raw_residual(axis, section.start, &prediction[axis], &mut raw);
+            let ticks = path
+                .floor()
+                .ticks
+                .as_ref()
+                .map(|v| &v[axis][section.start..section.end + 2]);
             smooth_posterior_with_steps(
                 &steps,
                 ticks,
-                &path.floor().white[axis],
+                &path.floor().white[axis][section.clone()],
                 excess,
                 &missing,
                 &raw,
@@ -723,8 +751,14 @@ pub(super) fn posterior(
     noise: &Noise,
     threads: usize,
 ) -> ResidualPosterior {
-    let paths = covering_paths(shots, NEW_PERCENT);
-    let rows = observed_rows(planets, &paths, noise, threads, true);
+    let rows = observed_rows(
+        planets,
+        shots,
+        &NewGround::of(shots).sections,
+        noise,
+        threads,
+        true,
+    );
     let length = if rows.is_empty() {
         f64::INFINITY
     } else {
@@ -1157,23 +1191,33 @@ mod tests {
         assert!(worst < 0.1 * 3e-3, "worst error {worst}");
     }
 
-    /// A path through ground that earlier paths covered is not smoothed again; one through new
-    /// ground is, and so is every path when no new rows are asked for.
+    /// Only rows in cells no earlier path has a row in are smoothed, also when the paths come one
+    /// by one.
     #[test]
-    fn only_paths_through_new_ground_are_smoothed() {
+    fn only_rows_on_new_ground_are_smoothed() {
         use super::super::tests::{shot_in, shot_with_contact};
         let flat = PlanetMap { planets: vec![] };
-        let shots: Vec<Shot> = [(300.0, 500.0), (300.0, 502.0), (300.0, 800.0)]
-            .map(|start| shot_with_contact(&shot_in(&flat, start, 0.0, 10.0), &[]))
-            .into();
-        let taken = |percent| -> Vec<[f64; 2]> {
-            (covering_paths(&shots, percent).iter())
-                .map(|path| path.center(0))
-                .collect()
-        };
-        let first = |k: usize| shots[k].path.as_ref().unwrap().center(0);
-        assert_eq!(taken(NEW_PERCENT), [first(0), first(2)]);
-        assert_eq!(taken(0), [first(0), first(1), first(2)]);
+        // Along a line, the same line again, and a line across it.
+        let shots: Vec<Shot> = [
+            ((300.0, 500.0), 0.0),
+            ((300.0, 500.0), 0.0),
+            ((905.0, 800.0), 90.0),
+        ]
+        .map(|(start, angle)| shot_with_contact(&shot_in(&flat, start, angle, 10.0), &[]))
+        .into();
+        let rows = |k: usize| shots[k].path.as_ref().unwrap().row_count();
+        let whole = NewGround::of(&shots);
+        assert_eq!(whole.sections[0], (0, 0..rows(0)));
+        let across: Vec<_> = whole.sections[1..].iter().collect();
+        assert!(across.iter().all(|(shot, _)| *shot == 2));
+        assert_eq!(across.len(), 2, "{across:?}");
+        assert!(across[0].1.end < across[1].1.start);
+        assert_eq!((across[0].1.start, across[1].1.end), (0, rows(2)));
+        let mut grown = NewGround::new();
+        for n in 1..=shots.len() {
+            grown.cover(&shots[..n]);
+        }
+        assert_eq!(grown.sections, whole.sections);
     }
 
     fn rows_on_line(mean: [f64; 2]) -> Vec<Row> {

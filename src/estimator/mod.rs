@@ -369,6 +369,8 @@ pub struct Estimator {
     /// The ticks of the first paths of `shots` stamped on the candidate-centre raster (extended
     /// path by path; every noise of the epoch starts from it).
     mask: TickMask,
+    /// The path sections the residual correction is built from.
+    ground: residual::NewGround,
     /// Two-slot cache of `Admissible` keyed on `(mask.paths(), planet bits)` so slices, polishes
     /// and publishes reuse the EDT when the tick mask and planet set are unchanged.
     admissible_cache: [Option<AdmissibleCache>; 2],
@@ -526,6 +528,7 @@ impl Default for Estimator {
             shots_by_hash: HashMap::new(),
             impact_contacts: Default::default(),
             mask: TickMask::new(WorldParameters::default()),
+            ground: residual::NewGround::new(),
             admissible_cache: [None, None],
             series: Vec::new(),
             model: ModelError::PRIOR,
@@ -1400,11 +1403,13 @@ impl Estimator {
         // The correction must match the published map (a birth explains part of the residual).
         let started = Instant::now();
         self.mask.cover(&self.shots);
+        self.ground.cover(&self.shots);
         let noise = self.noise_for(&belief.map.planets);
         belief.residual_model = Some(ResidualModel::new(self.model, self.settings.planets));
         match residual::build(
             &belief.map.planets,
             &self.shots,
+            &self.ground.sections,
             &noise,
             self.settings.threads,
         ) {
@@ -1553,7 +1558,13 @@ pub fn residual_correction(
     let noise = Noise::new(model.into(), &map.planets, &shots, model.total_planets);
     (
         model,
-        residual::build(&map.planets, &shots, &noise, cores()),
+        residual::build(
+            &map.planets,
+            &shots,
+            &residual::NewGround::of(&shots).sections,
+            &noise,
+            cores(),
+        ),
     )
 }
 
