@@ -4,15 +4,15 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:00 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:42 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
-| [6](#shorter-flights-in-fast-games) | Do shorter flights still pay in full rounds? | 45 min | queued |
-| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 6 |
+| [6](#shorter-flights-in-fast-games) | Do shorter flights still pay in full rounds? | 45 min | running since 11:11 |
+| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | queued after 6 |
+| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 10 |
 | [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 7 |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | only if 7 is clearly positive |
-| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | proposed |
 
 Runs 1 to 5 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
@@ -33,7 +33,7 @@ Everything is in `/tmp/ein-queue.A44znE` on jolly (its login shell is fish: use 
 
 ```sh
 mybuild ./build.sh mydir origin/mybranch my.bundle
-mytopic/10 ./run.sh runs/mytopic/roster-a.json runs/mytopic/10 84000 80 60
+mytopic/10 ./run.sh runs/mytopic/roster-a.json runs/mytopic/10 85000 80 60
 ```
 
 - `run.sh ROSTER OUT SEED [ROUNDS] [SECONDS] [LANES]` plays 80 matches of 60 s in three lanes of five CPUs unless told otherwise. `build.sh DIR COMMIT [BUNDLE]` builds a commit from a git bundle. Compiling disturbs matches, so builds are jobs too.
