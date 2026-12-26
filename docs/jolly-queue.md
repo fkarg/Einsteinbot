@@ -4,20 +4,19 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:53 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:57 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
-| [6](#shorter-flights-in-fast-games) | Do shorter flights still pay in full rounds? | 45 min | running since 11:11 |
-| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | queued after 6 |
-| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 10 |
+| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | next, started about 11:56 |
+| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on key era jumps | 15 min | queued after 10 |
+| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 12 |
 | [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | after 7, if 10 shows clear signal |
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | after 7 instead of 11a, if 10 is suppressed |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
-| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on key era jumps | 15 min | queued after 11 |
-| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 12 |
+| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 8 |
 
-Runs 1 to 5 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
+Runs 1 to 6 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
 ## Adding a run
 
@@ -40,7 +39,7 @@ mytopic/10 ./run.sh runs/mytopic/roster-a.json runs/mytopic/10 85000 80 60
 ```
 
 - `run.sh ROSTER OUT SEED [ROUNDS] [SECONDS] [LANES]` plays 80 matches of 60 s in three lanes of five CPUs unless told otherwise. `build.sh DIR COMMIT [BUNDLE]` builds a commit from a git bundle. Compiling disturbs matches, so builds are jobs too.
-- A job starts once no compiler runs and the load has been at most 4 for two minutes.
+- A job starts once no compiler runs and less than 10 % of the CPUs have been in use for 30 s.
 - `next.log` shows the progress, `runs/NAME.log` a job's output (with `/` as `-`) and `runs/load.log` the machine's load every 30 s, to check whether something disturbed a run.
 - `python3 scripts/flight-survival/score.py runs/mytopic/10` compares the players named `Base*` and `Var*`. Judge a run once, when it is complete.
 - `touch STOP` ends the queue before the next job. To go on, remove `STOP`, move an unfinished output folder away and run `nohup setsid ./next.sh LINE > next.log 2>&1 &` with the first unfinished line of `jobs.txt`.
@@ -48,13 +47,7 @@ mytopic/10 ./run.sh runs/mytopic/roster-a.json runs/mytopic/10 85000 80 60
 
 ## Shorter flights in fast games
 
-The bot refuses a flight when the chance that it outlasts neither its target nor its shooter is below 18.5 %, from the game's recent death rate. In a lobby of four Einsteinbots that is about 90 ticks at 50 deaths a minute, and no limit below about 25. In 60 s matches this gained 3.8 ± 1.2 kills/min.
-
-| # | Question | Line-up, seeds, matches | Time | Expected | If yes | If no |
-| --- | --- | --- | ---: | --- | --- | --- |
-| 6 | Does it hold in full rounds? | `1-scaled`, 80600, 24 with `--seconds 300` | 45 min | +5 to +7, since the warm-up matters less | Quote this number in the README | Less than run 1: look at the thirds for the reason |
-
-A first try was thrown away after three minutes, because a nix build was using every core. Runs 1 to 6 play a build of the branch `flight-survival`, which still has the per-player rate that run 5 made us delete.
+Done and adopted, see the [experiment guide](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
 ### Not worth a run
 

@@ -50,6 +50,10 @@ with the solid white flight. Use Shift+← and Shift+→ to step between decisio
 In duels on 12 maps, Einsteinbot led [Gravitoast](https://github.com/Xyz00777/Gravitoast)
 by a median 1.5 kills per minute at both CPU budgets tested.
 
+Refusing shots that would probably arrive after the target or the shooter died
+raised scoring from **51.5 to 56.8 kills/min** per bot (+5.3 ± 1.4, better in
+22 of 24 full five-minute rounds between four Einsteinbots, build `b86124a`).
+
 In a separate four-player test on 12 maps, redrawing the map early gained
 a median **4.5 kills in the first 15 seconds**. The full-round advantage
 was less certain.
