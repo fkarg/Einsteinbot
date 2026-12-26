@@ -196,7 +196,8 @@ burst of compute refining the last result. It used to treat a string of
 similar errors as independent evidence for another planet. Allowing for
 smooth missing gravity reduced spurious planets from seven to two across
 13 held-out worlds at 60 paths, though recall dipped at 16 and 32.
-[Counts and tradeoff](benchmarks.md#estimator-planets-found)
+[Counts and tradeoff](benchmarks.md#estimator-planets-found) ·
+[Ablation on the current build](benchmarks.md#what-the-correlated-error-model-contributes)
 
 **Periodically start again.** Rebuilding with the ordinary solver cost too
 much. The sparse solver asks a cheaper question. Which few new masses

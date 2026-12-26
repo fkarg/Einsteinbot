@@ -261,6 +261,43 @@ in a held-out panel of 13 worlds (eight synthetic and five captured), while
 total true planets found within two units rose from **272 to 283**. Recall was
 lower at the 16- and 32-path checkpoints. [Panel and build details](https://github.com/fkarg/Einsteinbot/blob/b066bbba5fb2dce43984cc731bd01488cea37292/docs/benchmarks.md#estimator-planets-found)
 
+### What the correlated error model contributes
+
+Devtool can switch only this model off (`estimator.correlated_errors: false`).
+The ablation still estimates how large the errors from undiscovered planets
+are, but treats every row of a path as an independent error. Both arms ran
+build `045350d` on the same 22 maps with 24 planets each: captures 179, 181,
+183, 185, 186 and 187, and `synth:8101:24` to `synth:8116:24`. The table sums
+over all 22 maps (528 planets). *Found* means within two units, *spurious*
+means no true planet within 15.
+
+| Paths | Spurious, independent → correlated | Found, independent → correlated | Maps with more / equal / fewer found |
+| ---: | ---: | ---: | ---: |
+| 16 | 28 → **1** | 197 → **277** | 20 / 2 / 0 |
+| 32 | 15 → **3** | 397 → **434** | 16 / 3 / 3 |
+| 60 | 13 → **8** | 491 → **506** | 3 / 19 / 0 |
+| 120 | 2 → **1** | 525 → 525 | 0 / 22 / 0 |
+
+The model helps while many planets are missing. An undiscovered planet bends a
+whole stretch of a path, and counting its rows as separate evidence pays for a
+planet that isn't there. With enough paths both arms find the same planets.
+
+Limits: this is the deterministic `eval` replay of the ordinary estimator,
+without a wall clock. Live rounds also use the sparse solver for the opening,
+so the table does not measure live kills. All 8 spurious planets left at 60
+paths are on three captures (179, 183 and 187), none on the synthetic maps.
+The Kalman filter evaluates the model in linear time. The ablation tests the
+correlation, not the filter as an algorithm.
+
+```sh
+echo '{"estimator": {"correlated_errors": false}}' > independent.json
+cargo run --release --bin devtool -- eval --world synth:8101:24 --mode estimator \
+  --paths 120 --checkpoints 16,32,60,120 --threads 1 --config independent.json --out independent-8101.json
+```
+
+Leave out `--config` for the default arm, then compare `spurious` and `recall2`
+at each checkpoint.
+
 ## Estimator: keeping up in real time
 
 On a timed replay of capture 55's first map, feeding one completed path every
