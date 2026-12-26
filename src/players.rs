@@ -137,13 +137,10 @@ impl PlayerLedger {
         self.bounty(player)
     }
 
-    /// Deaths per millisecond of `player` at the recent pace: its own by `own_share`, the rest
-    /// the average of `players`, since a few seconds of one player's deaths are noisy.
+    /// Deaths per millisecond of one player at the recent pace, averaged over `players`.
     pub(crate) fn death_rate(
         &self,
-        player: u32,
         players: impl ExactSizeIterator<Item = u32>,
-        own_share: f64,
         now_ms: i64,
     ) -> f64 {
         let deaths = |id: u32| {
@@ -157,7 +154,7 @@ impl PlayerLedger {
         let watched = self
             .watching_since
             .map_or(0.0, |since| PACE_MEMORY_MS * (1.0 - faded(since, now_ms)));
-        (own_share * deaths(player) + (1.0 - own_share) * average) / watched.max(MIN_PACE_MS)
+        average / watched.max(MIN_PACE_MS)
     }
 
     /// Round score (kill points, deaths) of `player`; `None` when not known.
@@ -313,29 +310,27 @@ mod tests {
     }
 
     #[test]
-    fn death_rates_follow_each_players_recent_deaths_and_the_games() {
+    fn the_death_rate_follows_the_games_recent_deaths() {
         let mut ledger = PlayerLedger::default();
-        let rate = |ledger: &PlayerLedger, id, now| {
-            60_000.0 * ledger.death_rate(id, [1, 2, 3].into_iter(), 0.5, now)
-        };
-        assert_eq!(rate(&ledger, 2, 0), 0.0);
+        let rate =
+            |ledger: &PlayerLedger, now| 60_000.0 * ledger.death_rate([1, 2, 3].into_iter(), now);
+        assert_eq!(rate(&ledger, 0), 0.0);
         // Player 2 dies every second, the other two never: 60 and 0 a minute, 20 on average.
         // The first ten seconds already show the full pace.
         for death in 0..200 {
             if death == 10 {
-                assert!((35.0..45.0).contains(&rate(&ledger, 2, 9_000)));
+                assert!((17.0..23.0).contains(&rate(&ledger, 9_000)));
             }
             ledger.shot_finished(1, Some(&at(0.0, 0.0)));
             ledger.repositioned(2, Some(&at(0.0, 0.0)), death * 1000);
         }
         let now = 199_000;
-        assert!((rate(&ledger, 2, now) - 40.0).abs() < 2.0);
-        assert!((rate(&ledger, 1, now) - 10.0).abs() < 1.0);
+        assert!((rate(&ledger, now) - 20.0).abs() < 1.0);
         // A move without a shot ending there is a new map, not a death.
         ledger.repositioned(3, Some(&at(500.0, 0.0)), now);
-        assert!((rate(&ledger, 3, now) - 10.0).abs() < 1.0);
+        assert!((rate(&ledger, now) - 20.0).abs() < 1.0);
         // A quiet spell calms it again.
-        assert!(rate(&ledger, 2, now + 40_000) < 6.0);
+        assert!(rate(&ledger, now + 40_000) < 3.0);
     }
 
     #[test]

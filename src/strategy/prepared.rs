@@ -197,12 +197,7 @@ impl VerifiedRoutes {
         }
         let ms_per_tick = 1000.0 / state.step_rate();
         decision.round_time_left_ms = state.round_time_left_ms(now_ms);
-        decision.flight_limit_ticks = state
-            .player_positions
-            .keys()
-            .filter(|&&id| id != self.own)
-            .map(|&id| state.flight_limit(&self.settings, id))
-            .max();
+        decision.flight_limit_ticks = Some(state.flight_limit(&self.settings));
         decision.own_doom = state
             .own_id
             .map(|own| doom_probability(&self.kills, own, now_ms as f64 + THREAT_HORIZON_MS));
@@ -544,7 +539,7 @@ impl TargetingPolicy {
                         points: vec![origin.clone()],
                     },
                     self.world,
-                    self.route_samples(state, shot.predicted_victim.unwrap()),
+                    self.route_samples(state),
                     &players,
                     self.settings.target_radius,
                 )
@@ -656,7 +651,7 @@ impl TargetingPolicy {
                     own,
                     players,
                     self.settings.target_radius,
-                    self.route_samples(state, route.victim),
+                    self.route_samples(state),
                 )
                 .filter(|&hit| hit == (route.victim, route.hit.flight_ticks - 1))
                 .map(|_| route.clone())
@@ -674,9 +669,9 @@ impl TargetingPolicy {
         confirmed
     }
 
-    fn route_samples(&self, state: &BotState, victim: u32) -> usize {
+    fn route_samples(&self, state: &BotState) -> usize {
         self.prepared_route_samples
-            .min(state.flight_limit(&self.settings, victim))
+            .min(state.flight_limit(&self.settings))
     }
 
     /// Simulate one control from our position on `state`'s belief, through its first player
@@ -697,7 +692,7 @@ impl TargetingPolicy {
         };
         let belief = state.map_belief.as_ref();
         let map = belief.map_or(&empty, |b| &b.map);
-        let samples = self.route_samples(state, victim);
+        let samples = self.route_samples(state);
         let path = ProjectilePath::integrate(
             map,
             self.route_correction(belief),
