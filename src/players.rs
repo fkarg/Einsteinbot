@@ -26,8 +26,16 @@ pub const ENERGY_LIMIT: f64 = 200.0;
 pub const DEFAULT_ENERGY_RATE: f64 = 2.5;
 /// A shot ending this close to a player's old position killed them (as `map_change`).
 pub(crate) const KILL_RADIUS: f32 = 12.0;
+/// How far back `death_rate` looks: deaths count less with age, by a factor e per this time.
+const PACE_MEMORY_MS: f64 = 20_000.0;
+/// The least time `death_rate` spreads deaths over, so that the first one is not a fast pace.
+const MIN_PACE_MS: f64 = 5_000.0;
 /// Upstream default `debrisSpeed`.
 const DEBRIS_SPEED: f64 = 3.0;
+
+fn faded(at_ms: i64, now_ms: i64) -> f64 {
+    (-(now_ms - at_ms).max(0) as f64 / PACE_MEMORY_MS).exp()
+}
 
 pub(crate) fn is_debris(angle_degrees: f64, velocity: f64) -> bool {
     velocity == DEBRIS_SPEED && angle_degrees.fract() != 0.0
@@ -56,6 +64,13 @@ pub struct PlayerLedger {
     score: BTreeMap<u32, (u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     best: Option<BestRefresh>,
+    /// Every player's recent deaths, each fading over `PACE_MEMORY_MS`, and the latest one's
+    /// time. Kept across maps: the same players usually go on.
+    #[serde(default)]
+    recent_deaths: BTreeMap<u32, (f64, i64)>,
+    /// When we first saw a player: `recent_deaths` covers no time before it.
+    #[serde(default)]
+    watching_since: Option<i64>,
 }
 
 /// Experimental BEST schedule for the harness's paced 60 Hz rounds.
@@ -122,6 +137,29 @@ impl PlayerLedger {
         self.bounty(player)
     }
 
+    /// Deaths per millisecond of `player` at the recent pace: its own by `own_share`, the rest
+    /// the average of `players`, since a few seconds of one player's deaths are noisy.
+    pub(crate) fn death_rate(
+        &self,
+        player: u32,
+        players: impl ExactSizeIterator<Item = u32>,
+        own_share: f64,
+        now_ms: i64,
+    ) -> f64 {
+        let deaths = |id: u32| {
+            self.recent_deaths
+                .get(&id)
+                .map_or(0.0, |&(deaths, at_ms)| deaths * faded(at_ms, now_ms))
+        };
+        let count = players.len().max(1) as f64;
+        let average = players.map(deaths).sum::<f64>() / count;
+        // The fading memory's length so far: short after joining, `PACE_MEMORY_MS` in the end.
+        let watched = self
+            .watching_since
+            .map_or(0.0, |since| PACE_MEMORY_MS * (1.0 - faded(since, now_ms)));
+        (own_share * deaths(player) + (1.0 - own_share) * average) / watched.max(MIN_PACE_MS)
+    }
+
     /// Round score (kill points, deaths) of `player`; `None` when not known.
     pub fn score(&self, player: u32) -> Option<(u32, u32)> {
         self.score.get(&player).copied()
@@ -177,6 +215,7 @@ impl PlayerLedger {
     /// when we joined) the energy is unknown.
     pub fn repositioned(&mut self, player: u32, old: Option<&Point>, now_ms: i64) {
         let shot_end = self.last_shot_end.take();
+        self.watching_since.get_or_insert(now_ms);
         let Some(old) = old else {
             if self.seen_boundary {
                 self.known.insert(player, (SPAWN_ENERGY, now_ms));
@@ -192,6 +231,8 @@ impl PlayerLedger {
         });
         // Every death ends a shot at the victim; a move without one is a new map's respawn.
         if let Some(killer) = killer {
+            let recent = self.recent_deaths.entry(player).or_insert((0.0, now_ms));
+            *recent = (recent.0 * faded(recent.1, now_ms) + 1.0, now_ms);
             let bounty = if let Some(mut best) = self.best.take() {
                 // Step zero finishes one tick after the boundary. Refresh
                 // before crediting this death, even across several quiet periods.
@@ -269,6 +310,32 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Point {
         Point { x, y }
+    }
+
+    #[test]
+    fn death_rates_follow_each_players_recent_deaths_and_the_games() {
+        let mut ledger = PlayerLedger::default();
+        let rate = |ledger: &PlayerLedger, id, now| {
+            60_000.0 * ledger.death_rate(id, [1, 2, 3].into_iter(), 0.5, now)
+        };
+        assert_eq!(rate(&ledger, 2, 0), 0.0);
+        // Player 2 dies every second, the other two never: 60 and 0 a minute, 20 on average.
+        // The first ten seconds already show the full pace.
+        for death in 0..200 {
+            if death == 10 {
+                assert!((35.0..45.0).contains(&rate(&ledger, 2, 9_000)));
+            }
+            ledger.shot_finished(1, Some(&at(0.0, 0.0)));
+            ledger.repositioned(2, Some(&at(0.0, 0.0)), death * 1000);
+        }
+        let now = 199_000;
+        assert!((rate(&ledger, 2, now) - 40.0).abs() < 2.0);
+        assert!((rate(&ledger, 1, now) - 10.0).abs() < 1.0);
+        // A move without a shot ending there is a new map, not a death.
+        ledger.repositioned(3, Some(&at(500.0, 0.0)), now);
+        assert!((rate(&ledger, 3, now) - 10.0).abs() < 1.0);
+        // A quiet spell calms it again.
+        assert!(rate(&ledger, 2, now + 40_000) < 6.0);
     }
 
     #[test]

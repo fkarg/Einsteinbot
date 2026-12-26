@@ -546,6 +546,28 @@ impl BotState {
         self.step_rate
     }
 
+    /// How many ticks a new shot at `victim` may fly (`TargetingSettings::min_flight_survival`).
+    /// By impact the victim must not have died, and we at most once: the debris of our second
+    /// death takes the shot's slot.
+    fn flight_limit(&self, settings: &TargetingSettings, victim: u32) -> usize {
+        let longest = settings.max_simulation_ticks.max(2);
+        let (Some(now), Some(own)) = (self.clock_ms, self.own_id) else {
+            return longest;
+        };
+        let per_tick = |id| {
+            let players = self.player_positions.keys().copied();
+            let share = settings.own_pace_share;
+            self.players.death_rate(id, players, share, now) * 1000.0 / self.step_rate()
+        };
+        let (theirs, ours) = (per_tick(victim), per_tick(own));
+        (MIN_FLIGHT_LIMIT..longest)
+            .find(|&ticks| {
+                let t = ticks as f64;
+                (-(theirs + ours) * t).exp() * (1.0 + ours * t) < settings.min_flight_survival
+            })
+            .unwrap_or(longest)
+    }
+
     /// Server steps per second: measured, else `in_flight::DEFAULT_STEP_RATE`.
     pub fn step_rate(&self) -> f64 {
         self.step_rate.unwrap_or(DEFAULT_STEP_RATE)
@@ -798,6 +820,8 @@ const ROUND_END_GRACE_MS: f64 = 250.0;
 const ROUND_END_OVERSHOOT_TICKS: f64 = 200.0;
 /// Flight ticks above which 16-slot projectile ring-buffer eviction and rival races accelerate.
 const SLOT_HAZARD_START_TICKS: usize = 100;
+/// No pace shortens the longest flight below this (`min_flight_survival`).
+const MIN_FLIGHT_LIMIT: usize = 60;
 /// Extra tick penalty per flight tick past `SLOT_HAZARD_START_TICKS`.
 const SLOT_HAZARD_SLOPE: f64 = 1.0;
 const PREFER_TENTHS_LEVEL: f64 = HIT_RESERVE / 2.0;
@@ -831,6 +855,14 @@ pub enum SparsePolicy {
 pub struct TargetingSettings {
     pub angle_step_degrees: u16,
     pub max_simulation_ticks: usize,
+    /// The least chance that a shot's flight outlasts neither its target nor its shooter, at
+    /// the pace players die lately; a longer flight is not fired. 0.185 is 1.25 average
+    /// lifetimes among equals, and shortens flights below `max_simulation_ticks` only when
+    /// players die more than about 25 times a minute.
+    pub min_flight_survival: f64,
+    /// How much of a player's death rate is its own recent one for `min_flight_survival`; the
+    /// rest is the average of the game's players.
+    pub own_pace_share: f64,
     pub target_radius: f64,
     /// New coverage cells (`coverage::CELL_SIZE`) a probe's predicted path must cross to be
     /// fired when no hit is predicted (`ShotReason::Information`); infinite disables probes.
@@ -901,6 +933,8 @@ impl Default for TargetingSettings {
         Self {
             angle_step_degrees: 10,
             max_simulation_ticks: 180,
+            min_flight_survival: 0.185,
+            own_pace_share: 0.5,
             target_radius: 4.0,
             information_threshold: f64::INFINITY,
             coverage_penalty: 40.0,
@@ -996,6 +1030,9 @@ pub struct Decision {
     pub round_time_left_ms: Option<i64>,
     /// Chance an in-flight shot kills us within `THREAT_HORIZON_MS`; `None` without a clock.
     pub own_doom: Option<f64>,
+    /// The longest flight allowed at the game's pace, at the player it is longest for
+    /// (`TargetingSettings::min_flight_survival`).
+    pub flight_limit_ticks: Option<usize>,
     /// Ranked candidates (unknown outcomes first) and predicted hits among them.
     pub candidates: usize,
     pub hits: usize,
@@ -1129,6 +1166,7 @@ impl Decision {
             "wait_reason": self.wait_reason,
             "round_time_left_ms": self.round_time_left_ms,
             "own_doom": self.own_doom,
+            "flight_limit_ticks": self.flight_limit_ticks,
             "candidates": self.candidates,
             "hits": self.hits,
             "top_hits": self.top_hits,
@@ -1496,6 +1534,15 @@ impl TargetingPolicy {
         } else {
             self.settings.max_simulation_ticks.max(2)
         };
+        // Shots already flying are forecast to `max_samples`; new ones may not fly past these.
+        let flight_limits = state
+            .player_positions
+            .keys()
+            .filter(|&&id| !flex_path && id != own_id)
+            .map(|&id| (id, state.flight_limit(&self.settings, id)))
+            .collect::<BTreeMap<_, _>>();
+        let flight_limit = flight_limits.values().copied().max().unwrap_or(max_samples);
+        decision.flight_limit_ticks = Some(flight_limit);
         let players = state
             .player_positions
             .iter()
@@ -1618,7 +1665,7 @@ impl TargetingPolicy {
                     .collect::<BTreeMap<_, _>>()
             });
         let simulate_with = |velocity: i32, angle: f64, roster: &[(u32, Vec2)], samples: usize| {
-            let samples = samples.min(max_samples);
+            let samples = samples.min(flight_limit);
             if let Some(path) = cached
                 .as_ref()
                 .and_then(|paths| paths.get(&(velocity, angle_key(angle))))
@@ -1776,6 +1823,13 @@ impl TargetingPolicy {
                 }
                 _ => closest_distance(&trajectory.points),
             };
+            if let Termination::PlayerCollision(id) = trajectory.termination
+                && flight_limits
+                    .get(&id)
+                    .is_some_and(|&limit| trajectory.points.len() > limit)
+            {
+                return None;
+            }
             let choice = ShotChoice {
                 velocity,
                 angle_degrees: angle,
@@ -1803,7 +1857,7 @@ impl TargetingPolicy {
                 points: trajectory.points,
             })
         };
-        let evaluate = |velocity, angle| evaluate_with_limit(velocity, angle, max_samples);
+        let evaluate = |velocity, angle| evaluate_with_limit(velocity, angle, flight_limit);
         let evaluate_batch = |shots: Vec<(i32, i32)>| {
             let candidate =
                 |(velocity, angle)| running().then(|| evaluate(velocity, f64::from(angle)));
@@ -1910,7 +1964,7 @@ impl TargetingPolicy {
                 launch: start,
                 roster: &players,
                 covered: &state.covered_cells,
-                max_samples,
+                max_samples: flight_limit,
                 target_radius: self.settings.target_radius,
                 noise_scale: belief.residual_model?.scale,
                 paths_fitted: belief.paths_fitted?,
@@ -2251,7 +2305,7 @@ impl TargetingPolicy {
                 correction,
                 self.world,
                 self.settings.target_radius,
-                max_samples - 1,
+                flight_limit - 1,
                 state.energy_outlook,
                 self.settings.flight_cost_scale,
                 self.settings.velocity_cost_ticks,
@@ -2515,7 +2569,7 @@ impl TargetingPolicy {
                 seed.angle_degrees,
                 own_id,
                 &eligible_targets,
-                max_samples,
+                flight_limit,
                 |angle, samples| {
                     running()
                         .then(|| simulate_with(seed.velocity, angle, &[], samples))
@@ -3649,6 +3703,40 @@ mod tests {
         assert!((shot.wait_ticks as f64 - expected).abs() <= 1.0);
         let decision = policy.decide(&state, 14.0);
         assert_eq!(decision.top_hits[0].wait_ticks, shot.wait_ticks);
+    }
+
+    #[test]
+    fn a_fast_game_refuses_the_long_flights_a_calm_one_takes() {
+        let mut state = BotState::default();
+        state.observe(&ServerEvent::OwnId { player_id: 1 });
+        state.set_player_position(1, Point { x: 100.0, y: 300.0 });
+        state.set_player_position(2, Point { x: 700.0, y: 300.0 });
+        let policy = TargetingPolicy::default();
+        state.set_clock_ms(60_000);
+        state.step_rate = Some(60.0);
+        // 600 units at speed 5 take 120 ticks.
+        let calm = policy.decide(&state, 5.0);
+        assert_eq!(calm.flight_limit_ticks, Some(180));
+        assert!(calm.choice.is_some_and(|shot| shot.predicted_hit));
+        let place = Point { x: 0.0, y: 0.0 };
+        for death in 0..100 {
+            for player in [1, 2] {
+                state.players.shot_finished(3, Some(&place));
+                state
+                    .players
+                    .repositioned(player, Some(&place), death * 1200 - 60_000);
+            }
+        }
+        // Both players live 1.2 s: 1.25 lifetimes are 90 ticks.
+        let fast = policy.decide(&state, 5.0);
+        assert!((85..=100).contains(&fast.flight_limit_ticks.unwrap()));
+        assert!(!fast.choice.is_some_and(|shot| shot.predicted_hit));
+        assert!(
+            policy
+                .decide(&state, 14.0)
+                .choice
+                .is_some_and(|shot| shot.predicted_hit)
+        );
     }
 
     #[test]
