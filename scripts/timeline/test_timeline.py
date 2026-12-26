@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
+import relative as timeline_rel  # noqa: E402
 import run as timeline_run  # noqa: E402
 import score as timeline_score  # noqa: E402
 
@@ -44,6 +45,29 @@ class TestTimeline(unittest.TestCase):
                 self.assertTrue(seen.isdisjoint(cpus))
                 seen.update(cpus)
         self.assertEqual(len(seen), 30)
+
+    def test_allocate_lanes_soft_and_relative(self):
+        cores = [[i, i + 16] for i in range(16)]
+        soft_alloc, soft_shared = timeline_run.allocate_lanes(cores, lanes=3, yardstick="soft")
+        self.assertEqual(len(soft_alloc), 3)
+        for lane in soft_alloc:
+            self.assertNotIn("Anchor", lane)
+            self.assertEqual(len(lane["Cand"].split(",")), 6)
+            self.assertEqual(len(lane["Gravitoast"].split(",")), 2)
+            self.assertEqual(lane["DummyA"], soft_shared)
+            self.assertEqual(lane["DummyB"], soft_shared)
+
+        rel_alloc, rel_shared = timeline_rel.allocate_relative_lanes(cores, lanes=3, bot_cores=1)
+        self.assertEqual(len(rel_alloc), 3)
+        seen = set()
+        for lane in rel_alloc:
+            for key in ("OldA", "OldB", "NewA", "NewB"):
+                cpus = set(lane[key].split(","))
+                self.assertEqual(len(cpus), 2)
+                self.assertTrue(seen.isdisjoint(cpus))
+                seen.update(cpus)
+            self.assertEqual(lane["Dummy1"], rel_shared)
+        self.assertEqual(len(seen), 24)
 
     def test_split_seeds(self):
         self.assertEqual(timeline_run.split_seeds(84000, 6, 3), [(84000, 2), (84002, 2), (84004, 2)])

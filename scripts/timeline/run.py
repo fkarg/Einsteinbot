@@ -44,9 +44,9 @@ def discover_physical_cores():
     return [sorted(cpus) for _, cpus in sorted(by_core.items())]
 
 
-def allocate_lanes(physical_cores, lanes=3, cand_cores=3, anchor_cores=1, toast_cores=1):
+def allocate_lanes(physical_cores, lanes=3, cand_cores=3, anchor_cores=1, toast_cores=1, yardstick="default"):
     """Split physical cores into disjoint per-lane bot slices plus a shared server/dummy slice."""
-    per_lane = cand_cores + anchor_cores + toast_cores
+    per_lane = cand_cores + (anchor_cores if yardstick == "default" else 0) + toast_cores
     needed = lanes * per_lane + 1
     if len(physical_cores) < needed:
         raise RuntimeError(
@@ -62,18 +62,22 @@ def allocate_lanes(physical_cores, lanes=3, cand_cores=3, anchor_cores=1, toast_
     for _ in range(lanes):
         c_slice = physical_cores[idx : idx + cand_cores]
         idx += cand_cores
-        a_slice = physical_cores[idx : idx + anchor_cores]
-        idx += anchor_cores
+        lane_map = {"Cand": flatten(c_slice)}
+        if yardstick == "default":
+            a_slice = physical_cores[idx : idx + anchor_cores]
+            idx += anchor_cores
+            lane_map["Anchor"] = flatten(a_slice)
         t_slice = physical_cores[idx : idx + toast_cores]
         idx += toast_cores
-        alloc.append({
-            "Cand": flatten(c_slice),
-            "Anchor": flatten(a_slice),
-            "Gravitoast": flatten(t_slice),
-        })
+        lane_map["Gravitoast"] = flatten(t_slice)
+        alloc.append(lane_map)
     shared = flatten(physical_cores[idx:])
     for lane in alloc:
-        lane["Dummy"] = shared
+        if yardstick == "default":
+            lane["Dummy"] = shared
+        else:
+            lane["DummyA"] = shared
+            lane["DummyB"] = shared
     return alloc, shared
 
 
@@ -90,7 +94,7 @@ def split_seeds(seed, rounds, lanes):
     return slices
 
 
-def make_roster(milestone, cand_bin, anchor_bin, gravitoast_bin, cpu_map, record_db):
+def make_roster(milestone, cand_bin, anchor_bin, gravitoast_bin, cpu_map, record_db, yardstick="default"):
     def wrap(name, argv):
         cmd = [sys.executable, str(MEASURE), "--out", f"{{out}}/{name}.cpu.json"]
         if cpu_map and cpu_map.get(name):
@@ -115,6 +119,13 @@ def make_roster(milestone, cand_bin, anchor_bin, gravitoast_bin, cpu_map, record
     dummy_argv = ein_argv(anchor_bin, True, ("--dummy", "--no-target"))
     toast_argv = [str(gravitoast_bin), "127.0.0.1", "--port", "{port}", "--name", "{name}"]
 
+    if yardstick == "soft":
+        return [
+            wrap("Cand", cand_argv),
+            wrap("Gravitoast", toast_argv),
+            wrap("DummyA", dummy_argv),
+            wrap("DummyB", dummy_argv),
+        ]
     return [
         wrap("Cand", cand_argv),
         wrap("Anchor", anchor_argv),
@@ -137,6 +148,7 @@ def run_milestone(milestone, args, lane_allocs):
     (m_out / "milestone.json").write_text(json.dumps({
         **milestone,
         "anchor": args.anchor,
+        "yardstick": args.yardstick,
         "seed": args.seed,
         "rounds": args.rounds,
         "seconds": args.seconds,
@@ -151,7 +163,9 @@ def run_milestone(milestone, args, lane_allocs):
         lane_dir = m_out / f"lane-{lane_idx}"
         roster_path = m_out / f"roster-lane-{lane_idx}.json"
         cpu_map = lane_allocs[lane_idx] if lane_allocs else None
-        roster = make_roster(milestone, cand_bin, anchor_bin, args.gravitoast.resolve(), cpu_map, args.record_db)
+        roster = make_roster(
+            milestone, cand_bin, anchor_bin, args.gravitoast.resolve(), cpu_map, args.record_db, args.yardstick
+        )
         roster_path.write_text(json.dumps(roster, indent=2) + "\n")
 
         cmd = [
@@ -200,10 +214,13 @@ def main():
     parser.add_argument("--cand-cores", type=int, default=3)
     parser.add_argument("--anchor-cores", type=int, default=1)
     parser.add_argument("--toast-cores", type=int, default=1)
+    parser.add_argument("--yardstick", choices=("default", "soft"), default="default",
+                        help="default: Cand+Anchor+Gravitoast+Dummy; soft: Cand+Gravitoast+2xDummy")
     parser.add_argument("--no-pin", action="store_true")
     parser.add_argument("--record-db", action="store_true", help="keep SQLite captures (default: --no-record)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--non-pilot", action="store_true", help="run all milestones not in --pilot")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--commits", nargs="+")
     args = parser.parse_args()
@@ -214,10 +231,12 @@ def main():
         selected = [by_hash[c] for c in args.commits]
     elif args.all:
         selected = manifest
+    elif args.non_pilot:
+        selected = [m for m in manifest if not m.get("pilot")]
     elif args.pilot:
         selected = [m for m in manifest if m.get("pilot")]
     else:
-        parser.error("specify one of --pilot, --all, or --commits")
+        parser.error("specify one of --pilot, --non-pilot, --all, or --commits")
 
     lane_allocs = None
     if not args.no_pin:
@@ -230,6 +249,7 @@ def main():
             cand_cores=args.cand_cores,
             anchor_cores=args.anchor_cores,
             toast_cores=args.toast_cores,
+            yardstick=args.yardstick,
         )
         print(f"Pinned {args.lanes} lanes ({len(cores)} physical cores total; shared server/dummy CPUs={shared}):", flush=True)
         for i, alloc in enumerate(lane_allocs):
