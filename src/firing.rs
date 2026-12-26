@@ -59,6 +59,9 @@ const PRESEND_POLL: Duration = Duration::from_millis(400);
 const PRESEND_ANCHOR_AGE: Duration = Duration::from_millis(1500);
 const FIXED_POLL: Duration = Duration::from_secs(1);
 const TIGHT_FIXED_POLL: Duration = Duration::from_secs(3);
+/// The step rate measured from flights replaces the clock's period beyond this disagreement;
+/// arrival jitter alone moves their average by less.
+const FLIGHT_RATE_TOLERANCE: f64 = 0.05;
 /// Affordability is searched at most this many steps ahead.
 const MAX_LOOKAHEAD_STEPS: i64 = 60 * 60;
 
@@ -91,6 +94,8 @@ pub struct StepClock {
     pinned: bool,
     /// The period was measured (not the assumed 1000/60 ms).
     measured: bool,
+    /// The period comes from flights, until a chain measures it again.
+    from_flights: bool,
 }
 
 impl Default for StepClock {
@@ -101,6 +106,7 @@ impl Default for StepClock {
             period_ms: PINNED_STEP_MS,
             pinned: false,
             measured: false,
+            from_flights: false,
         }
     }
 }
@@ -124,6 +130,7 @@ impl StepClock {
         };
         if step - first_step >= PERIOD_MIN_STEPS {
             self.measured = true;
+            self.from_flights = false;
             let measured = signed_ms(at, first_at) / (step - first_step) as f64;
             self.pinned = (measured / PINNED_STEP_MS - 1.0).abs() < PINNED_TOLERANCE;
             self.period_ms = if self.pinned {
@@ -131,6 +138,17 @@ impl StepClock {
             } else {
                 measured
             };
+        }
+    }
+
+    /// Follow the step rate measured from flights. Kills and deaths break the energy chains, so
+    /// in a match a server that slows down is often seen by flights only.
+    fn follow_flights(&mut self, steps_per_second: f64) {
+        let period_ms = 1000.0 / steps_per_second;
+        if self.from_flights || (period_ms / self.period_ms - 1.0).abs() > FLIGHT_RATE_TOLERANCE {
+            self.from_flights = true;
+            self.pinned = false;
+            self.period_ms = period_ms;
         }
     }
 
@@ -939,6 +957,9 @@ impl<T> FiringController<T> {
     /// again (energy alone also fits the rate scaled with the step count).
     pub fn set_step_rate_hint(&mut self, steps_per_second: Option<f64>) {
         self.step_rate_hint = steps_per_second;
+        if let Some(rate) = steps_per_second.filter(|rate| rate.is_finite() && *rate > 1.0) {
+            self.clock.follow_flights(rate);
+        }
         if let (Some(hint), Some(learned)) = (steps_per_second, self.learned_step_rate)
             && (learned / hint - 1.0).abs() > 0.15
         {
@@ -1395,6 +1416,31 @@ mod tests {
             firing.ledger.energy_at(80),
             Some(server_energy(after, per_step, 7))
         );
+    }
+
+    #[test]
+    fn a_pinned_clock_follows_flights_when_the_server_slows_down() {
+        // Kills and deaths break the energy chains, so only flights show the new step rate.
+        let start = Instant::now();
+        let mut firing = FiringController::<()>::new(start, PollPolicy::Ledger, 2);
+        firing.clock.anchor(at(start, 0), 0, true);
+        firing.clock.anchor(at(start, 300), 300, true);
+        assert!(firing.clock.pinned());
+        // Arrival jitter of a few flights does not unpin an exact clock.
+        firing.set_step_rate_hint(Some(58.5));
+        assert!(firing.clock.pinned());
+        firing.set_step_rate_hint(Some(50.0));
+        assert!(!firing.clock.pinned());
+        assert_eq!(firing.clock.period_ms(), 20.0);
+        // From then on every change counts, until an energy chain measures the period again.
+        firing.set_step_rate_hint(Some(51.0));
+        assert_eq!(firing.clock.period_ms(), 1000.0 / 51.0);
+        let slow = |step: i64| shifted(at(start, 300), step as f64 * 19.0);
+        firing.clock.anchor(slow(0), 1000, false);
+        firing.clock.anchor(slow(300), 1300, true);
+        assert!((firing.clock.period_ms() - 19.0).abs() < 1e-6);
+        firing.set_step_rate_hint(Some(51.0));
+        assert!((firing.clock.period_ms() - 19.0).abs() < 1e-6);
     }
 
     #[test]
