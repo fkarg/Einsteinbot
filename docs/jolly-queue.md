@@ -43,6 +43,8 @@ Three lanes give each bot one physical core, about what it had on the laptop. A 
 
 Runs 1 and 3 decide the merge, one hour together. The rest only tunes.
 
+**Results so far (jolly, 80 matches each, 2026-12-25):** run 1 **+3.8 ± 1.2** kills/min, better in 57 matches; run 2 +1.2 ± 1.5 for the scaled rule over the cutoff; run 3 +0.6 ± 2.2 with a higher hit share (+4.1 ± 1.9 points). `flight-survival` was merged on 2026-12-26 with the scaled rule. Runs 4 to 6 are under way.
+
 ### Not worth a run
 
 - **Refusing shots with a low hit chance.** Fewer than one shot in twenty had an estimated chance below 60 %, and a hard gate on it already failed (see the experiment guide).
