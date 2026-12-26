@@ -159,9 +159,20 @@ def cmd_run(args):
                 f.result()
 
 
-def score_pair(pair_dir):
-    meta = json.loads((pair_dir / "pair.json").read_text())
-    blocks = sorted(pair_dir.glob("**/main-b*/block.json"))
+def pool_pairs(run_dirs):
+    """Group the folders of the same OLD:NEW pair across runs, in the order of the first run."""
+    groups = {}
+    for root in run_dirs:
+        for path in sorted(root.glob("*/pair.json")):
+            meta = json.loads(path.read_text())
+            groups.setdefault((meta["old"]["commit"], meta["new"]["commit"]), []).append(path.parent)
+    return list(groups.values())
+
+
+def score_pair(pair_dirs):
+    """Score one pair over the matches of all its folders (runs with different seeds)."""
+    meta = json.loads((pair_dirs[0] / "pair.json").read_text())
+    blocks = [p for d in pair_dirs for p in d.glob("**/main-b*/block.json")]
     matches = sorted((tl_score.score_block(p.parent) for p in blocks), key=lambda m: m["seed"])
     summary = {}
     for metric in tl_score.METRICS:
@@ -183,12 +194,12 @@ def score_pair(pair_dir):
             "diff_ci95": round(ci, 4) if ci is not None else None,
             "wins": sum(d > 0 for d in diffs),
         }
-    return {**meta, "matches_scored": len(matches), "metrics": summary}
+    return {**meta, "rounds": len(matches), "matches_scored": len(matches),
+            "seeds": [m["seed"] for m in matches], "metrics": summary}
 
 
 def cmd_score(args):
-    pair_dirs = sorted(p.parent for root in args.run_dirs for p in root.glob("*/pair.json"))
-    rows = [score_pair(d) for d in pair_dirs]
+    rows = [score_pair(dirs) for dirs in pool_pairs(args.run_dirs)]
     for r in rows:
         km = r["metrics"]["kills_per_min"]
         es = r["metrics"]["energy_per_shot"]

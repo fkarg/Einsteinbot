@@ -75,6 +75,18 @@ class TestTimeline(unittest.TestCase):
         self.assertEqual(pairs[0], ("dcc3629", "abfa6e2"))
         self.assertEqual(pairs[-1], ("7eff922", "31f7473"))
 
+    def test_relative_runs_pool_the_same_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for run, pairs in (("run12", ("a:b", "b:c")), ("run13", ("a:b", "b:c"))):
+                for index, pair in enumerate(pairs, 1):
+                    old, new = pair.split(":")
+                    folder = Path(tmp) / run / f"{index:02d}-{old}-vs-{new}"
+                    folder.mkdir(parents=True)
+                    (folder / "pair.json").write_text(json.dumps({"old": {"commit": old}, "new": {"commit": new}}))
+            groups = timeline_rel.pool_pairs([Path(tmp) / "run12", Path(tmp) / "run13"])
+        self.assertEqual([[d.parent.name for d in dirs] for dirs in groups], [["run12", "run13"]] * 2)
+        self.assertEqual([dirs[1].name for dirs in groups], ["01-a-vs-b", "02-b-vs-c"])
+
     def test_split_seeds(self):
         self.assertEqual(timeline_run.split_seeds(84000, 6, 3), [(84000, 2), (84002, 2), (84004, 2)])
         self.assertEqual(timeline_run.split_seeds(84000, 4, 3), [(84000, 2), (84002, 1), (84003, 1)])
