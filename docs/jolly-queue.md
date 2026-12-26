@@ -12,6 +12,7 @@ Matches here need more computing time than a laptop should give. Each entry says
 | [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 6 |
 | [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 7 |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | only if 7 is clearly positive |
+| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | proposed |
 
 Runs 1 to 5 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
@@ -22,7 +23,7 @@ Add a section below and a row with the state `proposed` to the table above, and 
 - the question, the result you expect, and what we do with either outcome,
 - the commits or settings of both sides (`Base` and `Var`), on a branch in this checkout or on GitHub,
 - the line-up, the number and length of the matches, and whether bots need more than one core each,
-- a new run number, and seeds nobody used: 80000-80699, 82100-82399 and 83000-83099 are taken.
+- a new run number, and seeds nobody used: 80000-80699, 82100-82399, 83000-83099 and 84000-84005 are taken.
 
 80 matches of 60 s with two bots a side take half an hour and resolve about ±1.4 kills/min.
 
@@ -99,3 +100,21 @@ Once its map is finished, the bot only records new paths and refits every 3 s (`
 | # | Question | Line-up, seed | Time | Expected | If yes | If no |
 | --- | --- | --- | ---: | --- | --- | --- |
 | 9 | Do settled maps cost kills? | `roster-builds`, 83000, 24 with `--seconds 300`, one match at a time | 2 h | 0 to +2, most of it in the last two thirds | Level or better: keep | Clearly worse: set `settled_refit` to `None` and look for shots on a map that was wrong while settled |
+
+## Development timeline pilot
+
+We want raw performance metrics across development history (`dcc3629` on 2026-11-26 through `31f7473` on 2026-12-26; 28 milestones in `scripts/timeline/milestones.json`, skipping docs/viewer/devtool-only commits) to drive interactive timeline graphs. Before spending ~1 h on all 28 milestones, run a 3-milestone pilot on the earliest estimator-v2 commits (`dcc3629`, `abfa6e2`, `19703c7`) to verify that they register measurable signal (`kills/min`, `dum_k/m`, `sh/min`, `k/shot`, `CPU/game`) against the fixed yardstick lobby instead of being completely floored out by modern `Anchor` + `Gravitoast`.
+
+All commits are on `main` (GitHub). Fixed yardstick lobby: `Cand` (milestone commit, `--target`, no `--no-tui` on `< 19852d6`) + `Anchor` (`31f7473`) + `Gravitoast` (`18e9acb`) + `Dummy` (`31f7473 --dummy --no-target`). Asymmetric physical-core pinning across 3 parallel lanes on jolly's 16 physical cores / 32 SMT threads (5 disjoint physical cores per lane: 3 cores / 6 threads for `Cand`, 1 core / 2 threads for `Anchor`, 1 core / 2 threads for `Gravitoast`; the 16th core / 2 threads shared by the 3 tournament servers + 3 dummies). Each bot runs through `scripts/timeline/measure.py` to record exact `user + sys` CPU seconds alongside `block.json`.
+
+```sh
+python3 scripts/timeline/build.py --bin-dir runs/timeline/bin --pilot --anchor 31f7473
+python3 scripts/timeline/run.py --bin-dir runs/timeline/bin --gravitoast GRAVITOAST \
+    --server TOURNAMENT --out runs/timeline/run10 --pilot --seed 84000 --rounds 6 --seconds 60
+python3 scripts/timeline/score.py runs/timeline/run10 --json runs/timeline/run10/timeline.json \
+    --csv runs/timeline/run10/timeline.csv
+```
+
+| # | Question | Line-up, seeds, matches | Time | Expected | If yes | If no |
+| --- | --- | --- | ---: | --- | --- | --- |
+| 10 | Do early v2 commits register measurable signal against `Anchor` + `Gravitoast` + `Dummy`? | `scripts/timeline/run.py --pilot`, seeds `84000–84005`, 6 × 60 s per milestone across 3 asymmetric lanes (3 milestones = 18 matches, 2 waves/milestone) | ~10 min (incl. builds) | Non-zero `sh/min` and rising `dum_k/m` / `kills/min` from `dcc3629` → `19703c7` | Queue Run 11 (`--all` remaining 25 milestones on the same seeds `84000–84005`, ~55 min) | Early bots are completely suppressed: soften yardstick (e.g. drop `Anchor` or add a second `Dummy`) before queuing Run 11 |

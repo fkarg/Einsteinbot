@@ -1,0 +1,282 @@
+[
+  {
+    "index": 1,
+    "commit": "dcc3629",
+    "date": "2026-11-26",
+    "kind": "baseline",
+    "pilot": true,
+    "no_tui": false,
+    "label": "v2 K<=1",
+    "annotation": "Estimator v2: K<=1 evidence-based physical-planet model"
+  },
+  {
+    "index": 2,
+    "commit": "abfa6e2",
+    "date": "2026-11-26",
+    "kind": "jump",
+    "pilot": true,
+    "no_tui": false,
+    "label": "Field-fit K>=2",
+    "annotation": "Field-comparison estimator along paths, grows K>=2"
+  },
+  {
+    "index": 3,
+    "commit": "19703c7",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": true,
+    "no_tui": false,
+    "label": "Cascade/B* (p11)",
+    "annotation": "Production cascade / B* / resumable estimator search (p11)"
+  },
+  {
+    "index": 4,
+    "commit": "47671b6",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": false,
+    "label": "Matern noise (p13)",
+    "annotation": "Measurement floor + correlated Matern model-error likelihood (p13)"
+  },
+  {
+    "index": 5,
+    "commit": "45eabef",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": false,
+    "label": "Short-hit + LM QR",
+    "annotation": "Short-hit / energy wait / bounded map wait (p15) + parallel More LM (p12b)"
+  },
+  {
+    "index": 6,
+    "commit": "6fed147",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": false,
+    "label": "Residual corr (p17)",
+    "annotation": "Residual gravity correction field for aiming (p17)"
+  },
+  {
+    "index": 7,
+    "commit": "643e636",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": false,
+    "label": "In-flight doom (p20)",
+    "annotation": "Map-change detection (p19) + in-flight prediction & doomed-target avoidance (p20)"
+  },
+  {
+    "index": 8,
+    "commit": "4c6d279",
+    "date": "2026-11-27",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Geo constraints (p21)",
+    "annotation": "Hard generator geometry constraints, default planet cap 32 (p21)"
+  },
+  {
+    "index": 9,
+    "commit": "a11f07c",
+    "date": "2026-11-28",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Resumable refit (p29)",
+    "annotation": "Pre-emption/contact fixes, leader bounty (p24), resumable full-row refit (p29)"
+  },
+  {
+    "index": 10,
+    "commit": "431216c",
+    "date": "2026-11-28",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Async Rayon + budget",
+    "annotation": "Server-mirrored byte budget (p28) + async Rayon targeting pool"
+  },
+  {
+    "index": 11,
+    "commit": "476ab22",
+    "date": "2026-11-29",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Fused grav + frac",
+    "annotation": "Post-opening worker shift, fused gravity/collision, fractional fallback, respawn pause"
+  },
+  {
+    "index": 12,
+    "commit": "1969718",
+    "date": "2026-12-01",
+    "kind": "drop",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Global fire hold (drop)",
+    "annotation": "Hold fire globally while any own shot is predicted to hit (fixed same day in 3cd01e4)"
+  },
+  {
+    "index": 13,
+    "commit": "a18a099",
+    "date": "2026-12-02",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Victim hold + RK4",
+    "annotation": "Continuous near-miss retry, victim-scoped hold (3cd01e4), RK4-prioritized targeting"
+  },
+  {
+    "index": 14,
+    "commit": "52ec039",
+    "date": "2026-12-03",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Opening birth prio",
+    "annotation": "Opening birth prioritization made default"
+  },
+  {
+    "index": 15,
+    "commit": "840adf6",
+    "date": "2026-12-04",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Step clock (P6/D11)",
+    "annotation": "Step clock & exact energy ledger (P6), map wait removed (D11), lazy verify (P3)"
+  },
+  {
+    "index": 16,
+    "commit": "da5e74c",
+    "date": "2026-12-04",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "P7/P8/P9 default",
+    "annotation": "Hit-model reranker (P7), hit centring (P8), opponent forecasts (P9) default"
+  },
+  {
+    "index": 17,
+    "commit": "7feab00",
+    "date": "2026-12-07",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Progressive waves",
+    "annotation": "Progressive background wave candidates default (2c3dae7) + cancel stale aims"
+  },
+  {
+    "index": 18,
+    "commit": "9cb828c",
+    "date": "2026-12-16",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Mid-Dec speedups",
+    "annotation": "Estimator/residual speedups, aim-pressure sharing, bounty weight 0.6"
+  },
+  {
+    "index": 19,
+    "commit": "e328c4a",
+    "date": "2026-12-17",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Top-1 + overlap fix",
+    "annotation": "Quiet-period contradiction checks, top-1 live discovery, overlap-barrier stall fix"
+  },
+  {
+    "index": 20,
+    "commit": "93769ae",
+    "date": "2026-12-17",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Sparse opening",
+    "annotation": "Sparse gravity-inversion opening default through path 95"
+  },
+  {
+    "index": 21,
+    "commit": "54004c2",
+    "date": "2026-12-17",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Pre-Wave1 (aa35d26)",
+    "annotation": "Continuous sparse refine on 1 worker + blind duel opener cap (runtime-identical to aa35d26)"
+  },
+  {
+    "index": 22,
+    "commit": "d794c78",
+    "date": "2026-12-21",
+    "kind": "drop",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Wave-1 + sparse bug",
+    "annotation": "Wave-1 speedups + sparse bridge, with 8acc9fb high-path sparse deletion bug"
+  },
+  {
+    "index": 23,
+    "commit": "ebd5eb0",
+    "date": "2026-12-21",
+    "kind": "drop",
+    "pilot": false,
+    "no_tui": true,
+    "label": "5deg RKN4 (drop)",
+    "annotation": "5-degree RKN4 screening + time-aware seeding + unfired-rival hazard (reverted in 9bc7b21)"
+  },
+  {
+    "index": 24,
+    "commit": "342fb6b",
+    "date": "2026-12-21",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Wave-1 clean",
+    "annotation": "Clean Wave-1 landing (ebd5eb0 reverted + sparse deletion fixed)"
+  },
+  {
+    "index": 25,
+    "commit": "c73af71",
+    "date": "2026-12-21",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Wave-2 SIMD/Cache",
+    "annotation": "Wave-2 compute: WaveCache + incremental FlightPaths, AVX2/NEON SIMD, fast noise/QR/GN"
+  },
+  {
+    "index": 26,
+    "commit": "197aeb6",
+    "date": "2026-12-21",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Wave-2 (7866fd2)",
+    "annotation": "Wave-2 complete: warm-start sparse@3/handoff@48, 7-pt Radau, v>12 curb (runtime-identical to 7866fd2)"
+  },
+  {
+    "index": 27,
+    "commit": "7eff922",
+    "date": "2026-12-26",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Settled map + refits",
+    "annotation": "Working-map full refits, new-ground residual sections, settled-map 3 s refits"
+  },
+  {
+    "index": 28,
+    "commit": "31f7473",
+    "date": "2026-12-26",
+    "kind": "jump",
+    "pilot": false,
+    "no_tui": true,
+    "label": "Flight survival (HEAD)",
+    "annotation": "Adaptive flight-survival cap (18.5%, lobby avg rate) + flight-measured step clock"
+  }
+]
