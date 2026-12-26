@@ -69,6 +69,12 @@ class TestTimeline(unittest.TestCase):
             self.assertEqual(lane["Dummy1"], rel_shared)
         self.assertEqual(len(seen), 24)
 
+        manifest = json.loads((HERE / "milestones.json").read_text())
+        pairs = timeline_rel.consecutive_pairs(manifest)
+        self.assertEqual(len(pairs), len(manifest) - 1)
+        self.assertEqual(pairs[0], ("dcc3629", "abfa6e2"))
+        self.assertEqual(pairs[-1], ("7eff922", "31f7473"))
+
     def test_split_seeds(self):
         self.assertEqual(timeline_run.split_seeds(84000, 6, 3), [(84000, 2), (84002, 2), (84004, 2)])
         self.assertEqual(timeline_run.split_seeds(84000, 4, 3), [(84000, 2), (84002, 1), (84003, 1)])

@@ -9,7 +9,7 @@ Matches here need more computing time than a laptop should give. Each entry says
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
 | [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | next, started about 11:56 |
-| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on key era jumps | 15 min | queued after 10 |
+| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | queued after 10 |
 | [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 12 |
 | [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | after 7, if 10 shows clear signal |
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | after 7 instead of 11a, if 10 is suppressed |
@@ -125,9 +125,9 @@ python3 scripts/timeline/run.py --bin-dir runs/timeline/bin --gravitoast GRAVITO
 python3 scripts/timeline/score.py runs/timeline/run11b \
     --json runs/timeline/timeline-soft.json --csv runs/timeline/timeline-soft.csv
 
-# Run 12 (after 11: relative 2x New + 2x Old + 2x Dummy across 7 key era transitions, 1 core/bot)
+# Run 12 (relative 2x New + 2x Old + 2x Dummy across all 27 consecutive pairs, 1 core/bot, 3x60s)
 python3 scripts/timeline/relative.py run --bin-dir runs/timeline/bin \
-    --server TOURNAMENT --out runs/timeline/run12 --seed 84200 --rounds 6 --seconds 60
+    --server TOURNAMENT --out runs/timeline/run12 --seed 84200 --rounds 3 --seconds 60
 python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timeline/run12/relative.json
 ```
 
@@ -136,4 +136,4 @@ python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timel
 | 10 | Do early v2 commits register measurable signal against `Anchor` + `Gravitoast` + `Dummy`? | `run.py --pilot`, seeds `84000–84005`, 6 × 60 s per milestone across 3 asymmetric lanes (3 milestones = 18 matches) | ~10 min (incl. builds) | Non-zero `sh/min` and rising `dum_k/m` / `kills/min` from `dcc3629` → `19703c7` | Run **11a** on the remaining 25 milestones | Run **11b** with `--yardstick soft` (`Gravitoast + 2× Dummy`, no `Anchor`) |
 | 11a | Full 28-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | `run.py --non-pilot`, seeds `84000–84005`, 6 × 60 s × 25 milestones across 3 lanes (pooled with Run 10) | ~55 min | Monotonic climbs across major jumps + visible drops at `1969718` / `ebd5eb0` | Build interactive timeline graphs; zoom in only on high-variance intervals | Re-run noisy points with extra seeds (`84010+`) |
 | 11b | Full 28-milestone softened-yardstick timeline (if `Anchor` suppressed early commits in Run 10) | `run.py --all --yardstick soft`, seeds `84100–84105`, 6 × 60 s × 28 milestones across 3 lanes | ~60 min | Clear early-era signal and full-month curve without floor suppression | Use as primary timeline for interactive graphs | Drop `Gravitoast` too (`Cand + 2× Dummy`) for early-era anchor |
-| 12 | Paired relative deltas (`2× New + 2× Old + 2× Dummy`) on 7 major era transitions | `relative.py run`, seeds `84200–84205`, 6 × 60 s × 7 pairs (`dcc3629:19703c7`, `47671b6:6fed147`, `840adf6:da5e74c`, `7feab00:93769ae`, `54004c2:342fb6b`, `342fb6b:197aeb6`, `197aeb6:31f7473`), 3 lanes × 4 real bots (1 core / 2 threads per bot) | ~15 min | Tight paired within-match `kills/min` deltas confirming each era jump (including early peer-vs-peer) | Annotate the timeline graphs with paired era deltas | Add extra pairs for any interval where 11a/11b and 12 disagree |
+| 12 | Paired relative deltas (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | `relative.py run`, seeds `84200–84202`, 3 × 60 s × 27 consecutive pairs from `milestones.json`, 3 lanes × 4 real bots (1 core / 2 threads per bot) | ~27 min | Tight paired within-match `kills/min` deltas across every consecutive milestone step (including early peer-vs-peer) | Annotate every step on the timeline graphs with paired deltas | Add extra seeds for any pair with high variance or disagreement with 11a/11b |

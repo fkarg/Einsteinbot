@@ -2,12 +2,11 @@
 """Run and score relative head-to-head milestone pairs (2x New + 2x Old + 2x Dummy).
 
     python3 scripts/timeline/relative.py run --bin-dir runs/timeline/bin \
-        --server TOURNAMENT --out runs/timeline/run12 --seed 84200 --rounds 6 \
-        --pairs dcc3629:19703c7 47671b6:6fed147 840adf6:da5e74c 7feab00:93769ae \
-                54004c2:342fb6b 342fb6b:197aeb6 197aeb6:31f7473
+        --server TOURNAMENT --out runs/timeline/run12 --seed 84200 --rounds 3
 
     python3 scripts/timeline/relative.py score runs/timeline/run12
 
+By default (no --pairs), runs all 27 consecutive milestone pairs from milestones.json.
 Default Linux CPU allocation on a 16-core / 32-thread host:
   - 3 parallel lanes × 4 disjoint physical cores (1 core / 2 SMT threads per real bot:
     NewA, NewB, OldA, OldB), plus the remaining cores (4 cores on a 16-core host) shared
@@ -29,15 +28,8 @@ sys.path.insert(0, str(HERE))
 import run as tl_run  # noqa: E402
 import score as tl_score  # noqa: E402
 
-DEFAULT_PAIRS = [
-    "dcc3629:19703c7",
-    "47671b6:6fed147",
-    "840adf6:da5e74c",
-    "7feab00:93769ae",
-    "54004c2:342fb6b",
-    "342fb6b:197aeb6",
-    "197aeb6:31f7473",
-]
+def consecutive_pairs(manifest):
+    return [(manifest[i]["commit"], manifest[i + 1]["commit"]) for i in range(len(manifest) - 1)]
 
 
 def allocate_relative_lanes(physical_cores, lanes=3, bot_cores=1):
@@ -102,8 +94,13 @@ def make_relative_roster(old_m, new_m, old_bin, new_bin, dummy_bin, cpu_map, rec
 
 
 def cmd_run(args):
-    manifest = {m["commit"]: m for m in json.loads(args.manifest.read_text())}
-    pairs = [tuple(p.split(":", 1)) for p in (args.pairs or DEFAULT_PAIRS)]
+    manifest_list = json.loads(args.manifest.read_text())
+    manifest = {m["commit"]: m for m in manifest_list}
+    pairs = (
+        [tuple(p.split(":", 1)) for p in args.pairs]
+        if args.pairs
+        else consecutive_pairs(manifest_list)
+    )
     lane_allocs = None
     if not args.no_pin:
         if not sys.platform.startswith("linux"):
@@ -117,7 +114,7 @@ def cmd_run(args):
         raise FileNotFoundError(f"missing dummy binary {dummy_bin}")
     args.out.mkdir(parents=True, exist_ok=True)
 
-    for old_c, new_c in pairs:
+    for pair_idx, (old_c, new_c) in enumerate(pairs, start=1):
         old_m = manifest.get(old_c, {"commit": old_c, "no_tui": True, "label": old_c})
         new_m = manifest.get(new_c, {"commit": new_c, "no_tui": True, "label": new_c})
         old_bin = (args.bin_dir / old_c).resolve()
@@ -126,9 +123,10 @@ def cmd_run(args):
             if not b.exists():
                 raise FileNotFoundError(f"missing binary {b}")
 
-        p_out = (args.out / f"{old_c}-vs-{new_c}").resolve()
+        p_out = (args.out / f"{pair_idx:02d}-{old_c}-vs-{new_c}").resolve()
         p_out.mkdir(parents=True, exist_ok=True)
         (p_out / "pair.json").write_text(json.dumps({
+            "pair_index": pair_idx,
             "old": old_m,
             "new": new_m,
             "seed": args.seed,
@@ -218,9 +216,9 @@ def main():
     p_run.add_argument("--tournament-run", type=Path, default=tl_run.DEFAULT_TOURNAMENT_RUN)
     p_run.add_argument("--manifest", type=Path, default=tl_run.MANIFEST)
     p_run.add_argument("--dummy-commit", default="31f7473")
-    p_run.add_argument("--pairs", nargs="+", default=None, help="OLD:NEW commit pairs")
+    p_run.add_argument("--pairs", nargs="+", default=None, help="OLD:NEW commit pairs (default: all 27 consecutive)")
     p_run.add_argument("--seed", type=int, default=84200)
-    p_run.add_argument("--rounds", type=int, default=6)
+    p_run.add_argument("--rounds", type=int, default=3)
     p_run.add_argument("--seconds", type=int, default=60)
     p_run.add_argument("--lanes", type=int, default=3)
     p_run.add_argument("--bot-cores", type=int, default=1)
