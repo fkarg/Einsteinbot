@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run and score relative head-to-head milestone pairs (2x New + 2x Old + 4x Dummy).
+"""Run and score relative head-to-head milestone pairs (2x New + 2x Old + 2x Dummy).
 
     python3 scripts/timeline/relative.py run --bin-dir runs/timeline/bin \
         --server TOURNAMENT --out runs/timeline/run12 --seed 84200 --rounds 6 \
@@ -11,7 +11,7 @@
 Default Linux CPU allocation on a 16-core / 32-thread host:
   - 3 parallel lanes × 4 disjoint physical cores (1 core / 2 SMT threads per real bot:
     NewA, NewB, OldA, OldB), plus the remaining cores (4 cores on a 16-core host) shared
-    by the 3 tournament servers and 12 Dummy bots.
+    by the 3 tournament servers and 6 Dummy bots.
 """
 
 import argparse
@@ -63,7 +63,7 @@ def allocate_relative_lanes(physical_cores, lanes=3, bot_cores=1):
         alloc.append(lane_map)
     shared = flatten(physical_cores[idx:])
     for lane in alloc:
-        for d in ("Dummy1", "Dummy2", "Dummy3", "Dummy4"):
+        for d in ("Dummy1", "Dummy2"):
             lane[d] = shared
     return alloc, shared
 
@@ -98,8 +98,6 @@ def make_relative_roster(old_m, new_m, old_bin, new_bin, dummy_bin, cpu_map, rec
         wrap("NewB", new_argv),
         wrap("Dummy1", dum_argv),
         wrap("Dummy2", dum_argv),
-        wrap("Dummy3", dum_argv),
-        wrap("Dummy4", dum_argv),
     ]
 
 
