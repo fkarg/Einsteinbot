@@ -4,18 +4,18 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:42 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:53 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
 | [6](#shorter-flights-in-fast-games) | Do shorter flights still pay in full rounds? | 45 min | running since 11:11 |
 | [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | queued after 6 |
 | [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 10 |
-| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 7 |
-| [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | only if 7 is clearly positive |
-| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | only if 10 shows clear signal |
-| [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | only if 10 is suppressed / no signal |
-| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on key era jumps | 15 min | proposed after 11 |
+| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | after 7, if 10 shows clear signal |
+| [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | after 7 instead of 11a, if 10 is suppressed |
+| [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
+| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on key era jumps | 15 min | queued after 11 |
+| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 12 |
 
 Runs 1 to 5 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
