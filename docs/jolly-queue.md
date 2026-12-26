@@ -4,13 +4,13 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:05 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:35 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
 | [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | done: clear but tiny signal, so 11a |
-| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | next, once all versions are compiled |
-| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 12 |
+| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | done: base data, more matches needed |
+| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | running since 12:32 |
 | [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | queued after 7 |
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | not needed for now |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
@@ -139,3 +139,7 @@ python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timel
 | 12 | Paired relative deltas (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | `relative.py run`, seeds `84200–84202`, 3 × 60 s × 27 consecutive pairs from `milestones.json`, 3 lanes × 4 real bots (1 core / 2 threads per bot) | ~27 min | Tight paired within-match `kills/min` deltas across every consecutive milestone step (including early peer-vs-peer) | Annotate every step on the timeline graphs with paired deltas | Add extra seeds for any pair with high variance or disagreement with 11a/11b |
 
 **Run 10 (2026-12-26, 6 matches each):** kills/min `dcc3629` 0.0, `abfa6e2` 0.8 ± 0.8, `19703c7` 1.3 ± 0.5; on `Dummy` alone 0.0, 0.5, 0.7; shots/min 13, 12, 22. All three played every match. The rule for 11a is met, but these versions score 0 to 3 kills a match, so the yardstick barely separates them. Run 12 has to compare the early steps.
+
+**Run 12 (2026-12-26, 3 matches per pair, undisturbed, data in `runs/timeline/run12` on jolly):** all 27 pairs played. New minus Old varied between matches of the same pair with a standard deviation of 2.6 kills/min for pairs 1-9, 8.6 for 10-18 and 7.9 for 19-27 (pooled within pairs). With these pooled values the 95% margin of one pair is about ±3, ±10 and ±10. Steps beyond it: `45eabef` **+9.5**, `643e636` **+5.0**, `840adf6` **+11.5**, `ebd5eb0` **−10.3** (the expected drop) and `c73af71` **−10.3** (not expected, lost all 3 matches). With 27 pairs one or two such steps can be chance, so confirm the last three with new seeds. The expected drop at `1969718` did not show (−0.3).
+
+Matches needed per pair for a margin of ±3 kills/min: about 6 for pairs 1-9 and 30 for pairs 10-27. That is 54 + 540 matches, about 3 h 35 min in three lanes.
