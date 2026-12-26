@@ -1,0 +1,199 @@
+.md-grid:has(#ein-timeline-root) {
+  max-width: 82rem;
+}
+
+.ein-tl {
+  margin-top: 0.75rem;
+}
+
+.ein-tl-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.9rem;
+}
+
+.ein-tl-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.ein-chip {
+  background: var(--md-code-bg-color);
+  color: var(--md-default-fg-color);
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 6px;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.ein-chip:hover,
+.ein-chip.active {
+  border-color: var(--md-accent-fg-color);
+  color: var(--md-accent-fg-color);
+}
+
+.ein-chip.active {
+  background: color-mix(in srgb, var(--md-accent-fg-color) 12%, transparent);
+}
+
+.ein-tl-banner {
+  background: rgba(210, 153, 34, 0.12);
+  border: 1px solid rgba(210, 153, 34, 0.45);
+  border-radius: 8px;
+  padding: 0.6rem 0.9rem;
+  margin-bottom: 0.9rem;
+  font-size: 0.8rem;
+  display: none;
+}
+
+.ein-tl-banner.visible {
+  display: block;
+}
+
+.ein-inspector,
+.ein-card {
+  background: var(--md-code-bg-color);
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.ein-inspector-head,
+.ein-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
+
+.ein-card-head h3 {
+  margin: 0 !important;
+  font-size: 0.92rem;
+}
+
+.ein-hint {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.74rem;
+}
+
+.ein-badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  margin-left: 0.4rem;
+  vertical-align: middle;
+}
+
+.ein-badge.jump { background: rgba(63, 185, 80, 0.18); color: #3fb950; }
+.ein-badge.drop { background: rgba(248, 81, 73, 0.2); color: #f85149; }
+.ein-badge.baseline { background: rgba(88, 166, 255, 0.18); color: #58a6ff; }
+
+.ein-inspector-links {
+  display: flex;
+  gap: 0.85rem;
+  font-size: 0.8rem;
+}
+
+.ein-inspector-desc {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.82rem;
+  margin: 0 0 0.65rem !important;
+}
+
+.ein-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 0.45rem;
+}
+
+.ein-stat {
+  background: var(--md-default-bg-color);
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 6px;
+  padding: 0.35rem 0.55rem;
+}
+
+.ein-stat .k {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.68rem;
+}
+
+.ein-stat .v {
+  font-size: 0.88rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ein-plot {
+  position: relative;
+  width: 100%;
+  height: 380px;
+}
+
+.ein-plot.short {
+  height: 320px;
+}
+
+/* Shield Plotly's modebar from Zensical .md-typeset resets */
+.ein-plot .modebar-container {
+  position: absolute !important;
+  top: 2px !important;
+  right: 4px !important;
+  left: auto !important;
+  width: auto !important;
+  z-index: 5;
+}
+
+.ein-plot .modebar {
+  position: relative !important;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 4px;
+  background: transparent !important;
+}
+
+.ein-plot .modebar-group {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  padding: 0 2px !important;
+  background: transparent !important;
+}
+
+.ein-plot .modebar-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 2px !important;
+}
+
+.ein-plot .modebar-btn svg {
+  width: 15px !important;
+  height: 15px !important;
+}
+
+.ein-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+}
+
+@media (max-width: 960px) {
+  .ein-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

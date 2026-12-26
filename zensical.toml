@@ -1,0 +1,84 @@
+[project]
+site_name = "Einsteinbot"
+site_description = "A Rust bot for NewtonWars that learns hidden gravity fields and aims incrementally."
+site_url = "https://fkarg.me/Einsteinbot/"
+repo_url = "https://github.com/fkarg/Einsteinbot"
+repo_name = "fkarg/Einsteinbot"
+docs_dir = "docs"
+site_dir = "site"
+
+extra_css = [
+  "stylesheets/timeline.css",
+]
+
+extra_javascript = [
+  "javascripts/mathjax.js",
+  "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js",
+  "javascripts/timeline.js",
+]
+
+nav = [
+  { "Home" = "index.md" },
+  { "How it works" = "how-it-works.md" },
+  { "Performance Timeline" = "timeline.md" },
+  { "Experiments & Lessons" = "experiment-guide.md" },
+  { "Engineering" = "engineering.md" },
+  { "Benchmarks" = "benchmarks.md" },
+  { "Performance Ceilings" = [
+      { "Overview" = "performance-ceilings.md" },
+      { "Gravitoast" = "ceiling-gravitoast.md" },
+      { "Energy" = "ceiling-energy.md" },
+      { "Races" = "ceiling-races.md" },
+      { "Disclosure" = "ceiling-disclosure.md" },
+      { "Measurement" = "ceiling-measurement.md" },
+      { "Replay" = "ceiling-replay.md" },
+      { "Uncertainty" = "ceiling-uncertainty.md" },
+    ]
+  },
+  { "Technical Reference" = [
+      { "Usage & Tools" = "usage.md" },
+      { "Map Inspector" = "map-inspector.md" },
+      { "Math Derivations" = "estimator-and-targeting.md" },
+      { "Runtime Contracts" = "runtime-contracts.md" },
+      { "Estimator Scorecard" = "estimator-evaluation.md" },
+      { "Tournament Protocol" = "tournament.md" },
+      { "Jolly Queue" = "jolly-queue.md" },
+      { "Research Archive" = "research-archive.md" },
+    ]
+  },
+]
+
+[project.theme]
+features = [
+  "navigation.tabs",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.instant",
+  "search.suggest",
+  "search.highlight",
+  "content.code.copy",
+]
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "indigo"
+accent = "light blue"
+toggle = { icon = "lucide/sun", name = "Switch to light mode" }
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "indigo"
+accent = "light blue"
+toggle = { icon = "lucide/moon", name = "Switch to dark mode" }
+
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.tables]
+[project.markdown_extensions.toc]
+permalink = true
+[project.markdown_extensions.pymdownx.arithmatex]
+generic = true
+[project.markdown_extensions.pymdownx.details]
+[project.markdown_extensions.pymdownx.superfences]
+custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" }
+]

@@ -1,0 +1,3622 @@
+{
+  "pairs": [
+    {
+      "pair_index": 1,
+      "old": {
+        "index": 1,
+        "commit": "dcc3629",
+        "date": "2026-11-26",
+        "kind": "baseline",
+        "pilot": true,
+        "no_tui": false,
+        "label": "v2 K<=1",
+        "annotation": "Estimator v2: K<=1 evidence-based physical-planet model"
+      },
+      "new": {
+        "index": 2,
+        "commit": "abfa6e2",
+        "date": "2026-11-26",
+        "kind": "jump",
+        "pilot": true,
+        "no_tui": false,
+        "label": "Field-fit K>=2",
+        "annotation": "Field-comparison estimator along paths, grows K>=2"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 0.3333,
+          "new_mean": 1.1667,
+          "diff_mean": 0.8333,
+          "diff_ci95": 1.8974,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 1.0,
+          "new_mean": 0.0,
+          "diff_mean": -1.0,
+          "diff_ci95": 2.1515,
+          "wins": 0
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 0.0,
+          "new_mean": 1.75,
+          "diff_mean": 1.75,
+          "diff_ci95": 3.8787,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.3333,
+          "new_mean": 0.5,
+          "diff_mean": 0.1667,
+          "diff_ci95": 0.7172,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.0,
+          "new_mean": 0.6667,
+          "diff_mean": 0.6667,
+          "diff_ci95": 1.4343,
+          "wins": 2
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 0.3333,
+          "new_mean": 1.5,
+          "diff_mean": 1.1667,
+          "diff_ci95": 2.5858,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 0.8333,
+          "new_mean": 0.5,
+          "diff_mean": -0.3333,
+          "diff_ci95": 0.7172,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 11.6667,
+          "new_mean": 11.6667,
+          "diff_mean": 0.0,
+          "diff_ci95": 0.0,
+          "wins": 0
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.029,
+          "new_mean": 0.101,
+          "diff_mean": 0.072,
+          "diff_ci95": 0.1605,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.5253,
+          "new_mean": 10.5088,
+          "diff_mean": 0.9836,
+          "diff_ci95": 1.8473,
+          "wins": 3
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 0.3778,
+          "new_mean": 0.9705,
+          "diff_mean": 0.5927,
+          "diff_ci95": 1.3949,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 0.0,
+          "new_mean": 0.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 0.0,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 100.84,
+          "new_mean": 84.134,
+          "diff_mean": -16.7059,
+          "diff_ci95": 7.1142,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 2,
+      "old": {
+        "index": 2,
+        "commit": "abfa6e2",
+        "date": "2026-11-26",
+        "kind": "jump",
+        "pilot": true,
+        "no_tui": false,
+        "label": "Field-fit K>=2",
+        "annotation": "Field-comparison estimator along paths, grows K>=2"
+      },
+      "new": {
+        "index": 3,
+        "commit": "19703c7",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": true,
+        "no_tui": false,
+        "label": "Cascade/B* (p11)",
+        "annotation": "Production cascade / B* / resumable estimator search (p11)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 2.3333,
+          "new_mean": 0.6667,
+          "diff_mean": -1.6667,
+          "diff_ci95": 5.1716,
+          "wins": 0
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 3.0,
+          "new_mean": 1.5,
+          "diff_mean": -1.5,
+          "diff_ci95": 3.7265,
+          "wins": 0
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 2.0,
+          "new_mean": 0.25,
+          "diff_mean": -1.75,
+          "diff_ci95": 6.5435,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 1.5,
+          "new_mean": 0.6667,
+          "diff_mean": -0.8333,
+          "diff_ci95": 3.5858,
+          "wins": 0
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.8333,
+          "new_mean": 0.0,
+          "diff_mean": -0.8333,
+          "diff_ci95": 1.8974,
+          "wins": 0
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 3.1667,
+          "new_mean": 0.8333,
+          "diff_mean": -2.3333,
+          "diff_ci95": 8.2708,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 1.6667,
+          "new_mean": 1.0,
+          "diff_mean": -0.6667,
+          "diff_ci95": 2.8687,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 11.1667,
+          "new_mean": 31.0,
+          "diff_mean": 19.8333,
+          "diff_ci95": 7.2784,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.2023,
+          "new_mean": 0.0212,
+          "diff_mean": -0.1811,
+          "diff_ci95": 0.3895,
+          "wins": 0
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 11.8485,
+          "new_mean": 5.0624,
+          "diff_mean": -6.7861,
+          "diff_ci95": 1.7355,
+          "wins": 0
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 1.7196,
+          "new_mean": 0.4275,
+          "diff_mean": -1.2921,
+          "diff_ci95": 3.5773,
+          "wins": 0
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 0.0,
+          "new_mean": 0.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 0.0,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 89.6701,
+          "new_mean": 117.192,
+          "diff_mean": 27.522,
+          "diff_ci95": 28.1049,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 3,
+      "old": {
+        "index": 3,
+        "commit": "19703c7",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": true,
+        "no_tui": false,
+        "label": "Cascade/B* (p11)",
+        "annotation": "Production cascade / B* / resumable estimator search (p11)"
+      },
+      "new": {
+        "index": 4,
+        "commit": "47671b6",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Matern noise (p13)",
+        "annotation": "Measurement floor + correlated Matern model-error likelihood (p13)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 0.8333,
+          "new_mean": 1.3333,
+          "diff_mean": 0.5,
+          "diff_ci95": 3.7265,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 1.5,
+          "new_mean": 1.0,
+          "diff_mean": -0.5,
+          "diff_ci95": 4.303,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 0.5,
+          "new_mean": 1.5,
+          "diff_mean": 1.0,
+          "diff_ci95": 3.8787,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.5,
+          "new_mean": 0.5,
+          "diff_mean": 0.0,
+          "diff_ci95": 2.1515,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.3333,
+          "new_mean": 0.8333,
+          "diff_mean": 0.5,
+          "diff_ci95": 2.1515,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 1.0,
+          "new_mean": 1.3333,
+          "diff_mean": 0.3333,
+          "diff_ci95": 4.3624,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 0.3333,
+          "new_mean": 1.5,
+          "diff_mean": 1.1667,
+          "diff_ci95": 2.5858,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 29.1667,
+          "new_mean": 29.6667,
+          "diff_mean": 0.5,
+          "diff_ci95": 5.6923,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.0276,
+          "new_mean": 0.0453,
+          "diff_mean": 0.0176,
+          "diff_ci95": 0.1239,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 4.7317,
+          "new_mean": 5.2433,
+          "diff_mean": 0.5116,
+          "diff_ci95": 0.2806,
+          "wins": 3
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 0.5914,
+          "new_mean": 0.8208,
+          "diff_mean": 0.2294,
+          "diff_ci95": 2.4617,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 0.0,
+          "new_mean": 0.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 0.0,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 116.7055,
+          "new_mean": 95.9019,
+          "diff_mean": -20.8035,
+          "diff_ci95": 1.6419,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 4,
+      "old": {
+        "index": 4,
+        "commit": "47671b6",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Matern noise (p13)",
+        "annotation": "Measurement floor + correlated Matern model-error likelihood (p13)"
+      },
+      "new": {
+        "index": 5,
+        "commit": "45eabef",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Short-hit + LM QR",
+        "annotation": "Short-hit / energy wait / bounded map wait (p15) + parallel More LM (p12b)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 2.1667,
+          "new_mean": 11.6667,
+          "diff_mean": 9.5,
+          "diff_ci95": 1.2422,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 0.5,
+          "new_mean": 5.0,
+          "diff_mean": 4.5,
+          "diff_ci95": 6.4545,
+          "wins": 3
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 3.0,
+          "new_mean": 15.0,
+          "diff_mean": 12.0,
+          "diff_ci95": 4.9297,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 0.6667,
+          "new_mean": 7.0,
+          "diff_mean": 6.3333,
+          "diff_ci95": 4.3624,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 1.5,
+          "new_mean": 4.6667,
+          "diff_mean": 3.1667,
+          "diff_ci95": 5.0202,
+          "wins": 3
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 2.3333,
+          "new_mean": 13.1667,
+          "diff_mean": 10.8333,
+          "diff_ci95": 2.8687,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 5.5,
+          "new_mean": 2.5,
+          "diff_mean": -3.0,
+          "diff_ci95": 2.4843,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 20.6667,
+          "new_mean": 29.1667,
+          "diff_mean": 8.5,
+          "diff_ci95": 4.4787,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.1144,
+          "new_mean": 0.4139,
+          "diff_mean": 0.2995,
+          "diff_ci95": 0.0532,
+          "wins": 3
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 7.6325,
+          "new_mean": 7.933,
+          "diff_mean": 0.3005,
+          "diff_ci95": 1.3935,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 1.3642,
+          "new_mean": 5.1803,
+          "diff_mean": 3.8161,
+          "diff_ci95": 1.7383,
+          "wins": 3
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 1.5926,
+          "new_mean": 1.0138,
+          "diff_mean": -0.5788,
+          "diff_ci95": 4.9049,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 84.4417,
+          "new_mean": 79.1554,
+          "diff_mean": -5.2863,
+          "diff_ci95": 11.1804,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 5,
+      "old": {
+        "index": 5,
+        "commit": "45eabef",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Short-hit + LM QR",
+        "annotation": "Short-hit / energy wait / bounded map wait (p15) + parallel More LM (p12b)"
+      },
+      "new": {
+        "index": 6,
+        "commit": "6fed147",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Residual corr (p17)",
+        "annotation": "Residual gravity correction field for aiming (p17)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 11.6667,
+          "new_mean": 11.3333,
+          "diff_mean": -0.3333,
+          "diff_ci95": 3.7949,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 9.0,
+          "new_mean": 7.0,
+          "diff_mean": -2.0,
+          "diff_ci95": 16.8038,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 13.0,
+          "new_mean": 13.5,
+          "diff_mean": 0.5,
+          "diff_ci95": 2.8462,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 5.3333,
+          "new_mean": 6.5,
+          "diff_mean": 1.1667,
+          "diff_ci95": 5.0202,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 6.3333,
+          "new_mean": 4.8333,
+          "diff_mean": -1.5,
+          "diff_ci95": 5.6923,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 13.6667,
+          "new_mean": 12.8333,
+          "diff_mean": -0.8333,
+          "diff_ci95": 2.5858,
+          "wins": 0
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 7.0,
+          "new_mean": 5.5,
+          "diff_mean": -1.5,
+          "diff_ci95": 4.4787,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 30.6667,
+          "new_mean": 28.3333,
+          "diff_mean": -2.3333,
+          "diff_ci95": 10.8527,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.3778,
+          "new_mean": 0.4043,
+          "diff_mean": 0.0265,
+          "diff_ci95": 0.0574,
+          "wins": 3
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 8.659,
+          "new_mean": 8.9545,
+          "diff_mean": 0.2955,
+          "diff_ci95": 3.1973,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 4.3801,
+          "new_mean": 4.5297,
+          "diff_mean": 0.1496,
+          "diff_ci95": 1.226,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 2.7275,
+          "new_mean": 1.1461,
+          "diff_mean": -1.5814,
+          "diff_ci95": 7.5399,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 82.2211,
+          "new_mean": 81.6051,
+          "diff_mean": -0.6159,
+          "diff_ci95": 7.9981,
+          "wins": 1
+        }
+      }
+    },
+    {
+      "pair_index": 6,
+      "old": {
+        "index": 6,
+        "commit": "6fed147",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "Residual corr (p17)",
+        "annotation": "Residual gravity correction field for aiming (p17)"
+      },
+      "new": {
+        "index": 7,
+        "commit": "643e636",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "In-flight doom (p20)",
+        "annotation": "Map-change detection (p19) + in-flight prediction & doomed-target avoidance (p20)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 8.8333,
+          "new_mean": 13.8333,
+          "diff_mean": 5.0,
+          "diff_ci95": 8.1454,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 10.0,
+          "new_mean": 10.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 6.4545,
+          "wins": 2
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 8.25,
+          "new_mean": 15.75,
+          "diff_mean": 7.5,
+          "diff_ci95": 9.8594,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 4.6667,
+          "new_mean": 8.3333,
+          "diff_mean": 3.6667,
+          "diff_ci95": 4.3624,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 4.1667,
+          "new_mean": 5.5,
+          "diff_mean": 1.3333,
+          "diff_ci95": 3.7949,
+          "wins": 2
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 10.5,
+          "new_mean": 15.8333,
+          "diff_mean": 5.3333,
+          "diff_ci95": 8.9861,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 7.6667,
+          "new_mean": 6.1667,
+          "diff_mean": -1.5,
+          "diff_ci95": 7.7573,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 29.0,
+          "new_mean": 28.5,
+          "diff_mean": -0.5,
+          "diff_ci95": 5.6923,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.301,
+          "new_mean": 0.482,
+          "diff_mean": 0.181,
+          "diff_ci95": 0.219,
+          "wins": 3
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 8.9569,
+          "new_mean": 9.0115,
+          "diff_mean": 0.0546,
+          "diff_ci95": 4.9992,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 3.4066,
+          "new_mean": 5.4372,
+          "diff_mean": 2.0307,
+          "diff_ci95": 3.819,
+          "wins": 3
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 2.311,
+          "new_mean": 2.5245,
+          "diff_mean": 0.2136,
+          "diff_ci95": 1.5909,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 81.5997,
+          "new_mean": 91.4401,
+          "diff_mean": 9.8403,
+          "diff_ci95": 11.9698,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 7,
+      "old": {
+        "index": 7,
+        "commit": "643e636",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": false,
+        "label": "In-flight doom (p20)",
+        "annotation": "Map-change detection (p19) + in-flight prediction & doomed-target avoidance (p20)"
+      },
+      "new": {
+        "index": 8,
+        "commit": "4c6d279",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Geo constraints (p21)",
+        "annotation": "Hard generator geometry constraints, default planet cap 32 (p21)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 12.8333,
+          "new_mean": 11.5,
+          "diff_mean": -1.3333,
+          "diff_ci95": 7.0633,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 11.0,
+          "new_mean": 11.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 3.7265,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 13.75,
+          "new_mean": 11.75,
+          "diff_mean": -2.0,
+          "diff_ci95": 12.4062,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 8.0,
+          "new_mean": 7.1667,
+          "diff_mean": -0.8333,
+          "diff_ci95": 9.4872,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 4.8333,
+          "new_mean": 4.3333,
+          "diff_mean": -0.5,
+          "diff_ci95": 2.4843,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 14.8333,
+          "new_mean": 13.0,
+          "diff_mean": -1.8333,
+          "diff_ci95": 10.3431,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 6.8333,
+          "new_mean": 9.5,
+          "diff_mean": 2.6667,
+          "diff_ci95": 10.7096,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 27.6667,
+          "new_mean": 27.6667,
+          "diff_mean": 0.0,
+          "diff_ci95": 12.9686,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.4704,
+          "new_mean": 0.4151,
+          "diff_mean": -0.0553,
+          "diff_ci95": 0.2135,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.4474,
+          "new_mean": 10.2749,
+          "diff_mean": 0.8275,
+          "diff_ci95": 7.757,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.0874,
+          "new_mean": 4.16,
+          "diff_mean": -0.9274,
+          "diff_ci95": 3.9395,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 1.2125,
+          "new_mean": 1.7778,
+          "diff_mean": 0.5653,
+          "diff_ci95": 5.099,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 89.3624,
+          "new_mean": 95.8055,
+          "diff_mean": 6.4431,
+          "diff_ci95": 5.7875,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 8,
+      "old": {
+        "index": 8,
+        "commit": "4c6d279",
+        "date": "2026-11-27",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Geo constraints (p21)",
+        "annotation": "Hard generator geometry constraints, default planet cap 32 (p21)"
+      },
+      "new": {
+        "index": 9,
+        "commit": "a11f07c",
+        "date": "2026-11-28",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Resumable refit (p29)",
+        "annotation": "Pre-emption/contact fixes, leader bounty (p24), resumable full-row refit (p29)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 10.8333,
+          "new_mean": 12.3333,
+          "diff_mean": 1.5,
+          "diff_ci95": 12.9686,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 9.5,
+          "new_mean": 9.0,
+          "diff_mean": -0.5,
+          "diff_ci95": 15.0605,
+          "wins": 2
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 11.5,
+          "new_mean": 14.0,
+          "diff_mean": 2.5,
+          "diff_ci95": 16.2791,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 6.5,
+          "new_mean": 7.8333,
+          "diff_mean": 1.3333,
+          "diff_ci95": 15.4316,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 4.3333,
+          "new_mean": 4.5,
+          "diff_mean": 0.1667,
+          "diff_ci95": 3.1261,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 12.0,
+          "new_mean": 14.3333,
+          "diff_mean": 2.3333,
+          "diff_ci95": 11.5417,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 9.0,
+          "new_mean": 6.0,
+          "diff_mean": -3.0,
+          "diff_ci95": 4.9687,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 31.8333,
+          "new_mean": 28.1667,
+          "diff_mean": -3.6667,
+          "diff_ci95": 13.6827,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.3437,
+          "new_mean": 0.4508,
+          "diff_mean": 0.1071,
+          "diff_ci95": 0.5663,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 8.9792,
+          "new_mean": 8.7828,
+          "diff_mean": -0.1965,
+          "diff_ci95": 7.9437,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 3.7367,
+          "new_mean": 5.2317,
+          "diff_mean": 1.495,
+          "diff_ci95": 4.2746,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 1.5741,
+          "new_mean": 1.2455,
+          "diff_mean": -0.3286,
+          "diff_ci95": 3.2526,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 91.2633,
+          "new_mean": 99.9693,
+          "diff_mean": 8.706,
+          "diff_ci95": 10.9741,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 9,
+      "old": {
+        "index": 9,
+        "commit": "a11f07c",
+        "date": "2026-11-28",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Resumable refit (p29)",
+        "annotation": "Pre-emption/contact fixes, leader bounty (p24), resumable full-row refit (p29)"
+      },
+      "new": {
+        "index": 10,
+        "commit": "431216c",
+        "date": "2026-11-28",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Async Rayon + budget",
+        "annotation": "Server-mirrored byte budget (p28) + async Rayon targeting pool"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 11.8333,
+          "new_mean": 10.1667,
+          "diff_mean": -1.6667,
+          "diff_ci95": 3.993,
+          "wins": 0
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 12.5,
+          "new_mean": 8.0,
+          "diff_mean": -4.5,
+          "diff_ci95": 7.453,
+          "wins": 0
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 11.5,
+          "new_mean": 11.25,
+          "diff_mean": -0.25,
+          "diff_ci95": 7.5303,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 6.0,
+          "new_mean": 5.3333,
+          "diff_mean": -0.6667,
+          "diff_ci95": 4.3624,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 5.8333,
+          "new_mean": 4.8333,
+          "diff_mean": -1.0,
+          "diff_ci95": 2.4843,
+          "wins": 0
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 14.1667,
+          "new_mean": 12.3333,
+          "diff_mean": -1.8333,
+          "diff_ci95": 6.2521,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 6.3333,
+          "new_mean": 5.5,
+          "diff_mean": -0.8333,
+          "diff_ci95": 6.8413,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 27.5,
+          "new_mean": 26.3333,
+          "diff_mean": -1.1667,
+          "diff_ci95": 14.3433,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.4287,
+          "new_mean": 0.3949,
+          "diff_mean": -0.0338,
+          "diff_ci95": 0.3389,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.7739,
+          "new_mean": 9.0727,
+          "diff_mean": -0.7012,
+          "diff_ci95": 3.8368,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 4.5158,
+          "new_mean": 4.2235,
+          "diff_mean": -0.2923,
+          "diff_ci95": 3.2491,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 1.0417,
+          "new_mean": 0.5747,
+          "diff_mean": -0.467,
+          "diff_ci95": 2.0093,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 98.8149,
+          "new_mean": 72.4338,
+          "diff_mean": -26.3812,
+          "diff_ci95": 17.5474,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 10,
+      "old": {
+        "index": 10,
+        "commit": "431216c",
+        "date": "2026-11-28",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Async Rayon + budget",
+        "annotation": "Server-mirrored byte budget (p28) + async Rayon targeting pool"
+      },
+      "new": {
+        "index": 11,
+        "commit": "476ab22",
+        "date": "2026-11-29",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Fused grav + frac",
+        "annotation": "Post-opening worker shift, fused gravity/collision, fractional fallback, respawn pause"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 10.5,
+          "new_mean": 18.1667,
+          "diff_mean": 7.6667,
+          "diff_ci95": 8.4553,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 10.5,
+          "new_mean": 6.5,
+          "diff_mean": -4.0,
+          "diff_ci95": 16.8038,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 10.5,
+          "new_mean": 24.0,
+          "diff_mean": 13.5,
+          "diff_ci95": 8.1217,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 7.0,
+          "new_mean": 10.3333,
+          "diff_mean": 3.3333,
+          "diff_ci95": 10.3431,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 3.5,
+          "new_mean": 7.8333,
+          "diff_mean": 4.3333,
+          "diff_ci95": 4.7028,
+          "wins": 3
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 14.0,
+          "new_mean": 19.6667,
+          "diff_mean": 5.6667,
+          "diff_ci95": 12.0646,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 11.1667,
+          "new_mean": 7.3333,
+          "diff_mean": -3.8333,
+          "diff_ci95": 16.5415,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 26.6667,
+          "new_mean": 31.6667,
+          "diff_mean": 5.0,
+          "diff_ci95": 15.1116,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.4038,
+          "new_mean": 0.5396,
+          "diff_mean": 0.1358,
+          "diff_ci95": 0.2507,
+          "wins": 3
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.6439,
+          "new_mean": 9.737,
+          "diff_mean": 0.0931,
+          "diff_ci95": 5.5252,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 4.201,
+          "new_mean": 5.4953,
+          "diff_mean": 1.2943,
+          "diff_ci95": 2.3889,
+          "wins": 3
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 4.3969,
+          "new_mean": 2.8356,
+          "diff_mean": -1.5612,
+          "diff_ci95": 7.5863,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 71.7756,
+          "new_mean": 62.1366,
+          "diff_mean": -9.639,
+          "diff_ci95": 6.1381,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 11,
+      "old": {
+        "index": 11,
+        "commit": "476ab22",
+        "date": "2026-11-29",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Fused grav + frac",
+        "annotation": "Post-opening worker shift, fused gravity/collision, fractional fallback, respawn pause"
+      },
+      "new": {
+        "index": 12,
+        "commit": "1969718",
+        "date": "2026-12-01",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Global fire hold (drop)",
+        "annotation": "Hold fire globally while any own shot is predicted to hit (fixed same day in 3cd01e4)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 17.5,
+          "new_mean": 17.1667,
+          "diff_mean": -0.3333,
+          "diff_ci95": 13.6262,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 11.0,
+          "new_mean": 13.0,
+          "diff_mean": 2.0,
+          "diff_ci95": 8.606,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 20.75,
+          "new_mean": 19.25,
+          "diff_mean": -1.5,
+          "diff_ci95": 16.1363,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 10.8333,
+          "new_mean": 10.1667,
+          "diff_mean": -0.6667,
+          "diff_ci95": 10.1169,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 6.6667,
+          "new_mean": 7.0,
+          "diff_mean": 0.3333,
+          "diff_ci95": 3.7949,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 21.0,
+          "new_mean": 21.0,
+          "diff_mean": 0.0,
+          "diff_ci95": 14.3254,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 10.6667,
+          "new_mean": 11.5,
+          "diff_mean": 0.8333,
+          "diff_ci95": 7.2784,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 33.6667,
+          "new_mean": 27.6667,
+          "diff_mean": -6.0,
+          "diff_ci95": 15.5147,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.5056,
+          "new_mean": 0.6209,
+          "diff_mean": 0.1154,
+          "diff_ci95": 0.2028,
+          "wins": 3
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.5955,
+          "new_mean": 11.1064,
+          "diff_mean": 1.511,
+          "diff_ci95": 3.3331,
+          "wins": 3
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.1564,
+          "new_mean": 5.5942,
+          "diff_mean": 0.4378,
+          "diff_ci95": 2.5766,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 4.5773,
+          "new_mean": 2.895,
+          "diff_mean": -1.6823,
+          "diff_ci95": 13.8525,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 63.5862,
+          "new_mean": 63.5474,
+          "diff_mean": -0.0388,
+          "diff_ci95": 2.2726,
+          "wins": 1
+        }
+      }
+    },
+    {
+      "pair_index": 12,
+      "old": {
+        "index": 12,
+        "commit": "1969718",
+        "date": "2026-12-01",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Global fire hold (drop)",
+        "annotation": "Hold fire globally while any own shot is predicted to hit (fixed same day in 3cd01e4)"
+      },
+      "new": {
+        "index": 13,
+        "commit": "a18a099",
+        "date": "2026-12-02",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Victim hold + RK4",
+        "annotation": "Continuous near-miss retry, victim-scoped hold (3cd01e4), RK4-prioritized targeting"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 15.6667,
+          "new_mean": 16.8333,
+          "diff_mean": 1.1667,
+          "diff_ci95": 17.2269,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 9.5,
+          "new_mean": 10.0,
+          "diff_mean": 0.5,
+          "diff_ci95": 15.5147,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 18.75,
+          "new_mean": 20.25,
+          "diff_mean": 1.5,
+          "diff_ci95": 22.5907,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 10.3333,
+          "new_mean": 8.6667,
+          "diff_mean": -1.6667,
+          "diff_ci95": 10.7096,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 5.3333,
+          "new_mean": 8.1667,
+          "diff_mean": 2.8333,
+          "diff_ci95": 14.397,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 18.3333,
+          "new_mean": 18.8333,
+          "diff_mean": 0.5,
+          "diff_ci95": 22.0813,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 11.3333,
+          "new_mean": 9.8333,
+          "diff_mean": -1.5,
+          "diff_ci95": 4.9687,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 27.0,
+          "new_mean": 31.8333,
+          "diff_mean": 4.8333,
+          "diff_ci95": 7.5898,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.5741,
+          "new_mean": 0.5275,
+          "diff_mean": -0.0467,
+          "diff_ci95": 0.4892,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.5269,
+          "new_mean": 10.4027,
+          "diff_mean": -0.1242,
+          "diff_ci95": 2.7683,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.4241,
+          "new_mean": 5.051,
+          "diff_mean": -0.3732,
+          "diff_ci95": 3.4676,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 1.929,
+          "new_mean": 3.6485,
+          "diff_mean": 1.7195,
+          "diff_ci95": 9.3415,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 61.7064,
+          "new_mean": 58.252,
+          "diff_mean": -3.4544,
+          "diff_ci95": 1.5795,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 13,
+      "old": {
+        "index": 13,
+        "commit": "a18a099",
+        "date": "2026-12-02",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Victim hold + RK4",
+        "annotation": "Continuous near-miss retry, victim-scoped hold (3cd01e4), RK4-prioritized targeting"
+      },
+      "new": {
+        "index": 14,
+        "commit": "52ec039",
+        "date": "2026-12-03",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Opening birth prio",
+        "annotation": "Opening birth prioritization made default"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 20.5,
+          "new_mean": 19.1667,
+          "diff_mean": -1.3333,
+          "diff_ci95": 15.3313,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 12.0,
+          "new_mean": 7.0,
+          "diff_mean": -5.0,
+          "diff_ci95": 9.3782,
+          "wins": 0
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 24.75,
+          "new_mean": 25.25,
+          "diff_mean": 0.5,
+          "diff_ci95": 18.6636,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 10.8333,
+          "new_mean": 10.1667,
+          "diff_mean": -0.6667,
+          "diff_ci95": 6.8413,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 9.6667,
+          "new_mean": 9.0,
+          "diff_mean": -0.6667,
+          "diff_ci95": 8.7247,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 23.8333,
+          "new_mean": 21.6667,
+          "diff_mean": -2.1667,
+          "diff_ci95": 14.397,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 12.3333,
+          "new_mean": 9.3333,
+          "diff_mean": -3.0,
+          "diff_ci95": 2.1515,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 34.1667,
+          "new_mean": 34.8333,
+          "diff_mean": 0.6667,
+          "diff_ci95": 7.8888,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6008,
+          "new_mean": 0.5471,
+          "diff_mean": -0.0537,
+          "diff_ci95": 0.3521,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.6678,
+          "new_mean": 9.8208,
+          "diff_mean": -0.847,
+          "diff_ci95": 1.7011,
+          "wins": 0
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.6866,
+          "new_mean": 5.4881,
+          "diff_mean": -0.1985,
+          "diff_ci95": 2.6147,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 6.2035,
+          "new_mean": 3.4816,
+          "diff_mean": -2.7218,
+          "diff_ci95": 6.8215,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 58.5347,
+          "new_mean": 58.5929,
+          "diff_mean": 0.0583,
+          "diff_ci95": 2.0598,
+          "wins": 1
+        }
+      }
+    },
+    {
+      "pair_index": 14,
+      "old": {
+        "index": 14,
+        "commit": "52ec039",
+        "date": "2026-12-03",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Opening birth prio",
+        "annotation": "Opening birth prioritization made default"
+      },
+      "new": {
+        "index": 15,
+        "commit": "840adf6",
+        "date": "2026-12-04",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Step clock (P6/D11)",
+        "annotation": "Step clock & exact energy ledger (P6), map wait removed (D11), lazy verify (P3)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 17.1667,
+          "new_mean": 28.6667,
+          "diff_mean": 11.5,
+          "diff_ci95": 6.5729,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 7.5,
+          "new_mean": 7.5,
+          "diff_mean": 0.0,
+          "diff_ci95": 18.6325,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 22.0,
+          "new_mean": 39.25,
+          "diff_mean": 17.25,
+          "diff_ci95": 6.7181,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 9.3333,
+          "new_mean": 14.0,
+          "diff_mean": 4.6667,
+          "diff_ci95": 4.7028,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 7.8333,
+          "new_mean": 14.6667,
+          "diff_mean": 6.8333,
+          "diff_ci95": 11.1334,
+          "wins": 3
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 19.6667,
+          "new_mean": 30.5,
+          "diff_mean": 10.8333,
+          "diff_ci95": 4.7028,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 15.5,
+          "new_mean": 9.0,
+          "diff_mean": -6.5,
+          "diff_ci95": 2.4843,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 32.1667,
+          "new_mean": 57.8333,
+          "diff_mean": 25.6667,
+          "diff_ci95": 11.5417,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.5366,
+          "new_mean": 0.4959,
+          "diff_mean": -0.0408,
+          "diff_ci95": 0.0377,
+          "wins": 0
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.7208,
+          "new_mean": 7.9199,
+          "diff_mean": -2.8009,
+          "diff_ci95": 1.4153,
+          "wins": 0
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.0277,
+          "new_mean": 6.4904,
+          "diff_mean": 1.4627,
+          "diff_ci95": 1.0521,
+          "wins": 3
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 4.6814,
+          "new_mean": 7.4194,
+          "diff_mean": 2.7379,
+          "diff_ci95": 11.0752,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 58.0656,
+          "new_mean": 68.7604,
+          "diff_mean": 10.6948,
+          "diff_ci95": 2.6273,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 15,
+      "old": {
+        "index": 15,
+        "commit": "840adf6",
+        "date": "2026-12-04",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Step clock (P6/D11)",
+        "annotation": "Step clock & exact energy ledger (P6), map wait removed (D11), lazy verify (P3)"
+      },
+      "new": {
+        "index": 16,
+        "commit": "da5e74c",
+        "date": "2026-12-04",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "P7/P8/P9 default",
+        "annotation": "Hit-model reranker (P7), hit centring (P8), opponent forecasts (P9) default"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 26.8333,
+          "new_mean": 25.8333,
+          "diff_mean": -1.0,
+          "diff_ci95": 32.8647,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 12.5,
+          "new_mean": 13.0,
+          "diff_mean": 0.5,
+          "diff_ci95": 25.3658,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 34.0,
+          "new_mean": 32.25,
+          "diff_mean": -1.75,
+          "diff_ci95": 44.731,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 15.0,
+          "new_mean": 14.3333,
+          "diff_mean": -0.6667,
+          "diff_ci95": 19.9264,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 11.8333,
+          "new_mean": 11.5,
+          "diff_mean": -0.3333,
+          "diff_ci95": 20.6862,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 31.6667,
+          "new_mean": 29.5,
+          "diff_mean": -2.1667,
+          "diff_ci95": 35.2289,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 15.6667,
+          "new_mean": 15.0,
+          "diff_mean": -0.6667,
+          "diff_ci95": 17.1371,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 61.0,
+          "new_mean": 53.3333,
+          "diff_mean": -7.6667,
+          "diff_ci95": 29.4563,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.4229,
+          "new_mean": 0.4747,
+          "diff_mean": 0.0518,
+          "diff_ci95": 0.4018,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 8.1683,
+          "new_mean": 9.0878,
+          "diff_mean": 0.9195,
+          "diff_ci95": 4.2162,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.0517,
+          "new_mean": 5.2126,
+          "diff_mean": 0.161,
+          "diff_ci95": 2.8667,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 10.2783,
+          "new_mean": 10.4102,
+          "diff_mean": 0.1319,
+          "diff_ci95": 11.2266,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 71.1848,
+          "new_mean": 75.3658,
+          "diff_mean": 4.1809,
+          "diff_ci95": 4.7814,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 16,
+      "old": {
+        "index": 16,
+        "commit": "da5e74c",
+        "date": "2026-12-04",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "P7/P8/P9 default",
+        "annotation": "Hit-model reranker (P7), hit centring (P8), opponent forecasts (P9) default"
+      },
+      "new": {
+        "index": 17,
+        "commit": "7feab00",
+        "date": "2026-12-07",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Progressive waves",
+        "annotation": "Progressive background wave candidates default (2c3dae7) + cancel stale aims"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 24.3333,
+          "new_mean": 34.3333,
+          "diff_mean": 10.0,
+          "diff_ci95": 21.658,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 10.5,
+          "new_mean": 22.5,
+          "diff_mean": 12.0,
+          "diff_ci95": 16.2435,
+          "wins": 3
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 31.25,
+          "new_mean": 40.25,
+          "diff_mean": 9.0,
+          "diff_ci95": 29.2833,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 16.1667,
+          "new_mean": 20.3333,
+          "diff_mean": 4.1667,
+          "diff_ci95": 10.0403,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 8.1667,
+          "new_mean": 14.0,
+          "diff_mean": 5.8333,
+          "diff_ci95": 13.6827,
+          "wins": 3
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 29.8333,
+          "new_mean": 39.3333,
+          "diff_mean": 9.5,
+          "diff_ci95": 22.0813,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 16.1667,
+          "new_mean": 21.3333,
+          "diff_mean": 5.1667,
+          "diff_ci95": 14.2894,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 54.6667,
+          "new_mean": 69.1667,
+          "diff_mean": 14.5,
+          "diff_ci95": 27.0724,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.4128,
+          "new_mean": 0.4932,
+          "diff_mean": 0.0804,
+          "diff_ci95": 0.2748,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 8.791,
+          "new_mean": 8.9712,
+          "diff_mean": 0.1802,
+          "diff_ci95": 3.1156,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 4.4199,
+          "new_mean": 5.5028,
+          "diff_mean": 1.0829,
+          "diff_ci95": 3.141,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 10.5698,
+          "new_mean": 12.282,
+          "diff_mean": 1.7122,
+          "diff_ci95": 23.3968,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 75.4112,
+          "new_mean": 79.2151,
+          "diff_mean": 3.8039,
+          "diff_ci95": 7.2537,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 17,
+      "old": {
+        "index": 17,
+        "commit": "7feab00",
+        "date": "2026-12-07",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Progressive waves",
+        "annotation": "Progressive background wave candidates default (2c3dae7) + cancel stale aims"
+      },
+      "new": {
+        "index": 18,
+        "commit": "9cb828c",
+        "date": "2026-12-16",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Mid-Dec speedups",
+        "annotation": "Estimator/residual speedups, aim-pressure sharing, bounty weight 0.6"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 41.0,
+          "new_mean": 34.8333,
+          "diff_mean": -6.1667,
+          "diff_ci95": 39.9108,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 21.0,
+          "new_mean": 12.0,
+          "diff_mean": -9.0,
+          "diff_ci95": 23.272,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 51.0,
+          "new_mean": 46.25,
+          "diff_mean": -4.75,
+          "diff_ci95": 52.9745,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 22.5,
+          "new_mean": 22.5,
+          "diff_mean": 0.0,
+          "diff_ci95": 23.6012,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 18.5,
+          "new_mean": 12.3333,
+          "diff_mean": -6.1667,
+          "diff_ci95": 16.8649,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 47.3333,
+          "new_mean": 40.5,
+          "diff_mean": -6.8333,
+          "diff_ci95": 44.0635,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 25.6667,
+          "new_mean": 21.0,
+          "diff_mean": -4.6667,
+          "diff_ci95": 17.9721,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 74.6667,
+          "new_mean": 67.8333,
+          "diff_mean": -6.8333,
+          "diff_ci95": 24.225,
+          "wins": 1
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.551,
+          "new_mean": 0.458,
+          "diff_mean": -0.093,
+          "diff_ci95": 0.586,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.8501,
+          "new_mean": 8.7039,
+          "diff_mean": -1.1461,
+          "diff_ci95": 4.3275,
+          "wins": 0
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.574,
+          "new_mean": 4.9791,
+          "diff_mean": -0.5949,
+          "diff_ci95": 5.2755,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 16.9667,
+          "new_mean": 13.6326,
+          "diff_mean": -3.3341,
+          "diff_ci95": 14.214,
+          "wins": 1
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 82.3493,
+          "new_mean": 82.1004,
+          "diff_mean": -0.2489,
+          "diff_ci95": 4.3319,
+          "wins": 1
+        }
+      }
+    },
+    {
+      "pair_index": 18,
+      "old": {
+        "index": 18,
+        "commit": "9cb828c",
+        "date": "2026-12-16",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Mid-Dec speedups",
+        "annotation": "Estimator/residual speedups, aim-pressure sharing, bounty weight 0.6"
+      },
+      "new": {
+        "index": 19,
+        "commit": "e328c4a",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Top-1 + overlap fix",
+        "annotation": "Quiet-period contradiction checks, top-1 live discovery, overlap-barrier stall fix"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 44.8333,
+          "new_mean": 50.5,
+          "diff_mean": 5.6667,
+          "diff_ci95": 10.7096,
+          "wins": 3
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 27.0,
+          "new_mean": 22.5,
+          "diff_mean": -4.5,
+          "diff_ci95": 35.5486,
+          "wins": 2
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 53.75,
+          "new_mean": 64.5,
+          "diff_mean": 10.75,
+          "diff_ci95": 26.4381,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 26.1667,
+          "new_mean": 30.3333,
+          "diff_mean": 4.1667,
+          "diff_ci95": 8.8127,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 18.6667,
+          "new_mean": 20.1667,
+          "diff_mean": 1.5,
+          "diff_ci95": 9.8594,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 51.5,
+          "new_mean": 56.8333,
+          "diff_mean": 5.3333,
+          "diff_ci95": 13.1654,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 29.6667,
+          "new_mean": 28.8333,
+          "diff_mean": -0.8333,
+          "diff_ci95": 7.4874,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 78.8333,
+          "new_mean": 83.8333,
+          "diff_mean": 5.0,
+          "diff_ci95": 7.7573,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.567,
+          "new_mean": 0.6019,
+          "diff_mean": 0.0349,
+          "diff_ci95": 0.0887,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.2817,
+          "new_mean": 9.9161,
+          "diff_mean": -0.3656,
+          "diff_ci95": 1.6966,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.5287,
+          "new_mean": 6.0777,
+          "diff_mean": 0.549,
+          "diff_ci95": 1.7789,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 20.4946,
+          "new_mean": 21.9461,
+          "diff_mean": 1.4516,
+          "diff_ci95": 13.0124,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 86.6447,
+          "new_mean": 85.0674,
+          "diff_mean": -1.5773,
+          "diff_ci95": 2.5225,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 19,
+      "old": {
+        "index": 19,
+        "commit": "e328c4a",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Top-1 + overlap fix",
+        "annotation": "Quiet-period contradiction checks, top-1 live discovery, overlap-barrier stall fix"
+      },
+      "new": {
+        "index": 20,
+        "commit": "93769ae",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Sparse opening",
+        "annotation": "Sparse gravity-inversion opening default through path 95"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 49.0,
+          "new_mean": 50.8333,
+          "diff_mean": 1.8333,
+          "diff_ci95": 6.8413,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 38.5,
+          "new_mean": 33.0,
+          "diff_mean": -5.5,
+          "diff_ci95": 42.8683,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 54.25,
+          "new_mean": 59.75,
+          "diff_mean": 5.5,
+          "diff_ci95": 14.1083,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 31.3333,
+          "new_mean": 32.1667,
+          "diff_mean": 0.8333,
+          "diff_ci95": 5.0202,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 17.6667,
+          "new_mean": 18.6667,
+          "diff_mean": 1.0,
+          "diff_ci95": 11.3847,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 56.5,
+          "new_mean": 56.3333,
+          "diff_mean": -0.1667,
+          "diff_ci95": 8.7247,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 32.3333,
+          "new_mean": 33.0,
+          "diff_mean": 0.6667,
+          "diff_ci95": 11.7405,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 82.1667,
+          "new_mean": 89.5,
+          "diff_mean": 7.3333,
+          "diff_ci95": 16.6809,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.5955,
+          "new_mean": 0.5726,
+          "diff_mean": -0.0229,
+          "diff_ci95": 0.1317,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.331,
+          "new_mean": 9.9533,
+          "diff_mean": -0.3778,
+          "diff_ci95": 2.8855,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.7678,
+          "new_mean": 5.7916,
+          "diff_mean": 0.0238,
+          "diff_ci95": 1.7443,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 18.9565,
+          "new_mean": 19.4489,
+          "diff_mean": 0.4925,
+          "diff_ci95": 4.5701,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 86.6806,
+          "new_mean": 87.7591,
+          "diff_mean": 1.0785,
+          "diff_ci95": 1.0907,
+          "wins": 3
+        }
+      }
+    },
+    {
+      "pair_index": 20,
+      "old": {
+        "index": 20,
+        "commit": "93769ae",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Sparse opening",
+        "annotation": "Sparse gravity-inversion opening default through path 95"
+      },
+      "new": {
+        "index": 21,
+        "commit": "54004c2",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Pre-Wave1 (aa35d26)",
+        "annotation": "Continuous sparse refine on 1 worker + blind duel opener cap (runtime-identical to aa35d26)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 48.3333,
+          "new_mean": 52.8333,
+          "diff_mean": 4.5,
+          "diff_ci95": 21.7646,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 34.5,
+          "new_mean": 36.0,
+          "diff_mean": 1.5,
+          "diff_ci95": 29.8121,
+          "wins": 2
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 55.25,
+          "new_mean": 61.25,
+          "diff_mean": 6.0,
+          "diff_ci95": 27.5736,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 30.5,
+          "new_mean": 31.0,
+          "diff_mean": 0.5,
+          "diff_ci95": 16.1482,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 17.8333,
+          "new_mean": 21.8333,
+          "diff_mean": 4.0,
+          "diff_ci95": 5.6923,
+          "wins": 3
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 55.3333,
+          "new_mean": 59.5,
+          "diff_mean": 4.1667,
+          "diff_ci95": 23.7749,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 30.6667,
+          "new_mean": 32.6667,
+          "diff_mean": 2.0,
+          "diff_ci95": 14.1083,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 80.0,
+          "new_mean": 85.6667,
+          "diff_mean": 5.6667,
+          "diff_ci95": 21.129,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6005,
+          "new_mean": 0.6174,
+          "diff_mean": 0.0169,
+          "diff_ci95": 0.1222,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.3396,
+          "new_mean": 10.4979,
+          "diff_mean": 0.1583,
+          "diff_ci95": 2.369,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.8488,
+          "new_mean": 5.8771,
+          "diff_mean": 0.0283,
+          "diff_ci95": 2.4103,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 18.7612,
+          "new_mean": 21.7039,
+          "diff_mean": 2.9427,
+          "diff_ci95": 3.1616,
+          "wins": 3
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 87.0136,
+          "new_mean": 88.2163,
+          "diff_mean": 1.2027,
+          "diff_ci95": 6.6589,
+          "wins": 2
+        }
+      }
+    },
+    {
+      "pair_index": 21,
+      "old": {
+        "index": 21,
+        "commit": "54004c2",
+        "date": "2026-12-17",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Pre-Wave1 (aa35d26)",
+        "annotation": "Continuous sparse refine on 1 worker + blind duel opener cap (runtime-identical to aa35d26)"
+      },
+      "new": {
+        "index": 22,
+        "commit": "d794c78",
+        "date": "2026-12-21",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-1 + sparse bug",
+        "annotation": "Wave-1 speedups + sparse bridge, with 8acc9fb high-path sparse deletion bug"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 55.3333,
+          "new_mean": 57.1667,
+          "diff_mean": 1.8333,
+          "diff_ci95": 26.5642,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 44.5,
+          "new_mean": 46.5,
+          "diff_mean": 2.0,
+          "diff_ci95": 39.8463,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 60.75,
+          "new_mean": 62.5,
+          "diff_mean": 1.75,
+          "diff_ci95": 40.1501,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 31.6667,
+          "new_mean": 37.1667,
+          "diff_mean": 5.5,
+          "diff_ci95": 9.8594,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 23.6667,
+          "new_mean": 20.0,
+          "diff_mean": -3.6667,
+          "diff_ci95": 17.1371,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 63.5,
+          "new_mean": 65.5,
+          "diff_mean": 2.0,
+          "diff_ci95": 28.0796,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 34.5,
+          "new_mean": 36.0,
+          "diff_mean": 1.5,
+          "diff_ci95": 10.1676,
+          "wins": 2
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 87.0,
+          "new_mean": 90.8333,
+          "diff_mean": 3.8333,
+          "diff_ci95": 15.0263,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6353,
+          "new_mean": 0.6283,
+          "diff_mean": -0.007,
+          "diff_ci95": 0.1978,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.839,
+          "new_mean": 10.413,
+          "diff_mean": -0.426,
+          "diff_ci95": 2.503,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.8742,
+          "new_mean": 6.0288,
+          "diff_mean": 0.1546,
+          "diff_ci95": 0.6651,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 22.3314,
+          "new_mean": 21.8259,
+          "diff_mean": -0.5055,
+          "diff_ci95": 4.4965,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 91.8386,
+          "new_mean": 82.8462,
+          "diff_mean": -8.9924,
+          "diff_ci95": 3.3511,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 22,
+      "old": {
+        "index": 22,
+        "commit": "d794c78",
+        "date": "2026-12-21",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-1 + sparse bug",
+        "annotation": "Wave-1 speedups + sparse bridge, with 8acc9fb high-path sparse deletion bug"
+      },
+      "new": {
+        "index": 23,
+        "commit": "ebd5eb0",
+        "date": "2026-12-21",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "5deg RKN4 (drop)",
+        "annotation": "5-degree RKN4 screening + time-aware seeding + unfired-rival hazard (reverted in 9bc7b21)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 55.8333,
+          "new_mean": 45.5,
+          "diff_mean": -10.3333,
+          "diff_ci95": 34.7881,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 38.5,
+          "new_mean": 25.0,
+          "diff_mean": -13.5,
+          "diff_ci95": 51.231,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 64.5,
+          "new_mean": 55.75,
+          "diff_mean": -8.75,
+          "diff_ci95": 40.8785,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 33.6667,
+          "new_mean": 27.6667,
+          "diff_mean": -6.0,
+          "diff_ci95": 19.3635,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 22.1667,
+          "new_mean": 17.8333,
+          "diff_mean": -4.3333,
+          "diff_ci95": 20.7978,
+          "wins": 2
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 63.1667,
+          "new_mean": 54.0,
+          "diff_mean": -9.1667,
+          "diff_ci95": 28.3349,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 31.8333,
+          "new_mean": 30.5,
+          "diff_mean": -1.3333,
+          "diff_ci95": 16.5415,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 88.3333,
+          "new_mean": 75.0,
+          "diff_mean": -13.3333,
+          "diff_ci95": 35.1412,
+          "wins": 0
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6253,
+          "new_mean": 0.6038,
+          "diff_mean": -0.0215,
+          "diff_ci95": 0.1732,
+          "wins": 1
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.8671,
+          "new_mean": 11.1186,
+          "diff_mean": 1.2515,
+          "diff_ci95": 1.2625,
+          "wins": 3
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 6.3192,
+          "new_mean": 5.4285,
+          "diff_mean": -0.8907,
+          "diff_ci95": 1.1816,
+          "wins": 0
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 19.9197,
+          "new_mean": 20.0446,
+          "diff_mean": 0.1249,
+          "diff_ci95": 8.1573,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 79.6512,
+          "new_mean": 79.5588,
+          "diff_mean": -0.0924,
+          "diff_ci95": 4.2809,
+          "wins": 2
+        }
+      }
+    },
+    {
+      "pair_index": 23,
+      "old": {
+        "index": 23,
+        "commit": "ebd5eb0",
+        "date": "2026-12-21",
+        "kind": "drop",
+        "pilot": false,
+        "no_tui": true,
+        "label": "5deg RKN4 (drop)",
+        "annotation": "5-degree RKN4 screening + time-aware seeding + unfired-rival hazard (reverted in 9bc7b21)"
+      },
+      "new": {
+        "index": 24,
+        "commit": "342fb6b",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-1 clean",
+        "annotation": "Clean Wave-1 landing (ebd5eb0 reverted + sparse deletion fixed)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 40.5,
+          "new_mean": 42.3333,
+          "diff_mean": 1.8333,
+          "diff_ci95": 11.2025,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 40.0,
+          "new_mean": 33.5,
+          "diff_mean": -6.5,
+          "diff_ci95": 50.5946,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 40.75,
+          "new_mean": 46.75,
+          "diff_mean": 6.0,
+          "diff_ci95": 25.0675,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 22.8333,
+          "new_mean": 25.6667,
+          "diff_mean": 2.8333,
+          "diff_ci95": 3.5858,
+          "wins": 3
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 17.6667,
+          "new_mean": 16.6667,
+          "diff_mean": -1.0,
+          "diff_ci95": 8.1454,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 45.8333,
+          "new_mean": 49.1667,
+          "diff_mean": 3.3333,
+          "diff_ci95": 8.9861,
+          "wins": 3
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 26.1667,
+          "new_mean": 23.8333,
+          "diff_mean": -2.3333,
+          "diff_ci95": 7.986,
+          "wins": 0
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 71.8333,
+          "new_mean": 72.8333,
+          "diff_mean": 1.0,
+          "diff_ci95": 19.123,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.552,
+          "new_mean": 0.5794,
+          "diff_mean": 0.0274,
+          "diff_ci95": 0.1685,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.3387,
+          "new_mean": 9.5619,
+          "diff_mean": -0.7767,
+          "diff_ci95": 2.7875,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.3301,
+          "new_mean": 6.0718,
+          "diff_mean": 0.7417,
+          "diff_ci95": 0.7866,
+          "wins": 3
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 17.0535,
+          "new_mean": 16.8594,
+          "diff_mean": -0.1941,
+          "diff_ci95": 6.4415,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 77.4519,
+          "new_mean": 77.5741,
+          "diff_mean": 0.1223,
+          "diff_ci95": 1.3887,
+          "wins": 2
+        }
+      }
+    },
+    {
+      "pair_index": 24,
+      "old": {
+        "index": 24,
+        "commit": "342fb6b",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-1 clean",
+        "annotation": "Clean Wave-1 landing (ebd5eb0 reverted + sparse deletion fixed)"
+      },
+      "new": {
+        "index": 25,
+        "commit": "c73af71",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-2 SIMD/Cache",
+        "annotation": "Wave-2 compute: WaveCache + incremental FlightPaths, AVX2/NEON SIMD, fast noise/QR/GN"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 57.3333,
+          "new_mean": 47.0,
+          "diff_mean": -10.3333,
+          "diff_ci95": 21.1655,
+          "wins": 0
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 43.0,
+          "new_mean": 38.5,
+          "diff_mean": -4.5,
+          "diff_ci95": 35.5486,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 64.5,
+          "new_mean": 51.25,
+          "diff_mean": -13.25,
+          "diff_ci95": 18.3824,
+          "wins": 0
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 34.6667,
+          "new_mean": 29.6667,
+          "diff_mean": -5.0,
+          "diff_ci95": 9.8594,
+          "wins": 0
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 22.6667,
+          "new_mean": 17.3333,
+          "diff_mean": -5.3333,
+          "diff_ci95": 12.688,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 65.1667,
+          "new_mean": 54.6667,
+          "diff_mean": -10.5,
+          "diff_ci95": 17.3904,
+          "wins": 0
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 31.3333,
+          "new_mean": 34.3333,
+          "diff_mean": 3.0,
+          "diff_ci95": 4.4787,
+          "wins": 3
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 85.3333,
+          "new_mean": 87.8333,
+          "diff_mean": 2.5,
+          "diff_ci95": 5.4145,
+          "wins": 3
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6675,
+          "new_mean": 0.5253,
+          "diff_mean": -0.1422,
+          "diff_ci95": 0.2891,
+          "wins": 0
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.3567,
+          "new_mean": 9.8862,
+          "diff_mean": -0.4705,
+          "diff_ci95": 1.3242,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 6.4616,
+          "new_mean": 5.2767,
+          "diff_mean": -1.1849,
+          "diff_ci95": 2.4462,
+          "wins": 0
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 17.2034,
+          "new_mean": 24.421,
+          "diff_mean": 7.2176,
+          "diff_ci95": 6.9696,
+          "wins": 3
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 80.8376,
+          "new_mean": 71.6728,
+          "diff_mean": -9.1649,
+          "diff_ci95": 3.9201,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 25,
+      "old": {
+        "index": 25,
+        "commit": "c73af71",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-2 SIMD/Cache",
+        "annotation": "Wave-2 compute: WaveCache + incremental FlightPaths, AVX2/NEON SIMD, fast noise/QR/GN"
+      },
+      "new": {
+        "index": 26,
+        "commit": "197aeb6",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-2 (7866fd2)",
+        "annotation": "Wave-2 complete: warm-start sparse@3/handoff@48, 7-pt Radau, v>12 curb (runtime-identical to 7866fd2)"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 53.5,
+          "new_mean": 54.5,
+          "diff_mean": 1.0,
+          "diff_ci95": 13.4361,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 41.0,
+          "new_mean": 33.5,
+          "diff_mean": -7.5,
+          "diff_ci95": 22.359,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 59.75,
+          "new_mean": 65.0,
+          "diff_mean": 5.25,
+          "diff_ci95": 14.7891,
+          "wins": 3
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 31.6667,
+          "new_mean": 32.3333,
+          "diff_mean": 0.6667,
+          "diff_ci95": 11.8061,
+          "wins": 2
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 21.8333,
+          "new_mean": 22.1667,
+          "diff_mean": 0.3333,
+          "diff_ci95": 3.7949,
+          "wins": 1
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 60.3333,
+          "new_mean": 63.3333,
+          "diff_mean": 3.0,
+          "diff_ci95": 11.0406,
+          "wins": 2
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 34.5,
+          "new_mean": 30.8333,
+          "diff_mean": -3.6667,
+          "diff_ci95": 14.8195,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 94.6667,
+          "new_mean": 87.0,
+          "diff_mean": -7.6667,
+          "diff_ci95": 23.3823,
+          "wins": 0
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.5608,
+          "new_mean": 0.6276,
+          "diff_mean": 0.0668,
+          "diff_ci95": 0.2578,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 9.8861,
+          "new_mean": 9.8524,
+          "diff_mean": -0.0336,
+          "diff_ci95": 0.5099,
+          "wins": 2
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 5.6566,
+          "new_mean": 6.3813,
+          "diff_mean": 0.7246,
+          "diff_ci95": 2.454,
+          "wins": 2
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 19.7122,
+          "new_mean": 19.7477,
+          "diff_mean": 0.0355,
+          "diff_ci95": 17.3414,
+          "wins": 2
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 71.4209,
+          "new_mean": 66.2769,
+          "diff_mean": -5.1439,
+          "diff_ci95": 3.2439,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 26,
+      "old": {
+        "index": 26,
+        "commit": "197aeb6",
+        "date": "2026-12-21",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Wave-2 (7866fd2)",
+        "annotation": "Wave-2 complete: warm-start sparse@3/handoff@48, 7-pt Radau, v>12 curb (runtime-identical to 7866fd2)"
+      },
+      "new": {
+        "index": 27,
+        "commit": "7eff922",
+        "date": "2026-12-26",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Settled map + refits",
+        "annotation": "Working-map full refits, new-ground residual sections, settled-map 3 s refits"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 63.8333,
+          "new_mean": 58.8333,
+          "diff_mean": -5.0,
+          "diff_ci95": 15.0605,
+          "wins": 1
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 44.5,
+          "new_mean": 38.0,
+          "diff_mean": -6.5,
+          "diff_ci95": 29.8896,
+          "wins": 1
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 73.5,
+          "new_mean": 69.25,
+          "diff_mean": -4.25,
+          "diff_ci95": 22.9969,
+          "wins": 1
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 38.5,
+          "new_mean": 38.1667,
+          "diff_mean": -0.3333,
+          "diff_ci95": 7.4874,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 25.3333,
+          "new_mean": 20.6667,
+          "diff_mean": -4.6667,
+          "diff_ci95": 7.986,
+          "wins": 0
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 70.6667,
+          "new_mean": 69.1667,
+          "diff_mean": -1.5,
+          "diff_ci95": 15.5147,
+          "wins": 1
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 39.6667,
+          "new_mean": 38.6667,
+          "diff_mean": -1.0,
+          "diff_ci95": 9.7017,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 99.0,
+          "new_mean": 98.6667,
+          "diff_mean": -0.3333,
+          "diff_ci95": 10.3431,
+          "wins": 2
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6452,
+          "new_mean": 0.5961,
+          "diff_mean": -0.049,
+          "diff_ci95": 0.1371,
+          "wins": 0
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.2738,
+          "new_mean": 9.9431,
+          "diff_mean": -0.3307,
+          "diff_ci95": 1.3929,
+          "wins": 1
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 6.2975,
+          "new_mean": 5.9878,
+          "diff_mean": -0.3097,
+          "diff_ci95": 1.4621,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 22.8358,
+          "new_mean": 26.1908,
+          "diff_mean": 3.3551,
+          "diff_ci95": 3.2124,
+          "wins": 3
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 66.9446,
+          "new_mean": 29.9758,
+          "diff_mean": -36.9688,
+          "diff_ci95": 6.6775,
+          "wins": 0
+        }
+      }
+    },
+    {
+      "pair_index": 27,
+      "old": {
+        "index": 27,
+        "commit": "7eff922",
+        "date": "2026-12-26",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Settled map + refits",
+        "annotation": "Working-map full refits, new-ground residual sections, settled-map 3 s refits"
+      },
+      "new": {
+        "index": 28,
+        "commit": "31f7473",
+        "date": "2026-12-26",
+        "kind": "jump",
+        "pilot": false,
+        "no_tui": true,
+        "label": "Flight survival (HEAD)",
+        "annotation": "Adaptive flight-survival cap (18.5%, lobby avg rate) + flight-measured step clock"
+      },
+      "seed": 84200,
+      "rounds": 3,
+      "seconds": 60,
+      "lanes": 3,
+      "matches_scored": 3,
+      "metrics": {
+        "kills_per_min": {
+          "n": 3,
+          "old_mean": 61.3333,
+          "new_mean": 62.5,
+          "diff_mean": 1.1667,
+          "diff_ci95": 8.0821,
+          "wins": 2
+        },
+        "kills_0_20": {
+          "n": 3,
+          "old_mean": 45.0,
+          "new_mean": 40.0,
+          "diff_mean": -5.0,
+          "diff_ci95": 15.5147,
+          "wins": 0
+        },
+        "kills_20_60": {
+          "n": 3,
+          "old_mean": 69.5,
+          "new_mean": 73.75,
+          "diff_mean": 4.25,
+          "diff_ci95": 18.6636,
+          "wins": 2
+        },
+        "real_kills_per_min": {
+          "n": 3,
+          "old_mean": 39.0,
+          "new_mean": 39.8333,
+          "diff_mean": 0.8333,
+          "diff_ci95": 19.8099,
+          "wins": 1
+        },
+        "dummy_kills_per_min": {
+          "n": 3,
+          "old_mean": 22.3333,
+          "new_mean": 22.6667,
+          "diff_mean": 0.3333,
+          "diff_ci95": 26.6512,
+          "wins": 2
+        },
+        "points_per_min": {
+          "n": 3,
+          "old_mean": 71.5,
+          "new_mean": 69.5,
+          "diff_mean": -2.0,
+          "diff_ci95": 5.6923,
+          "wins": 0
+        },
+        "deaths_per_min": {
+          "n": 3,
+          "old_mean": 40.5,
+          "new_mean": 40.0,
+          "diff_mean": -0.5,
+          "diff_ci95": 3.7265,
+          "wins": 1
+        },
+        "shots_per_min": {
+          "n": 3,
+          "old_mean": 97.6667,
+          "new_mean": 93.6667,
+          "diff_mean": -4.0,
+          "diff_ci95": 5.4145,
+          "wins": 0
+        },
+        "kills_per_shot": {
+          "n": 3,
+          "old_mean": 0.6282,
+          "new_mean": 0.6651,
+          "diff_mean": 0.0369,
+          "diff_ci95": 0.0837,
+          "wins": 2
+        },
+        "energy_per_shot": {
+          "n": 3,
+          "old_mean": 10.1907,
+          "new_mean": 10.7595,
+          "diff_mean": 0.5688,
+          "diff_ci95": 0.7654,
+          "wins": 3
+        },
+        "kills_per_100e": {
+          "n": 3,
+          "old_mean": 6.173,
+          "new_mean": 6.1871,
+          "diff_mean": 0.0142,
+          "diff_ci95": 0.7255,
+          "wins": 1
+        },
+        "lost_pct": {
+          "n": 3,
+          "old_mean": 25.0976,
+          "new_mean": 19.6483,
+          "diff_mean": -5.4493,
+          "diff_ci95": 6.327,
+          "wins": 0
+        },
+        "cpu_s": {
+          "n": 3,
+          "old_mean": 49.291,
+          "new_mean": 40.6845,
+          "diff_mean": -8.6064,
+          "diff_ci95": 30.1714,
+          "wins": 0
+        }
+      }
+    }
+  ]
+}

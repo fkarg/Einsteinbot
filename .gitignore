@@ -34,3 +34,7 @@ rustc-ice-*.txt
 
 # python parts
 __pycache__
+
+# zensical build output
+/site
+/.cache
