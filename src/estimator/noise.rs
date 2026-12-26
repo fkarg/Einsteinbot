@@ -67,6 +67,12 @@ impl ModelError {
         length: PRIOR_LENGTH,
         white: PRIOR_WHITE,
     };
+    /// The `Settings::correlated_errors = false` ablation: the same process with a length
+    /// far below the row spacing, so its errors are independent from row to row.
+    pub const INDEPENDENT: ModelError = ModelError {
+        length: 0.01,
+        ..Self::PRIOR
+    };
     /// (sd, length) of the process at distance `d` from `U` (infinite without a `U`: no process).
     fn shape(&self, d: f64) -> (f64, f64) {
         let d = d.max(MIN_DISTANCE);
@@ -1159,7 +1165,22 @@ impl Series {
 /// observations, not of the map. Pattern searches
 /// in log space from the prior, so the estimate is a function of the series alone.
 pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelError {
-    let centre = [PRIOR_SCALE.ln(), PRIOR_LENGTH.ln(), PRIOR_WHITE.ln()];
+    estimate_as(earlier, current, true)
+}
+
+/// `estimate`, or without `correlated` the same estimate with the length held at
+/// `ModelError::INDEPENDENT`: the errors keep an estimated size but share nothing between rows.
+pub(super) fn estimate_as(
+    earlier: &[Series],
+    current: Option<&Series>,
+    correlated: bool,
+) -> ModelError {
+    let (start, free): (_, &[usize]) = if correlated {
+        (ModelError::PRIOR, &[0, 1, 2])
+    } else {
+        (ModelError::INDEPENDENT, &[0, 2])
+    };
+    let centre = [start.scale.ln(), start.length.ln(), start.white.ln()];
     let sd = [HYPERPRIOR_LOG_SD, HYPERPRIOR_LOG_SD, WHITE_LOG_SD];
     // The scale stays below about six times the Campbell value for all 24 planets unseen.
     let bounds = [
@@ -1235,7 +1256,7 @@ pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelErr
     let mut u = if earlier.is_empty() {
         centre
     } else {
-        search(&earlier, &[0, 1, 2], centre)
+        search(&earlier, free, centre)
     };
     if let Some(current) = current {
         // Fast check: when the earlier white term is already below the measurement floor and no
@@ -1262,9 +1283,9 @@ pub(super) fn estimate(earlier: &[Series], current: Option<&Series>) -> ModelErr
             })
         };
         if need_white_search {
-            // All three free here, so a smooth signature on the current path goes to the background
+            // The background is free here, so a smooth signature on the current path goes to the background
             // in this estimate and only what is not smooth to the white term; only the latter is kept.
-            u[2] = search(&all, &[0, 1, 2], u)[2];
+            u[2] = search(&all, free, u)[2];
         }
     }
     model_of(u)
@@ -1503,6 +1524,47 @@ mod tests {
         let white = estimate(&[], Some(&exact)).white;
         let floor_sd = floor.marginal(0, 0).sqrt();
         assert!(white < 0.3 * floor_sd, "white {white} floor {floor_sd}");
+    }
+
+    /// The `correlated_errors = false` ablation still estimates how large the errors are, but a
+    /// smooth error along the path stays correlated after whitening, as only the default model
+    /// explains one row by its neighbours.
+    #[test]
+    fn independent_errors_keep_their_size_and_leave_smooth_errors_correlated() {
+        let path = path();
+        let floor = path.floor().clone();
+        let n = floor.arc.len();
+        let smooth: Vec<f64> = (0..n)
+            .map(|r| 0.02 * (6.0 * r as f64 / n as f64).sin())
+            .collect();
+        let series = Series {
+            floor,
+            distance: vec![100.0; n],
+            raw: [smooth.clone(), smooth],
+            missing: vec![false; n],
+            cache: Default::default(),
+        };
+        let lag_one = |model: ModelError| {
+            let [(v, _), _] = series.innovations(model);
+            // The first rows start the filter.
+            let v = &v[3..];
+            v.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / v.iter().map(|x| x * x).sum::<f64>()
+        };
+        let correlated = estimate(std::slice::from_ref(&series), None);
+        let independent = estimate_as(std::slice::from_ref(&series), None, false);
+        assert!((independent.length / ModelError::INDEPENDENT.length - 1.0).abs() < 1e-9);
+        let (sd, _) = independent.shape(100.0);
+        assert!(
+            (0.005..0.05).contains(&sd.hypot(independent.white)),
+            "sd {sd}"
+        );
+        assert!(lag_one(independent) > 0.9, "{}", lag_one(independent));
+        assert!(
+            series.log_likelihood(correlated) > series.log_likelihood(independent) + 10.0,
+            "{} {}",
+            series.log_likelihood(correlated),
+            series.log_likelihood(independent)
+        );
     }
 
     /// Without the process the innovations are the exact Cholesky whitening of the banded floor

@@ -314,6 +314,9 @@ pub struct Settings {
     /// Wall-clock ceilings per part of the update; exceeded ones are listed in `last_report`.
     #[serde(skip)]
     pub ceilings: PartCeilings,
+    /// Model the field of planets not found yet as an error correlated along each path. `false`
+    /// is the ablation: errors of the same estimated size, independent from row to row.
+    pub correlated_errors: bool,
     /// Constants of the live planet search.
     pub search: SearchTuning,
 }
@@ -337,6 +340,7 @@ impl Default for Settings {
             threads: cores(),
             audit_enabled: false,
             ceilings: PartCeilings::default(),
+            correlated_errors: true,
             search: SearchTuning::default(),
         }
     }
@@ -727,7 +731,11 @@ impl Estimator {
                 .path
                 .as_ref()
                 .map(|path| noise::Series::new(path, &maintained, &noise));
-            self.model = noise::estimate(&self.series, current.as_ref());
+            self.model = noise::estimate_as(
+                &self.series,
+                current.as_ref(),
+                self.settings.correlated_errors,
+            );
             noise.model = self.model;
             self.last_rho0 = Some(noise.rho0);
             if let Some(series) = current {
@@ -1288,7 +1296,7 @@ impl Estimator {
             .collect();
         // Oldest first: the next path replaces the oldest.
         self.series.reverse();
-        self.model = noise::estimate(&self.series, None);
+        self.model = noise::estimate_as(&self.series, None, self.settings.correlated_errors);
         if self.settings.settling().is_none() {
             return;
         }
