@@ -45,7 +45,7 @@ Runs 1 and 3 decide the merge, one hour together. The rest only tunes.
 
 **Results so far (jolly, 80 matches each, 2026-12-25):** run 1 **+3.8 ± 1.2** kills/min, better in 57 matches; run 2 +1.2 ± 1.5 for the scaled rule over the cutoff; run 3 +0.6 ± 2.2 with a higher hit share (+4.1 ± 1.9 points). `flight-survival` was merged on 2026-12-26 with the scaled rule. Run 4: tight (25.5 %) +0.3 ± 1.4, loose (11.9 %) −1.1 ± 1.3, neither clearly better, so 18.5 % stays. Run 5: the lobby average +0.3 ± 1.4 against per-player tracking, level, so by the rule above the per-player part was deleted on 2026-12-26 (`lobby-pace` and line-up 5 need the older build).
 
-Run 6 started on 2026-12-26 at 10:52 CET.
+**Runs 6, 7 and 9 are queued on jolly since 2026-12-26**: `/tmp/ein-queue.A44znE/next.sh` starts each one once the machine has been quiet for two minutes, and logs to `next.log` and `runs/load.log`. `touch STOP` ends it before the next run. A first try at run 6 was thrown away after three minutes, because a nix build was using every core. Run 7 plays the branch `speed-price` (`main` plus the setting, local only).
 
 ### Not worth a run
 
