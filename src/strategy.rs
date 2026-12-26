@@ -536,7 +536,8 @@ impl BotState {
         }
         let sample = (point_count - 1) as f64 / (duration_ms as f64 / 1000.0);
         self.step_rate = Some(match self.step_rate {
-            Some(rate) => 0.9 * rate + 0.1 * sample,
+            // One flight caught in a network stall counts as at most 10% off.
+            Some(rate) => 0.9 * rate + 0.1 * sample.clamp(0.9 * rate, 1.1 * rate),
             None => sample,
         });
     }
@@ -4310,6 +4311,21 @@ mod tests {
         );
         assert_eq!(state.in_flight.len(), SHOT_SLOTS as usize);
         assert!((state.step_rate() - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_stalled_flight_moves_the_step_rate_by_at_most_one_percent() {
+        let mut state = flat_field_state();
+        state.measure_step_rate(121, 2_000);
+        assert_eq!(state.step_rate(), 60.0);
+        // 60 steps that arrive a second late.
+        state.measure_step_rate(61, 2_000);
+        assert!((state.step_rate() - 59.4).abs() < 1e-9);
+        // A server that really slows down is still followed.
+        for _ in 0..40 {
+            state.measure_step_rate(101, 2_000);
+        }
+        assert!((state.step_rate() - 50.0).abs() < 0.5);
     }
 
     #[test]
