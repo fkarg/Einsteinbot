@@ -4,17 +4,17 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:46 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 13:02 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
 | [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | done: clear but tiny signal, so 11a |
 | [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | done: base data, more matches needed |
-| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | running since 12:32 |
-| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | queued after 7 |
+| [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | done: no clear gain, price stays 2 |
+| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | running since 13:00 |
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | not needed for now |
-| [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
-| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 8 |
+| [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | skipped, since 7 was not clearly positive |
+| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 11a |
 | [13](#development-timeline-pilot) | Run 12 with 15 more matches per pair | 2 h 25 | queued after 9 |
 
 The queue finishes without anyone present. It starts run 8 only if run 7 meets its rule (`scripts/if_gain.py` on jolly). After runs 11a, 9 and 13 it commits the results to `main` on GitHub: `data/timeline/` and the scores in `data/jolly/run-N.txt`. Then it suspends jolly; `touch /tmp/ein-queue.A44znE/KEEP_AWAKE` prevents that. New jobs have to go above the `suspend` line of `jobs.txt`.
@@ -82,6 +82,8 @@ python3 scripts/queue/rosters.py BOT GRAVITOAST runs/queue
 | --- | --- | --- | ---: | --- | --- | --- |
 | 7 | Does a price of 4 beat 2? | `speed4`, 82100 | 30 min | 0 to +2 | Interval above 0: run 8 | Interval includes 0: keep 2. Clearly worse: do not try 3 |
 | 8 | Also against other bots? | `speed4-gravitoast`, 82200 | 30 min | 0 to +2 | Level or better: make 4 the default | Worse: try `speed3` (82300) once, else keep 2 |
+
+**Run 7 (2026-12-26, 80 matches, undisturbed):** +1.1 ± 1.3 kills/min for a price of 4 (better in 44). The interval includes 0, so the price stays 2 and run 8 is skipped.
 
 Run 7 plays `speed-price`: `main` of 2026-12-26 plus this setting (a local branch, not on GitHub).
 
