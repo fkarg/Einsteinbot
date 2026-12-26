@@ -1,0 +1,11 @@
+80 matches               Base    Var   Var-Base
+kills/min                45.2   45.9    +0.6 ±2.2   better in 40
+points/min               52.8   53.2    +0.4 ±1.2   better in 44
+deaths/min               32.1   32.3    +0.2 ±1.0   better in 37
+shots/min                75.9   71.9    -4.0 ±2.1   better in 25
+hit %                    58.9   63.0    +4.1 ±1.9   better in 51
+lost %                   21.7   18.2    -3.5 ±1.6   better in 23
+kills/100 energy          5.7    5.8    +0.1 ±0.2   better in 45
+kills/min, third 1       28.0   27.5    -0.5 ±2.9   better in 34
+kills/min, third 2       51.5   53.0    +1.5 ±4.4   better in 43
+kills/min, third 3       56.2   57.2    +0.9 ±4.3   better in 38
