@@ -4,7 +4,7 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:35 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:46 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
@@ -15,6 +15,9 @@ Matches here need more computing time than a laptop should give. Each entry says
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | not needed for now |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
 | [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 8 |
+| [13](#development-timeline-pilot) | Run 12 with 15 more matches per pair | 2 h 25 | queued after 9 |
+
+The queue finishes without anyone present. It starts run 8 only if run 7 meets its rule (`scripts/if_gain.py` on jolly). After runs 11a, 9 and 13 it commits the results to `main` on GitHub: `data/timeline/` and the scores in `data/jolly/run-N.txt`. Then it suspends jolly; `touch /tmp/ein-queue.A44znE/KEEP_AWAKE` prevents that. New jobs have to go above the `suspend` line of `jobs.txt`.
 
 Runs 1 to 6 are done: [shorter flights in fast games](experiment-guide.md#dead-ends-and-reversed-ideas-so-we-dont-repeat-them).
 
@@ -137,6 +140,7 @@ python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timel
 | 11a | Full 28-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | `run.py --non-pilot`, seeds `84000–84005`, 6 × 60 s × 25 milestones across 3 lanes (pooled with Run 10) | ~55 min | Monotonic climbs across major jumps + visible drops at `1969718` / `ebd5eb0` | Build interactive timeline graphs; zoom in only on high-variance intervals | Re-run noisy points with extra seeds (`84010+`) |
 | 11b | Full 28-milestone softened-yardstick timeline (if `Anchor` suppressed early commits in Run 10) | `run.py --all --yardstick soft`, seeds `84100–84105`, 6 × 60 s × 28 milestones across 3 lanes | ~60 min | Clear early-era signal and full-month curve without floor suppression | Use as primary timeline for interactive graphs | Drop `Gravitoast` too (`Cand + 2× Dummy`) for early-era anchor |
 | 12 | Paired relative deltas (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | `relative.py run`, seeds `84200–84202`, 3 × 60 s × 27 consecutive pairs from `milestones.json`, 3 lanes × 4 real bots (1 core / 2 threads per bot) | ~27 min | Tight paired within-match `kills/min` deltas across every consecutive milestone step (including early peer-vs-peer) | Annotate every step on the timeline graphs with paired deltas | Add extra seeds for any pair with high variance or disagreement with 11a/11b |
+| 13 | How large is each step, pooled with run 12? | `relative.py run`, seeds `84203–84217`, 15 × 60 s × 27 pairs, as run 12; scored over `run12` and `run13` together | ~2 h 25 min | Margins of about ±4 kills/min for pairs 10-27 and ±1.3 for 1-9 | Annotate the graphs; look into `c73af71` if its loss holds | A step still unclear: more seeds for that pair only |
 
 **Run 10 (2026-12-26, 6 matches each):** kills/min `dcc3629` 0.0, `abfa6e2` 0.8 ± 0.8, `19703c7` 1.3 ± 0.5; on `Dummy` alone 0.0, 0.5, 0.7; shots/min 13, 12, 22. All three played every match. The rule for 11a is met, but these versions score 0 to 3 kills a match, so the yardstick barely separates them. Run 12 has to compare the early steps.
 
