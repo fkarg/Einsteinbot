@@ -4,15 +4,15 @@ Matches here need more computing time than a laptop should give. Each entry says
 
 ## Status
 
-**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 11:57 CET.
+**One session manages all runs on jolly** (since 2026-12-26 the one that wrote this section). Other sessions add their experiments to this file and do not start or queue anything there. Runs play one at a time. Updated 2026-12-26, 12:05 CET.
 
 | Run | Question | Time | State |
 | --- | --- | ---: | --- |
-| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | next, started about 11:56 |
-| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | queued after 10 |
+| [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | done: clear but tiny signal, so 11a |
+| [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | next, once all versions are compiled |
 | [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | queued after 12 |
-| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | after 7, if 10 shows clear signal |
-| [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | after 7 instead of 11a, if 10 is suppressed |
+| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | queued after 7 |
+| [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | not needed for now |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | after 11, only if 7 is clearly positive |
 | [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 8 |
 
@@ -137,3 +137,5 @@ python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timel
 | 11a | Full 28-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | `run.py --non-pilot`, seeds `84000–84005`, 6 × 60 s × 25 milestones across 3 lanes (pooled with Run 10) | ~55 min | Monotonic climbs across major jumps + visible drops at `1969718` / `ebd5eb0` | Build interactive timeline graphs; zoom in only on high-variance intervals | Re-run noisy points with extra seeds (`84010+`) |
 | 11b | Full 28-milestone softened-yardstick timeline (if `Anchor` suppressed early commits in Run 10) | `run.py --all --yardstick soft`, seeds `84100–84105`, 6 × 60 s × 28 milestones across 3 lanes | ~60 min | Clear early-era signal and full-month curve without floor suppression | Use as primary timeline for interactive graphs | Drop `Gravitoast` too (`Cand + 2× Dummy`) for early-era anchor |
 | 12 | Paired relative deltas (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | `relative.py run`, seeds `84200–84202`, 3 × 60 s × 27 consecutive pairs from `milestones.json`, 3 lanes × 4 real bots (1 core / 2 threads per bot) | ~27 min | Tight paired within-match `kills/min` deltas across every consecutive milestone step (including early peer-vs-peer) | Annotate every step on the timeline graphs with paired deltas | Add extra seeds for any pair with high variance or disagreement with 11a/11b |
+
+**Run 10 (2026-12-26, 6 matches each):** kills/min `dcc3629` 0.0, `abfa6e2` 0.8 ± 0.8, `19703c7` 1.3 ± 0.5; on `Dummy` alone 0.0, 0.5, 0.7; shots/min 13, 12, 22. All three played every match. The rule for 11a is met, but these versions score 0 to 3 kills a match, so the yardstick barely separates them. Run 12 has to compare the early steps.
