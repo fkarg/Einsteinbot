@@ -172,9 +172,15 @@ Matches needed per pair for a margin of ±3 kills/min: about 6 for pairs 1-9 and
 
 The step from `342fb6b` to `c73af71` was meant to be pure speed. It lost 5.9 ± 3.1 kills/min in 18 matches: shots/min stayed level (−0.6 ± 2.9), but kills per shot fell by 0.07 ± 0.04. It holds three commits: `db0ff51` (cached wave routes and flight paths), `8aa5e5f` (AVX2 kernels) and `c73af71` itself (solver and noise stopping).
 
-The solver is an unlikely cause. On 24 synthetic worlds with 60 paths (`devtool eval --mode estimator`, x86 laptop, release builds) all versions found 24 of 24 planets and field error in explored areas did not differ measurably at any checkpoint, while `c73af71` used 36 % less CPU than `342fb6b`. That replay is not timed, so it does not exclude effects under live pressure.
+**The loss did not repeat on another machine.** On margo (Core Ultra 5 125H laptop, two lanes, one with four fast cores and one with four pairs of slower cores, 2026-12-27) the same two versions played 20 matches of 60 s: +1.9 ± 3.2 kills/min for `c73af71` (better in 13). It fired more (+6.5 ± 3.0 shots/min), and kills per shot fell by an unclear 0.03 ± 0.04. The two machines disagree by more than their margins. One reading, not tested: the faster code buys extra shots where CPU is short, as on margo, and jolly only sees the lower hit rate.
 
-`src/wave.rs`, `src/wave/`, `src/client/routes.rs` and `src/in_flight.rs` have not changed since `c73af71`. If `db0ff51` is the cause, today's bot still pays for it. `342fb6b` to `197aeb6` adds up to +2.9 ± 4.8, which leaves that open.
+What we know about causes:
+
+- **Commits:** six margo matches per commit gave +4.5 ± 12.5 (`db0ff51`), +0.9 ± 4.5 (`8aa5e5f`) and +2.8 ± 5.0 (`c73af71`). That is too few to clear any of them for jolly.
+- **Settled map accuracy:** no difference on 24 synthetic worlds with 60 paths. This does not cover the noise search, which `c73af71` also shortened, under live pressure with hundreds of paths.
+- **Falling behind:** before settled maps, the estimator fell behind in live play, with up to 850 paths waiting. `c73af71` had the shortest queue of the four versions, and queue length did not correlate with kills within a match (0.07, 72 bots). This does not explain the loss.
+
+`src/wave.rs`, `src/wave/`, `src/client/routes.rs` and `src/in_flight.rs` have not changed since `c73af71`, so a cause in `db0ff51` would still be in today's bot.
 
 ```sh
 python3 scripts/timeline/build.py --bin-dir runs/timeline/bin --commits db0ff51 8aa5e5f
@@ -186,6 +192,12 @@ python3 scripts/timeline/relative.py score runs/timeline/run14 --json data/timel
 
 | # | Question | Line-up, seeds | Time | Expected | If yes | If no |
 | --- | --- | --- | ---: | --- | --- | --- |
-| 14 | Which of the three commits lost kills? | `relative.py run`, 84300-84339, 40 × 60 s × 4 pairs, as run 13 | about 1 h | One pair at −4 to −6, most likely `db0ff51`; margins about ±2.2 | Undo that commit's behaviour on `main` and play it against `main` | No pair clearly below 0: the loss was smaller than measured or spread out; leave it |
+| 14 | Which of the three commits lost kills? | `relative.py run`, 84300-84339, 40 × 60 s × 4 pairs, as run 13 | about 1 h | On jolly, one pair at −4 to −6; margins about ±2.2 | Undo that commit's behaviour on `main` and play it against `main` | No pair clearly below 0: the loss was smaller than measured or spread out; leave it |
 
 The fourth pair asks whether `197aeb6` more than made up for the loss.
+
+### Other losses in the timeline
+
+- **`643e636` to `431216c` (27-28 November):** three small declines in a row, together −3.8 ± 2.9 kills/min in run 13. The fixed lobby agrees in direction (−2.5 ± 2.9, and −8.8 ± 4.7 shots/min). We picked this stretch after seeing the data. 20 matches on margo gave −0.3 ± 1.7. `476ab22` gained 6.9 right after, so it needs no run.
+- **`19703c7`:** kills fell from 1.3 to 0.4 per minute on one core while shots tripled and CPU time rose by 33 s. With three cores it did not lose. The next two steps made up for it.
+- **`54004c2` to `197aeb6` (17-21 December):** Wave 1 and Wave 2 together add up to −1.1 ± 8.2 kills/min.
