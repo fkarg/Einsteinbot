@@ -11,11 +11,12 @@ Matches here need more computing time than a laptop should give. Each entry says
 | [10](#development-timeline-pilot) | Do early v2 commits register measurable signal in the yardstick lobby? | 10 min | done: clear but tiny signal, so 11a |
 | [12](#development-timeline-pilot) | Relative head-to-head (`2× New + 2× Old + 2× Dummy`) on all 27 consecutive pairs | 27 min | done: base data, more matches needed |
 | [7](#a-steeper-price-for-speed) | Does a speed price of 4 beat 2? | 30 min | done: no clear gain, price stays 2 |
-| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | running since 13:00 |
+| [11a](#development-timeline-pilot) | Full 25-milestone fixed-yardstick timeline (`Anchor` + `Gravitoast` + `Dummy`) | 55 min | done: scores climb from 0 to about 47-50 kills/min |
 | [11b](#development-timeline-pilot) | Softened-yardstick timeline (`Gravitoast` + `2× Dummy`, no `Anchor`) | 60 min | not needed for now |
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | skipped, since 7 was not clearly positive |
-| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | queued after 11a |
-| [13](#development-timeline-pilot) | Run 12 with 15 more matches per pair | 2 h 25 | queued after 9 |
+| [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | done: no, +0.4 ± 1.0; settled maps stay |
+| [13](#development-timeline-pilot) | Run 12 with 15 more matches per pair | 2 h 25 | done: six clear steps, one of them a loss (`c73af71`) |
+| [14](#where-c73af71-lost-its-kills) | Which commit inside `c73af71` lost kills, and did `197aeb6` win them all back? | about 1 h | proposed |
 
 The queue finishes without anyone present. It starts run 8 only if run 7 meets its rule (`scripts/if_gain.py` on jolly). After runs 11a, 9 and 13 it commits the results to `main` on GitHub: `data/timeline/` and the scores in `data/jolly/run-N.txt`. Then it suspends jolly; `touch /tmp/ein-queue.A44znE/KEEP_AWAKE` prevents that. New jobs have to go above the `suspend` line of `jobs.txt`.
 
@@ -28,7 +29,7 @@ Add a section below and a row with the state `proposed` to the table above, and 
 - the question, the result you expect, and what we do with either outcome,
 - the commits or settings of both sides (`Base` and `Var`), on a branch in this checkout or on GitHub,
 - the line-up, the number and length of the matches, and whether bots need more than one core each,
-- a new run number, and seeds nobody used: 80000-80699, 82100-82399, 83000-83099 and 84000-84299 are taken.
+- a new run number, and seeds nobody used: 80000-80699, 82100-82399, 83000-83099 and 84000-84299 are taken, 84300-84339 are proposed for run 14.
 
 80 matches of 60 s with two bots a side take half an hour and resolve about ±1.4 kills/min.
 
@@ -102,6 +103,8 @@ Once its map is finished, the bot only records new paths and refits every 3 s (`
 | --- | --- | --- | ---: | --- | --- | --- |
 | 9 | Do settled maps cost kills? | `roster-builds`, 83000, 24 with `--seconds 300`, one match at a time | 2 h | 0 to +2, most of it in the last two thirds | Level or better: keep | Clearly worse: set `settled_refit` to `None` and look for shots on a map that was wrong while settled |
 
+**Run 9 (2026-12-26, 24 matches of 300 s, scores in `data/jolly/run-9.txt`):** +0.4 ± 1.0 kills/min for settled maps (better in 14), and no third of the round differs clearly. Settled maps stay.
+
 ## Development timeline pilot
 
 We want raw performance metrics across development history (`dcc3629` on 2026-11-26 through `31f7473` on 2026-12-26; 28 milestones in `scripts/timeline/milestones.json`, skipping docs/viewer/devtool-only commits) to drive interactive timeline graphs. Before spending ~1 h on all 28 milestones, run a 3-milestone pilot on the earliest estimator-v2 commits (`dcc3629`, `abfa6e2`, `19703c7`) to verify that they register measurable signal (`kills/min`, `dum_k/m`, `sh/min`, `k/shot`, `CPU/game`) against the fixed yardstick lobby instead of being completely floored out by modern `Anchor` + `Gravitoast`.
@@ -149,3 +152,40 @@ python3 scripts/timeline/relative.py score runs/timeline/run12 --json runs/timel
 **Run 12 (2026-12-26, 3 matches per pair, undisturbed, data in `runs/timeline/run12` on jolly):** all 27 pairs played. New minus Old varied between matches of the same pair with a standard deviation of 2.6 kills/min for pairs 1-9, 8.6 for 10-18 and 7.9 for 19-27 (pooled within pairs). With these pooled values the 95% margin of one pair is about ±3, ±10 and ±10. Steps beyond it: `45eabef` **+9.5**, `643e636` **+5.0**, `840adf6` **+11.5**, `ebd5eb0` **−10.3** (the expected drop) and `c73af71` **−10.3** (not expected, lost all 3 matches). With 27 pairs one or two such steps can be chance, so confirm the last three with new seeds. The expected drop at `1969718` did not show (−0.3).
 
 Matches needed per pair for a margin of ±3 kills/min: about 6 for pairs 1-9 and 30 for pairs 10-27. That is 54 + 540 matches, about 3 h 35 min in three lanes.
+
+**Run 11a (2026-12-26, 6 matches per version, `data/timeline/timeline.json`):** kills/min rise from 0 (`dcc3629`) to 49.5 ± 6.6 (`197aeb6`), 49.0 ± 10.1 (`7eff922`) and 46.8 ± 16.9 (`31f7473`). The last value is no sign of a drop: one match of six scored 17 (seed 84000), the others 40 to 58, and in run 13 `31f7473` beat its predecessor. Six matches cannot separate recent versions; use the relative runs for that. `7eff922` cut CPU time per 60 s match from 116 to 35 s without a measurable change in kills.
+
+**Run 13 (2026-12-26, pooled with run 12: 18 matches per pair, `data/timeline/relative.json`):** steps in kills/min that stay clear after correcting for 27 comparisons (Holm, 5 %):
+
+| Step | New minus Old |
+| --- | ---: |
+| `abfa6e2` field fit | +0.8 ± 0.4 |
+| `45eabef` short hits, energy wait, faster solver | +9.5 ± 1.4 |
+| `476ab22` fused gravity, fractional angles | +6.9 ± 2.8 |
+| `840adf6` step clock, energy ledger, no map wait | +13.0 ± 4.0 |
+| `c73af71` Wave-2 caches, SIMD, solver stopping | **−5.9 ± 3.1** |
+| `197aeb6` sparse warm start, quadrature, speed curb | +8.8 ± 3.7 |
+
+`31f7473` (+4.0 ± 2.5) just misses that bar. Neither expected drop is clear: `1969718` −1.2 ± 2.2 and `ebd5eb0` −3.5 ± 4.6. Run 12 had picked `c73af71` as a suspect, so its own matches favour a loss; the 15 new matches of run 13 alone still give −5.1 ± 3.2.
+
+## Where `c73af71` lost its kills
+
+The step from `342fb6b` to `c73af71` was meant to be pure speed. It lost 5.9 ± 3.1 kills/min in 18 matches: shots/min stayed level (−0.6 ± 2.9), but kills per shot fell by 0.07 ± 0.04. It holds three commits: `db0ff51` (cached wave routes and flight paths), `8aa5e5f` (AVX2 kernels) and `c73af71` itself (solver and noise stopping).
+
+The solver is an unlikely cause. On 24 synthetic worlds with 60 paths (`devtool eval --mode estimator`, x86 laptop, release builds) all versions found 24 of 24 planets and field error in explored areas did not differ measurably at any checkpoint, while `c73af71` used 36 % less CPU than `342fb6b`. That replay is not timed, so it does not exclude effects under live pressure.
+
+`src/wave.rs`, `src/wave/`, `src/client/routes.rs` and `src/in_flight.rs` have not changed since `c73af71`. If `db0ff51` is the cause, today's bot still pays for it. `342fb6b` to `197aeb6` adds up to +2.9 ± 4.8, which leaves that open.
+
+```sh
+python3 scripts/timeline/build.py --bin-dir runs/timeline/bin --commits db0ff51 8aa5e5f
+python3 scripts/timeline/relative.py run --bin-dir runs/timeline/bin --server TOURNAMENT \
+    --out runs/timeline/run14 --seed 84300 --rounds 40 --seconds 60 \
+    --pairs 342fb6b:db0ff51 db0ff51:8aa5e5f 8aa5e5f:c73af71 342fb6b:197aeb6
+python3 scripts/timeline/relative.py score runs/timeline/run14 --json data/timeline/run14.json
+```
+
+| # | Question | Line-up, seeds | Time | Expected | If yes | If no |
+| --- | --- | --- | ---: | --- | --- | --- |
+| 14 | Which of the three commits lost kills? | `relative.py run`, 84300-84339, 40 × 60 s × 4 pairs, as run 13 | about 1 h | One pair at −4 to −6, most likely `db0ff51`; margins about ±2.2 | Undo that commit's behaviour on `main` and play it against `main` | No pair clearly below 0: the loss was smaller than measured or spread out; leave it |
+
+The fourth pair asks whether `197aeb6` more than made up for the loss.
