@@ -31,8 +31,8 @@ All rounds here lasted 40 seconds.
   same four-player format. The ten-CPU panel repeats all eight two-CPU
   layouts and adds eight new ones. The comparison changes both fitting
   and selection. The live default since `b318a53` continues refinement
-  with one ordinary worker. Two through six ordinary workers remain untested
-  in this comparison.
+  with one ordinary worker. Two through six ordinary workers were untested
+  in this comparison; see [the later runs on margo](#sparse-refinement-against-the-switch-at-96-paths).
 - [Duel comparison](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/duel-speed.md) used Einsteinbot `1e9e768` against
   Gravitoast `7aecdfe` at rate 2. Across 12 other layouts, default Einsteinbot
   led by a median 1.5 kills/min at both two and four CPUs.
@@ -52,6 +52,30 @@ All rounds here lasted 40 seconds.
   `aa35d26` opponents). The targeted **Wave-2 targeting ablation** ran 18
   paired rounds (`seeds 521500–521517`) in the same setup against `c73af71`.
   Full breakdowns and offline workloads follow immediately below.
+
+### Sparse refinement against the switch at 96 paths
+
+Two builds of `31f7473` played in the same matches on margo (Core Ultra 5 125H
+laptop, 2026-12-29, 60 s): one always keeps refining sparse, the other always
+switches to ordinary at 96 paths. The live bot refines with one ordinary worker
+(up to 3 logical CPUs) and switches with more. Kills/min, mean with 95% margin
+over matches:
+
+| CPUs per bot | Matches | Refine | Switch | Switch minus refine | Switch better |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 E-core | 13 | 44.4 | 36.2 | **−8.3 ± 6.6** | 3 |
+| 2 E-cores | 13 | 55.8 | 48.0 | **−7.8 ± 5.5** | 2 |
+| 2 P-cores (4 threads) | 13 | 62.8 | 60.1 | −2.8 ± 5.6 | 5 |
+| 2 P-cores and 4 E-cores (8 threads) | 12 | 41.2 | 38.9 | −2.3 ± 8.2 | 6 |
+
+The first three rows had two bots per policy at each level (four for one
+E-core) and two dummies. The last had one bot per policy, so its kills do not
+compare with the others. Clocks fell during the runs, equally for both.
+No level favours the switch, but the last two margins allow a gain of 3 and
+6 kills/min. Refining already adapts to the machine: from 50 to 60 s,
+sparse was behind 99%, 78%, 48% and 17% of its aiming decisions, because it uses ordinary
+whenever that map is quiet. Faster machines with four or more CPUs are untested
+with this version.
 
 ### Sparse opening for several clients
 

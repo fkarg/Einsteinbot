@@ -16,7 +16,7 @@ Matches here need more computing time than a laptop should give. Each entry says
 | [8](#a-steeper-price-for-speed) | Is that price also good against other bots? | 30 min | skipped, since 7 was not clearly positive |
 | [9](#settled-maps-in-live-play) | Do settled maps cost kills? | 2 h 15 | done: no, +0.4 ± 1.0; settled maps stay |
 | [13](#development-timeline-pilot) | Run 12 with 15 more matches per pair | 2 h 25 | done: six clear steps, one of them a loss (`c73af71`) |
-| [14](#where-c73af71-lost-its-kills) | Which commit inside `c73af71` lost kills, and did `197aeb6` win them all back? | about 1 h | proposed |
+| [14](#where-c73af71-lost-its-kills) | Which commit inside `c73af71` lost kills, and did `197aeb6` win them all back? | about 1 h | withdrawn 2026-12-29: today's bot no longer shows the likely cause |
 
 The queue finishes without anyone present. It starts run 8 only if run 7 meets its rule (`scripts/if_gain.py` on jolly). After runs 11a, 9 and 13 it commits the results to `main` on GitHub: `data/timeline/` and the scores in `data/jolly/run-N.txt`. Then it suspends jolly; `touch /tmp/ein-queue.A44znE/KEEP_AWAKE` prevents that. New jobs have to go above the `suspend` line of `jobs.txt`.
 
@@ -180,7 +180,8 @@ What we know about causes:
 - **Settled map accuracy:** no difference on 24 synthetic worlds with 60 paths. This does not cover the noise search, which `c73af71` also shortened, under live pressure with hundreds of paths.
 - **Falling behind:** before settled maps, the estimator fell behind in live play, with up to 850 paths waiting. `c73af71` had the shortest queue of the four versions, and queue length did not correlate with kills within a match (0.07, 72 bots). This does not explain the loss.
 
-`src/wave.rs`, `src/wave/`, `src/client/routes.rs` and `src/in_flight.rs` have not changed since `c73af71`, so a cause in `db0ff51` would still be in today's bot.
+- **Likely cause (replays on margo, 2026-12-29):** with one estimator worker, the bot aims with the ordinary map only while the estimated noise is low. Six recorded games, replayed at live pace with one thread, kept the map quiet for 49% of the time from 20 to 60 s with `8aa5e5f` and for 1% with `c73af71`. In one game both found all 24 planets, but `c73af71` ended with a noise scale about 60 times larger. Undoing its noise search or its solver stop alone did not reliably restore the quiet map. Whether this cost the kills on jolly is not tested.
+- **Today's bot is free of it:** `31f7473` stayed quiet for 97% of the same span in four of these games (first 600 paths), and 100% with the old noise search. This is why run 14 is withdrawn; its commands stay here for reference.
 
 ```sh
 python3 scripts/timeline/build.py --bin-dir runs/timeline/bin --commits db0ff51 8aa5e5f
