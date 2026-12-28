@@ -153,7 +153,7 @@ Even after 363 paths the bot had found only 19 of 24 planets. Many shots
 repeated the same routes. A planet away from the action could stay hidden
 for most of the game.
 
-<details>
+<details markdown="1">
 <summary>How can I see this in my own games?</summary>
 
 Start the [local server](usage.md#local-newtonwars-server) with
@@ -190,7 +190,7 @@ flowchart TD
     C --> D[Try possible shots]
 ```
 
-<details>
+<details markdown="1">
 <summary>How well did the two approaches work?</summary>
 
 **Keep a map and improve it.** The ordinary estimator can spend each new
@@ -217,7 +217,7 @@ refining their positions are different skills.
 
 </details>
 
-<details>
+<details markdown="1">
 <summary>Why choose one map instead of combining them?</summary>
 
 - [Averaging the forces](https://github.com/fkarg/Einsteinbot/blob/54004c22ff79aa00e69164049371be9613a73fbe/docs/field-blend.md) made future flight predictions worse
@@ -270,7 +270,7 @@ Trying three promising new planets sounds safer than trying one. Each
 joint fit takes time, and another path can arrive before the comparison
 finishes. Trying just the leader let discovery advance further.
 
-<details>
+<details markdown="1">
 <summary>How much accuracy did that buy?</summary>
 
 On 24

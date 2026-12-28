@@ -15,7 +15,7 @@ determine which map reaches targeting.
 | Decide whether to add a planet | Relative improvement and clearance checks | [Noise, geometry and a complexity penalty](#4-model-selection-how-many-planets) |
 | [Aim](#6-aiming-on-an-imperfect-map) | Solid disks and heuristic ranking | Can also correct unexplained pull and rerank a shortlist |
 
-<details>
+<details markdown="1">
 <summary>Glossary of game, estimator and replay terms</summary>
 
 
@@ -111,10 +111,10 @@ the row centre (with local speed $v = \lVert X_{s+1}-X_{s-1}\rVert/2$):
 - **All 49 discrete nodes** only for extreme grazing passes closer than
   $\max(20, 2.2v)$.
 
-<details>
+<details markdown="1">
 <summary>Where do the 3-point and 7-point split Gauss–Radau rules come from?</summary>
 
-Let $M_k=\sum_{|i|<n} h^2(n-|i|)(ih)^k$ be the moments of the
+Let $M_k=\sum_{|i|\lt n} h^2(n-|i|)(ih)^k$ be the moments of the
 triangle in tick units. The weights sum to one. A symmetric three-point
 rule at $0,\pm t$ matches its second and fourth moments when
 $2wt^2=M_2$ and $2wt^4=M_4$. Therefore
@@ -219,7 +219,7 @@ reduces $e$ to first order. This small damped system uses Cholesky.
 The ordinary solver instead uses QR. A trial that lowers $L$ makes the
 next step bolder. A failed trial increases damping and retries.
 
-<details>
+<details markdown="1">
 <summary>Candidate filters and numerical limits</summary>
 
 - The grid begins at (25, 25) with spacing 30. Require more than 18
@@ -309,7 +309,7 @@ An empty admissible region disables the smooth term. Otherwise the
 filter rescales its state along the path as the local parameters change.
 The process stands only for the *distant* population: a single planet nearer than $\rho_0$ leaves a local signature that a planet birth must explain, not background noise.
 
-<details>
+<details markdown="1">
 <summary>How the noise scalars are estimated, and the calibration evidence</summary>
 
 - **Estimating $s$, $l$ and the white sd** (the excess-noise row of the table). They maximize the probability of the residuals given these scalars, times a weak log-normal prior on the scalars (a type-II maximum a posteriori estimate). Coordinate search uses bounded dyadic sweeps (`12` at `step >= 1`, `3` below) plus an above-floor white-noise guard to avoid zig-zagging along the Matérn-3/2 $(s, l)$ ridge while preserving exact-bit `Series::cache` reuse. The residuals are *prequential*: each of the last 8 paths' residuals against the map as it was just before that path was fitted. The smooth-process parameters are fitted from earlier paths. A second joint fit can include the current path. Only its white-noise estimate is kept, so a smooth bend on that path cannot widen the smooth model used to fit it.
@@ -344,7 +344,7 @@ cross a disk between samples. The ordinary solver keeps each disk inside
 the arena and rejects overlap of five units or more. Smaller overlaps
 incur a penalty. The server generator is stricter and separates disks.
 
-<details>
+<details markdown="1">
 <summary>How an uncertain endpoint constrains a surface</summary>
 
 [`contacts.rs`](../src/estimator/contacts.rs) excludes unknown rosters,
@@ -532,7 +532,7 @@ where $\pi(B_{100}(p))$ sums the normalized weights within 100 units.
 The location entropy is $\mathbb E[N-K]H_2(\pi)$ bits. Neither quantity
 is the probability that a shot will miss.
 
-<details>
+<details markdown="1">
 <summary>How strong could the missing pull be?</summary>
 
 A nearby unseen planet matters more than a distant one. The fog model

@@ -2,7 +2,7 @@
 
 [Set up a server](#local-newtonwars-server) · [Join a game](#running-the-client) · [Inspect a recording](map-inspector.md)
 
-<details>
+<details markdown="1">
 <summary>All client settings and development tools</summary>
 
 - [Options and configuration](#options-and-configuration)
@@ -36,7 +36,7 @@ cd ../NewtonWars
 ./build-mac.sh    # On Linux use ./build-linux.sh instead
 ```
 
-<details>
+<details markdown="1">
 <summary>What does the build need?</summary>
 
 The [macOS script](https://github.com/Draradech/NewtonWars/blob/HEAD/build-mac.sh)
@@ -68,7 +68,7 @@ Watch the number of paths grow in the [live view](#live-view).
 A lone bot waits for an opponent. When you're done,
 [replay a shot](../README.md#replay-a-shot).
 
-<details>
+<details markdown="1">
 <summary>Other modes, defaults and connection details</summary>
 
 Each bot session opens one TCP connection using bot protocol 8.

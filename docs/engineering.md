@@ -524,7 +524,7 @@ overlap guard from a hardcoded `36²` to exact `(r_i + r_j - 5)²` and using
 36-unit stratified rows during the opening (`<= 64` paths) boosted early
 recall (`+10.4%` at 16 paths, `+9.2%` at 60 paths).
 
-<details>
+<details markdown="1">
 <summary>How the sparse solver avoids a matrix inverse</summary>
 
 Let each column of $J$ describe the change in predicted bends when we

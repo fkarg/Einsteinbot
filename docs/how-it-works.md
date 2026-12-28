@@ -27,7 +27,7 @@ path. In this simple example they point towards one planet. In a real
 game every planet pulls at once. The bot has to find a map that explains
 all those arrows together.
 
-<details>
+<details markdown="1">
 <summary>Why measure little bends instead of replaying the whole flight?</summary>
 
 Look back at the miss. Once the shot went left of the prediction,
@@ -64,7 +64,7 @@ The bot chooses one map for each shot. Early on it usually uses the
 fresh sketch. If the bot assigned several threads to the ordinary
 estimator at startup, the working map takes over later in the round.
 
-<details>
+<details markdown="1">
 <summary>When does the bot switch maps?</summary>
 
 The ordinary estimator runs throughout the game. The first sparse fit

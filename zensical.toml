@@ -72,6 +72,7 @@ accent = "light blue"
 toggle = { icon = "lucide/moon", name = "Switch to dark mode" }
 
 [project.markdown_extensions.admonition]
+[project.markdown_extensions.md_in_html]
 [project.markdown_extensions.tables]
 [project.markdown_extensions.toc]
 permalink = true
@@ -80,5 +81,6 @@ generic = true
 [project.markdown_extensions.pymdownx.details]
 [project.markdown_extensions.pymdownx.superfences]
 custom_fences = [
-  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" }
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+  { name = "math", class = "arithmatex", format = { object = "pymdownx.arithmatex.arithmatex_fenced_format", kwds = { mode = "generic" } } }
 ]

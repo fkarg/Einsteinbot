@@ -38,7 +38,7 @@ no time to fire them all.
 
 ![Early, a fresh fit yields 70 hits versus 31 with more time on the ordinary solver. Later they give 69 and 68.](images/compute.svg)
 
-<details>
+<details markdown="1">
 <summary>All six comparisons, including future observation controls</summary>
 
 | What we give the bot | Early, 8–29 paths (203 decisions) | Later, 30–59 paths (185 decisions) |
@@ -69,7 +69,7 @@ observed path but put a planet on opposite sides of the next shot.
 The true-map result mixes information the player lacked with information
 our methods failed to extract. Even that player uses a limited shot search.
 
-<details>
+<details markdown="1">
 <summary>What would a genuine upper bound require?</summary>
 
 Call the messages received so far the history. Imagine two equally
